@@ -1,0 +1,41 @@
+name: Extended development status audit
+on:
+  push:
+    paths:
+      - '.github/workflows/development-status.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify historical flags for previously researched instruments
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check baostock
+          python -u - <<'PY'
+          import baostock as bs, json, hashlib
+          from decimal import Decimal as D, ROUND_HALF_UP
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          for code in ('sz.000063','sz.002156','sz.002463','sh.600487','sh.603993'):
+              q=bs.query_history_k_data_plus(code,'date,code,open,high,low,close,preclose,volume,amount,turn,tradestatus,isST',start_date='2026-01-05',end_date='2026-12-07',frequency='d',adjustflag='3')
+              assert q.error_code=='0',q.error_msg
+              rows=[]
+              while q.next(): rows.append(q.get_row_data())
+              assert q.error_code=='0',q.error_msg
+              st=[r[0] for r in rows if r[11]=='1']
+              unknown=[r[0] for r in rows if r[11] not in ('0','1') or r[10] not in ('0','1')]
+              halted=[r[0] for r in rows if r[10]=='0']
+              lim_up=[];lim_dn=[]
+              for r in rows:
+                  if r[10]!='1' or r[11]!='0' or not r[6] or D(r[6])<=0: continue
+                  up=(D(r[6])*D('1.10')).quantize(D('.01'),rounding=ROUND_HALF_UP)
+                  dn=(D(r[6])*D('.90')).quantize(D('.01'),rounding=ROUND_HALF_UP)
+                  if D(r[2])>=up: lim_up.append(r[0])
+                  if D(r[5])<=dn: lim_dn.append(r[0])
+              print('DEV_STATUS',json.dumps({'code':code,'rows':len(rows),'first':rows[0][0] if rows else None,'last':rows[-1][0] if rows else None,'ST_dates':st,'unknown_dates':unknown,'halted_dates':halted,'upper_open_proxy':lim_up,'lower_close_proxy':lim_dn,'source_sha256':hashlib.sha256(json.dumps(rows,separators=(',',':')).encode()).hexdigest()}),flush=True)
+          bs.logout()
+          PY
