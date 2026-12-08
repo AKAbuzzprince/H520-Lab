@@ -34,10 +34,17 @@ jobs:
               fields=l.split()
               assert len(fields)==3,repr(l[:100])
               code,aa,bb=fields
-              assert re.fullmatch(r'(SH|SZ)[0-9]{6}',code.upper()),code
+              token=code.upper()
+              m=re.fullmatch(r'([0-9]{6})[.](SH|SZ|BJ)',token)
+              if m:
+                  normalized=m.group(2).lower()+'.'+m.group(1)
+              else:
+                  m=re.fullmatch(r'(SH|SZ|BJ)[.]?([0-9]{6})',token)
+                  assert m is not None,repr(code)
+                  normalized=m.group(1).lower()+'.'+m.group(2)
               a,b=dt.date.fromisoformat(aa),dt.date.fromisoformat(bb)
               assert a<=b
-              code=code[:2].lower()+'.'+code[2:]
+              code=normalized
               spans[code].append((a,b))
           con=duckdb.connect('ashare.duckdb',read_only=True)
           days=[r[0] for r in con.execute("""SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2025-01-01' AND DATE '2026-09-24' ORDER BY 1""").fetchall()]
