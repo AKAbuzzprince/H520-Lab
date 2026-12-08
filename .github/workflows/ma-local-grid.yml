@@ -1,0 +1,183 @@
+name: Moving average local sensitivity
+on:
+  push:
+    paths:
+      - '.github/workflows/ma-local-grid.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  grid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas
+      - name: Run exploratory parameter grid and report aggregates
+        run: |
+          python -u - <<'PY'
+          import duckdb, numpy as np, pandas as pd, itertools, hashlib, json, time
+          from collections import Counter
+          t0=time.monotonic()
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          pool=c.execute("""SELECT DISTINCT baostock_code FROM security_master
+            WHERE list_date<=DATE '2026-09-24'
+            AND (delist_date IS NULL OR delist_date>DATE '2026-09-24')
+            AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""").fetchall()
+          roster=sorted((r[0] for r in pool),key=lambda x:hashlib.sha256(('DAILY_DATA_QA_V1:'+x).encode()).hexdigest())[:300]
+          assert hashlib.sha256(('\n'.join(roster)+'\n').encode()).hexdigest()=='887163c1f8a481755822cd869edfa4ef31bcdf853ae1d9aabb576bcd3d8831d5'
+          codes=[x for x in roster if x not in {'sh.600586','sz.002121','sh.600527','sz.002538','sh.603889'}]
+          assert len(codes)==295 and len(set(codes))==295
+          print('SCOPE',json.dumps({'n':len(codes),'hash':hashlib.sha256(('\n'.join(codes)+'\n').encode()).hexdigest(),'warmup':'2024-09-01','first_signal':'2025-01-01','snapshot_end':'2026-09-24','classification':'exploratory; incomplete historical exclusion list; survivor-conditioned roster'}),flush=True)
+          c.register('requested',pd.DataFrame({'baostock_code':codes}))
+          c.execute("""CREATE TEMP TABLE scope AS SELECT s.security_id,s.baostock_code FROM security_master s JOIN requested r USING(baostock_code) WHERE s.list_date<=DATE '2026-09-24' AND (s.delist_date IS NULL OR s.delist_date>DATE '2026-09-24')""")
+          assert c.execute('SELECT count(*),count(DISTINCT baostock_code),count(DISTINCT security_id) FROM scope').fetchone()==(295,295,295)
+          cal=c.execute("""SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY 1""").df().iloc[:,0]
+          dates=pd.DatetimeIndex(cal); assert dates.is_unique
+          idx=c.execute("""SELECT trade_date,open,close FROM index_daily WHERE baostock_code='sh.000905' AND trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY trade_date""").df()
+          assert len(idx)==len(dates) and pd.DatetimeIndex(idx.trade_date).equals(dates)
+          assert np.isfinite(idx[['open','close']].to_numpy()).all() and (idx[['open','close']]>0).all().all()
+          b=c.execute("""WITH selected AS (
+              SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+              WHERE trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24'
+            ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+            SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+            FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+            ORDER BY b.baostock_code,b.trade_date""").df()
+          assert not b.duplicated(['baostock_code','trade_date']).any()
+          assert not (b.factor_date>b.trade_date).any()
+          c.close()
+          def arr(g,col): return g[col].to_numpy(dtype=float,copy=True)
+          def rolling(x,n): return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n): return np.r_[np.full(n,np.nan),x[:-n]]
+          feats=[]; audit=Counter()
+          im_o=idx.open.to_numpy(); im_c=idx.close.to_numpy()
+          for si,code in enumerate(codes):
+              raw=b[b.baostock_code==code].set_index('trade_date')
+              g=raw.reindex(dates)
+              audit['securities_with_rows']+=int(len(raw)>0)
+              audit['raw_rows']+=len(raw)
+              audit['missing_calendar_rows']+=int(g.security_id.isna().sum())
+              op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=map(lambda col:arr(g,col),['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST'])
+              ao=op*fac; ac=cl*fac
+              tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+              normal=tradable&(st==0)
+              audit['normal_rows']+=int(normal.sum())
+              audit['suspended_rows']+=int((status==0).sum())
+              audit['ST_rows']+=int((st==1).sum())
+              audit['other_non_normal_rows']+=int(((status==1)&~tradable).sum())
+              # Quarantine material adjusted-price discontinuities versus prior ex-right reference.
+              prev=lag(ac,1)
+              bridge=np.abs(pre*fac/prev-1)>0.005
+              bridge &= np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+              audit['bridge_errors']+=int(bridge.sum())
+              for x in (ac,ao,vol,amt,turn): x[~tradable]=np.nan
+              ma5,ma20=rolling(ac,5),rolling(ac,20)
+              avol=rolling(vol,20); v5=rolling(vol,5)
+              vr=vol/lag(v5,1); vr520=v5/avol
+              t=rolling(turn,20); a=rolling(amt,20)/1e8
+              g5=100*(ac/lag(ac,5)-1); g20=100*(ac/lag(ac,20)-1)
+              # Same sixty-session warmup as previous experiment; missing/suspended sessions
+              # inside the actual feature window invalidate the signal, not silently compressed.
+              base=normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&(ma5<ma20)&(g5>0)&(ac>ma5)
+              mask=base&(dates>=pd.Timestamp('2025-01-01'))&(np.arange(len(dates))>=60)
+              audit['core_signal_rows']+=int(mask.sum())
+              audit['eligible_feature_rows']+=int((normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&(dates>=pd.Timestamp('2025-01-01'))&(np.arange(len(dates))>=60)).sum())
+              # A conservative 10% main-board price-limit proxy, with nearest cent.
+              upper=np.floor(pre*1.10*100+0.50000001)/100
+              lower=np.floor(pre*0.90*100+0.50000001)/100
+              for i in np.flatnonzero(mask):
+                  vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]
+                  if not np.isfinite(vals).all():continue
+                  out=[]
+                  for h in (5,10,15,20,25,30):
+                      j=i+1; k=i+h
+                      if k>=len(dates):
+                          out.append((0,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      if not normal[j] or op[j]>=upper[j]-1e-8:
+                          out.append((1,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      if not tradable[k] or st[k]!=0 or cl[k]<=lower[k]+1e-8:
+                          # Keep blocked cases and theoretical marks where possible; no assumption of fill.
+                          theoretical=ac[k]*(1-.00175)/(ao[j]*(1+.00175))-1 if np.isfinite(ac[k]) else np.nan
+                          out.append((2,theoretical,np.nan,np.nan,np.nan,np.nan));continue
+                      if bridge[j:k+1].any():
+                          out.append((3,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      gross=ac[k]/ao[j]
+                      net=gross*(1-.00175)/(1+.00175)-1
+                      net8=gross*(1-.0008)/(1+.0008)-1
+                      market=im_c[k]/im_o[j]-1
+                      out.append((4,net,net-market,net8,market,k))
+                  feats.append((si,i,*vals,out))
+          print('COVERAGE',json.dumps({**dict(audit),'calendar_days':len(dates),'signal_window_days':int((dates>=pd.Timestamp('2025-01-01')).sum()),'securities':295,'rows_by_year':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}}),flush=True)
+          assert len(feats)>0
+          A=np.array([f[:-1] for f in feats],dtype=float)
+          O=np.array([f[-1] for f in feats],dtype=float)
+          S=A[:,0].astype(int); I=A[:,1].astype(int)
+          assert np.all(np.diff(S)>=0)
+          year=dates.year.to_numpy()[I]
+          hs=[5,10,15,20,25,30]
+          def cooldown(mask):
+              last=np.full(len(codes),-10000,dtype=int); selected=[]
+              for i in np.flatnonzero(mask):
+                  s=S[i]; d=I[i]
+                  if d-last[s]>=20:
+                      last[s]=d; selected.append(i)
+              return np.array(selected,dtype=int)
+          def calc(sel,h,details=False):
+              j=hs.index(h)
+              o=O[sel,j]; status=o[:,0].astype(int)
+              v=sel[status==4]
+              ret=O[v,j,1]; ex=O[v,j,2]; n=len(v)
+              d={'signals':len(sel),'n':n,'immature':int((status==0).sum()),'entry_block':int((status==1).sum()),'exit_block':int((status==2).sum()),'factor_block':int((status==3).sum())}
+              if not n:return d
+              days=I[v]; unique,inv=np.unique(days,return_inverse=True)
+              de=np.bincount(inv,weights=ex)/np.bincount(inv)
+              order=np.argsort(ret)
+              trim=ex[order[:-2]]
+              w=ret[ret>0]; l=ret[ret<0]
+              d.update(stocks=int(len(np.unique(S[v]))),dates=int(len(unique)),net=float(ret.mean()),median=float(np.median(ret)),win=float((ret>0).mean()),payoff=float(w.mean()/-l.mean()) if len(w) and len(l) else None,excess=float(ex.mean()),date_excess=float(de.mean()),trim_excess=float(trim.mean()) if len(trim) else None,net8=float(O[v,j,3].mean()),p05=float(np.quantile(ret,.05)),worst=float(ret.min()))
+              if details:
+                  d['years']={str(y):{'n':int((year[v]==y).sum()),'net':float(ret[year[v]==y].mean()),'excess':float(ex[year[v]==y].mean())} for y in np.unique(year[v])}
+                  d['blocked_exit_theoretical_marks']=int(np.isfinite(o[status==2,1]).sum())
+                  d['mean_with_blocked_exit_marks']=float(np.r_[ret,o[status==2,1][np.isfinite(o[status==2,1])]].mean())
+              return d
+          def select(p,strict=False):
+              t,a,k,v,g,d=p
+              vv=A[:,4 if k=='daily' else 5]
+              return cooldown((A[:,2]>t if strict else A[:,2]>=t)&(A[:,3]>a if strict else A[:,3]>=a)&(vv>v if strict else vv>=v)&(A[:,6]<g)&(A[:,7]<d))
+          # General public parameter sensitivity infrastructure; aggregate output only.
+          params=list(itertools.product([1,1.5,2,2.5,3,3.5,4],[5,7.5,10,12.5,15,20,25,30],['avg5_20'],[.5,.6,.7,.8,.9,1.0],[3,4,5,6,8,10,12],[0,100000]))
+          results=[]; distinct=set(); axis={}
+          for k,p in enumerate(params):
+              sel=select(p); distinct.add(hashlib.sha256(sel.tobytes()).hexdigest())
+              r={str(h):calc(sel,h) for h in hs}
+              results.append((p,r))
+              if (k+1)%600==0:print('GRID_PROGRESS',k+1,len(params),flush=True)
+          # Predeclared descriptive screen; not a significance test.
+          qualified=[(p,r) for p,r in results if r['20']['n']>=100 and r['20'].get('stocks',0)>=30 and r['20'].get('dates',0)>=30]
+          qualified.sort(key=lambda z:z[1]['20']['date_excess'],reverse=True)
+          def record(p):
+              sel=select(p)
+              return {'p':p,'metrics':{str(h):calc(sel,h,True) for h in hs}}
+          print('GRID_COUNTS',json.dumps({'combinations':len(params),'distinct_signal_sequences':len(distinct),'qualified':len(qualified),'positive_date_excess':sum(r['20']['date_excess']>0 for p,r in qualified),'positive_net_and_trimmed_excess':sum(r['20']['net']>0 and r['20']['date_excess']>0 and r['20']['trim_excess']>0 for p,r in qualified),'min_mature_20':100,'min_stocks':30,'min_signal_dates':30,'seconds':round(time.monotonic()-t0,2)}),flush=True)
+          for p,r in qualified[:20]:
+              print('TOP',json.dumps(record(p),allow_nan=False),flush=True)
+          controls=[('A',(3,0,'avg5_20',.8,2,100000)),('B',(2,0,'avg5_20',.8,3,100000)),('C',(3,0,'avg5_20',.8,3,100000)),('D',(4,0,'avg5_20',.8,3,100000)),('E',(3,10,'daily',1.2,10,100000)),('G02',(3,10,'avg5_20',.8,10,100000)),('G02_lowturn',(2,10,'avg5_20',.8,10,100000)),('G02_rank1',(2,10,'avg5_20',.6,5,0))]
+          for label,p in controls:
+              print('CONTROL',json.dumps({'label':label,**record(p)},allow_nan=False),flush=True)
+          dg=(2,5,'daily',.8,100000,0); sel=select(dg,True)
+          print('CONTROL',json.dumps({'label':'F','p':dg,'metrics':{str(h):calc(sel,h,True) for h in hs}},allow_nan=False),flush=True)
+          for k in range(6):
+              groups={}
+              for p,r in qualified:groups.setdefault(str(p[k]),[]).append(r['20']['date_excess'])
+              print('AXIS',json.dumps({'axis':k,'stats':{key:{'n':len(v),'median':float(np.median(v)),'positive_share':float((np.array(v)>0).mean())} for key,v in groups.items()}}),flush=True)
+          # Unique local neighborhood around previously selected parameter point.
+          for p in itertools.product([2,3,4],[5,10,15,20,25,30],['avg5_20'],[.6,.8,1],[5,10,12],[100000]):
+              d=calc(select(p),20)
+              print('NEIGHBOR',json.dumps({'p':p,'metrics':d},allow_nan=False),flush=True)
+          print('GRID_COMPLETE_EXPLORATORY_ONLY',flush=True)
+          PY
