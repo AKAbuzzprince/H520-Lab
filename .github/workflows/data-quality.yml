@@ -1,0 +1,90 @@
+name: H520 Data Quality
+on:
+  push:
+    paths:
+      - '.github/workflows/data-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Restore and check source
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          pip install duckdb==2.0.1
+          python - <<'PY'
+          import duckdb, json
+          c = duckdb.connect('ashare.duckdb', read_only=True)
+          def report(name, sql):
+              r = c.execute(sql)
+              cols = [x[0] for x in r.description]
+              print(name, json.dumps([dict(zip(cols, x)) for x in r.fetchall()], default=str), flush=True)
+          print('BEGIN_QUALITY_AUDIT', flush=True)
+          report('COVERAGE', '''SELECT year(trade_date) AS yr, count(*) AS n,
+              count(distinct security_id) AS securities, count(distinct trade_date) AS dates,
+              min(trade_date) AS first_date, max(trade_date) AS last_date
+              FROM bars GROUP BY 1 ORDER BY 1''')
+          c.execute("""CREATE TEMP VIEW recent AS SELECT * FROM bars
+              WHERE trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24'""")
+          report('RECENT_FIELDS', '''SELECT year(trade_date) AS yr, tradestatus, adjustflag,
+              count(*) AS n, count(*) FILTER(WHERE turn IS NULL OR NOT isfinite(turn)) AS turn_missing,
+              count(*) FILTER(WHERE turn<0) AS turn_negative,
+              count(*) FILTER(WHERE turn>100) AS turn_over_100,
+              count(*) FILTER(WHERE turn=0) AS turn_zero,
+              quantile_cont(turn, [0.1,0.5,0.9,0.99]) FILTER(WHERE isfinite(turn)) AS turn_quantiles,
+              count(*) FILTER(WHERE volume IS NULL OR amount IS NULL OR volume<0 OR amount<0) AS invalid_volume_amount,
+              count(*) FILTER(WHERE open IS NULL OR high IS NULL OR low IS NULL OR close IS NULL OR
+                  NOT isfinite(open) OR NOT isfinite(high) OR NOT isfinite(low) OR NOT isfinite(close) OR
+                  least(open,high,low,close)<=0 OR high<greatest(open,close,low) OR low>least(open,close,high)) AS invalid_ohlc
+              FROM recent GROUP BY 1,2,3 ORDER BY 1,2,3''')
+          report('KEYS', '''SELECT 'bars' AS table_name, count(*) AS duplicate_keys, coalesce(sum(n-1),0) AS extra_rows FROM
+              (SELECT security_id,trade_date,count(*) n FROM recent GROUP BY 1,2 HAVING count(*)>1)
+              UNION ALL SELECT 'adj_factors',count(*),coalesce(sum(n-1),0) FROM
+              (SELECT security_id,ex_date,count(*) n FROM adj_factors GROUP BY 1,2 HAVING count(*)>1)
+              UNION ALL SELECT 'trade_calendar',count(*),coalesce(sum(n-1),0) FROM
+              (SELECT calendar_date,count(*) n FROM trade_calendar GROUP BY 1 HAVING count(*)>1)
+              UNION ALL SELECT 'security_master',count(*),coalesce(sum(n-1),0) FROM
+              (SELECT security_id,count(*) n FROM security_master GROUP BY 1 HAVING count(*)>1)''')
+          report('FACTOR_DOMAIN', '''SELECT count(*) AS n,
+              count(*) FILTER(WHERE back_factor IS NULL OR NOT isfinite(back_factor) OR back_factor<=0) AS invalid,
+              count(*) FILTER(WHERE security_id IS NULL OR ex_date IS NULL) AS missing_key,
+              min(ex_date) AS first_date,max(ex_date) AS last_date FROM adj_factors''')
+          report('CALENDAR_AND_MASTER', '''SELECT count(*) AS n,
+              count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM trade_calendar t WHERE t.calendar_date=b.trade_date AND t.is_trading_day=1)) AS outside_calendar,
+              count(*) FILTER(WHERE NOT EXISTS(SELECT 1 FROM security_master s WHERE s.security_id=b.security_id)) AS orphan_security,
+              count(*) FILTER(WHERE security_id IS NULL) AS missing_security_id,
+              count(*) FILTER(WHERE tradestatus=0 AND (volume>0 OR amount>0)) AS suspended_with_volume
+              FROM recent b''')
+          bad = c.execute('''SELECT count(*) FROM (SELECT security_id,ex_date FROM adj_factors
+                  GROUP BY 1,2 HAVING count(*)>1)''').fetchone()[0]
+          dup = c.execute('''SELECT count(*) FROM (SELECT security_id,trade_date FROM recent
+                  GROUP BY 1,2 HAVING count(*)>1)''').fetchone()[0]
+          if bad or dup:
+              print('FACTOR_BRIDGE_SKIPPED duplicate keys require quarantine')
+          else:
+              report('FACTOR_BRIDGE', '''WITH aligned AS (
+                  SELECT b.security_id,b.trade_date,b.close,b.preclose,f.back_factor,f.ex_date,
+                  lag(b.close) OVER w AS prev_close,
+                  lag(f.back_factor) OVER w AS prev_factor
+                  FROM recent b ASOF LEFT JOIN adj_factors f
+                  ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+                  WINDOW w AS (PARTITION BY b.security_id ORDER BY b.trade_date)
+              ), valid AS (
+                  SELECT *, prev_close/nullif(preclose,0) AS required_ratio
+                  FROM aligned WHERE trade_date>=DATE '2025-01-01' AND ex_date=trade_date
+                  AND prev_close>0 AND preclose>0 AND back_factor>0 AND prev_factor>0
+                  AND isfinite(back_factor) AND isfinite(prev_factor)
+              ) SELECT count(*) AS comparable_ex_dates,
+                  median(abs(back_factor/prev_factor/required_ratio-1)*10000) AS cumulative_ratio_median_error_bps,
+                  median(abs(back_factor/required_ratio-1)*10000) AS incremental_ratio_median_error_bps,
+                  median(abs(prev_factor/back_factor/required_ratio-1)*10000) AS inverse_ratio_median_error_bps,
+                  count(*) FILTER(WHERE abs(back_factor/prev_factor/required_ratio-1)<0.005) AS cumulative_within_50bps
+                  FROM valid''')
+          print('QUALITY_AUDIT_EXECUTED_NOT_CERTIFIED', flush=True)
+          c.close()
+          PY
