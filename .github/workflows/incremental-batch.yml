@@ -1,0 +1,122 @@
+name: Incremental daily data batch audit
+on:
+  push:
+    paths:
+      - '.github/workflows/incremental-batch.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Collect and audit recent daily records
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 baostock
+          python -u - <<'PY'
+          import duckdb, baostock as bs, hashlib, json, math, time, csv, tempfile, pathlib, urllib.request, urllib.parse
+          from collections import Counter
+          start,end='2026-09-25','2026-12-07'
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          pool=c.execute("""SELECT DISTINCT baostock_code FROM security_master
+            WHERE list_date<=DATE '2026-09-24'
+              AND (delist_date IS NULL OR delist_date>DATE '2026-09-24')
+              AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""").fetchall()
+          c.close()
+          codes=sorted((r[0] for r in pool),key=lambda x: hashlib.sha256(('DAILY_DATA_QA_V1:'+x).encode()).hexdigest())[:300]
+          assert len(codes)==300 and len(set(codes))==300
+          print('BATCH_LOCK',json.dumps({'count':len(codes),'candidate_pool':len(pool),'sha256':hashlib.sha256(('\n'.join(codes)+'\n').encode()).hexdigest(),'start':start,'end':end,'purpose':'data quality only, not a strategy or independent sample lock'}),flush=True)
+          fields='date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST'
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          def rows(q):
+              if q.error_code!='0': raise RuntimeError(q.error_code+':'+q.error_msg)
+              out=[]
+              while q.next(): out.append(q.get_row_data())
+              if q.error_code!='0': raise RuntimeError(q.error_code+':'+q.error_msg)
+              return out
+          days={x[0] for x in rows(bs.query_trade_dates(start_date=start,end_date=end)) if x[1]=='1'}
+          assert days and max(days)==end
+          print('EXPECTED_CALENDAR',json.dumps({'days':len(days),'first':min(days),'last':max(days)}),flush=True)
+          stats=Counter()
+          errors=Counter()
+          completed=[]
+          last_rows={}
+          manifest=[]
+          t0=time.monotonic()
+          def num(s):
+              v=float(s)
+              if not math.isfinite(v): raise ValueError('nonfinite')
+              return v
+          with tempfile.TemporaryDirectory() as folder:
+              raw=pathlib.Path(folder)/'bars.csv'
+              with raw.open('w',newline='',encoding='utf-8') as f:
+                  w=csv.writer(f); w.writerow(fields.split(','))
+                  for k,code in enumerate(codes,1):
+                      stats['attempted']+=1
+                      try:
+                          r=rows(bs.query_history_k_data_plus(code,fields,start_date=start,end_date=end,frequency='d',adjustflag='3'))
+                          stats['query_ok']+=1
+                          w.writerows(r)
+                          h=hashlib.sha256(json.dumps(r,separators=(',',':')).encode()).hexdigest()
+                          dates=Counter(x[0] for x in r)
+                          missing=len(days-set(dates)); extra=len(set(dates)-days); dup=sum(n-1 for n in dates.values())
+                          stats['raw_rows']+=len(r); stats['missing_dates']+=missing; stats['extra_dates']+=extra; stats['duplicate_rows']+=dup
+                          invalid=0; susp=0; traded=0
+                          for x in r:
+                              try:
+                                  if len(x)!=13 or x[1]!=code or x[9]!='3' or x[11] not in ('0','1'): raise ValueError('schema/status')
+                                  if x[11]=='0':
+                                      susp+=1
+                                      if any(v not in ('','0','0.0') and num(v)!=0 for v in (x[7],x[8])): raise ValueError('suspended volume')
+                                      continue
+                                  traded+=1
+                                  op,hi,lo,cl,pre,vol,amt,turn=map(num,[*x[2:9],x[10]])
+                                  if min(op,hi,lo,cl,pre)<=0 or hi<max(op,lo,cl) or lo>min(op,hi,cl) or min(vol,amt,turn)<0 or turn>100: raise ValueError('domain')
+                                  if x[0]==end: last_rows[code]=x
+                              except (ValueError,IndexError,TypeError): invalid+=1
+                          stats['traded_rows']+=traded; stats['suspended_rows']+=susp; stats['invalid_rows']+=invalid
+                          if not (missing or extra or dup or invalid): stats['quality_pass']+=1; completed.append(code)
+                          else: stats['quality_fail']+=1
+                          manifest.append((code,len(r),missing,extra,dup,invalid,h))
+                      except Exception as e:
+                          stats['query_failed']+=1; errors[type(e).__name__]+=1
+                          manifest.append((code,'error',type(e).__name__))
+                      if k%50==0: print('BATCH_PROGRESS',k,json.dumps(dict(stats)),flush=True)
+                      time.sleep(0.25)
+              stats['raw_file_bytes']=raw.stat().st_size
+              raw_hash=hashlib.sha256(raw.read_bytes()).hexdigest()
+              manifest_hash=hashlib.sha256(json.dumps(manifest,separators=(',',':')).encode()).hexdigest()
+              print('BATCH_RESULT',json.dumps({'counts':dict(stats),'errors':dict(errors),'expected_rows':len(days)*len(codes),'raw_sha256':raw_hash,'manifest_sha256':manifest_hash,'seconds':round(time.monotonic()-t0,2),'raw_retention':'temporary runner only; not redistributed'}),flush=True)
+          bs.logout()
+          # Fixed deterministic cross-source audit sample; no strategy outcomes.
+          cross=Counter()
+          for code in completed[:12]:
+              cross['attempted']+=1
+              if code not in last_rows: cross['not_trading_on_end']+=1; continue
+              try:
+                  symbol=code.split('.')[1]
+                  p={'secid':('1.' if code.startswith('sh.') else '0.')+symbol,'klt':'101','fqt':'0','beg':end.replace('-',''),'end':end.replace('-',''),'fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','ut':'fa5fd1943c7b386f172d6893dbfba10b'}
+                  req=urllib.request.Request('https://push2his.eastmoney.com/api/qt/stock/kline/get?'+urllib.parse.urlencode(p),headers={'User-Agent':'Mozilla/5.0','Referer':'https://quote.eastmoney.com/'})
+                  with urllib.request.urlopen(req,timeout=12) as res: payload=json.load(res)
+                  rr=(payload.get('data') or {}).get('klines') or []
+                  if len(rr)!=1: cross['missing_or_duplicate']+=1; continue
+                  a=rr[0].split(','); b=last_rows[code]
+                  if a[0]!=end: cross['date_mismatch']+=1; continue
+                  cross['received']+=1
+                  checks={
+                    'ohlc':all(abs(num(a[i])-num(b[j]))<=0.011 for i,j in [(1,2),(2,5),(3,3),(4,4)]),
+                    'volume':abs(num(a[5])*100-num(b[7]))<=100,
+                    'amount':abs(num(a[6])-num(b[8]))<=max(100,num(b[8])*0.001),
+                    'turn':abs(num(a[10])-num(b[10]))<=0.021}
+                  for name,ok in checks.items(): cross[name+('_pass' if ok else '_fail')]+=1
+                  if all(checks.values()): cross['all_fields_pass']+=1
+              except Exception as e: cross['source_error']+=1
+              time.sleep(0.5)
+          print('CROSS_SOURCE_RESULT',json.dumps(dict(cross)),flush=True)
+          print('BATCH_AUDIT_COMPLETE_NO_STRATEGY_NO_HOLDOUT',flush=True)
+          PY
