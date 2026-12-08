@@ -1,0 +1,67 @@
+name: Historical CSI1000 universe audit
+on:
+  push:
+    paths:
+      - '.github/workflows/csi1000-universe-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Inspect historical constituent membership from public pinned snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          curl -fL --retry 2 --max-time 180 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1
+          python -u - <<'PY'
+          import zipfile, hashlib, re, datetime as dt, json, collections
+          import duckdb
+          from pathlib import PurePosixPath
+          z=zipfile.ZipFile('cn_data.zip')
+          names=[n for n in z.namelist() if PurePosixPath(n).name.lower()=='csi1000.txt' and '/instruments/' in n]
+          print('MEMBERSHIP_FILE',json.dumps({'candidates':names,'archive_entries':len(z.namelist())}),flush=True)
+          assert len(names)==1,'Missing or ambiguous CSI1000 instrument file'
+          raw=z.read(names[0])
+          lines=raw.decode('utf-8-sig').strip().splitlines()
+          spans=collections.defaultdict(list)
+          for l in lines:
+              fields=l.split()
+              assert len(fields)==3,repr(l[:100])
+              code,aa,bb=fields
+              assert re.fullmatch(r'(SH|SZ)[0-9]{6}',code.upper()),code
+              a,b=dt.date.fromisoformat(aa),dt.date.fromisoformat(bb)
+              assert a<=b
+              code=code[:2].lower()+'.'+code[2:]
+              spans[code].append((a,b))
+          con=duckdb.connect('ashare.duckdb',read_only=True)
+          days=[r[0] for r in con.execute("""SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2025-01-01' AND DATE '2026-09-24' ORDER BY 1""").fetchall()]
+          master=collections.defaultdict(list)
+          for code,start,end in con.execute('SELECT baostock_code,list_date,delist_date FROM security_master').fetchall():
+              master[code].append((start,end))
+          assert len(days)==421
+          union=set(); mb_union=set(); counts=[]; mb_counts=[]; unmatched=set(); missing_days=0; duplicate_active=0; board=collections.Counter()
+          for d in days:
+              active=set()
+              for code,ss in spans.items():
+                  n=sum(a<=d<=b for a,b in ss)
+                  if n:
+                      active.add(code)
+                      duplicate_active+=max(0,n-1)
+              mb={s for s in active if re.fullmatch(r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}',s)}
+              counts.append(len(active)); mb_counts.append(len(mb)); union.update(active);mb_union.update(mb)
+              if len(active)<950 or len(active)>1050:missing_days+=1
+              for code in active:
+                  if not any(a is not None and a<=d and (b is None or d<=b) for a,b in master[code]):unmatched.add(code)
+          for x in union:
+              if x in mb_union:board['mainboard']+=1
+              elif x.startswith('sz.30'):board['chinext']+=1
+              elif x.startswith('sh.68'):board['star']+=1
+              else:board['other']+=1
+          print('MEMBERSHIP_AUDIT',json.dumps({'source_revision':'ee0fa6b2299cb5e927d2df491888c84f6c9c027a','source_file':names[0],'sha256':hashlib.sha256(raw).hexdigest(),'span_rows':len(lines),'all_unique_codes':len(spans),'first_span':str(min(a for ss in spans.values() for a,b in ss)),'last_span':str(max(b for ss in spans.values() for a,b in ss)),'calendar_days':len(days),'active_min':min(counts),'active_max':max(counts),'active_first':counts[0],'active_last':counts[-1],'active_outside_950_1050_days':missing_days,'mainboard_min':min(mb_counts),'mainboard_max':max(mb_counts),'unique_active_codes':len(union),'unique_mainboard_codes':len(mb_union),'unique_by_board':dict(board),'unmatched_codes':len(unmatched),'overlapping_active_records':duplicate_active,'checkpoints':[{ 'date':str(days[i]),'active':counts[i],'mainboard':mb_counts[i]} for i in [0,90,180,243,300,420]],'classification':'source audit only; no raw data redistributed'}),flush=True)
+          PY
