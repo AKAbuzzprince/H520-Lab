@@ -51,7 +51,7 @@ jobs:
           assert not b.duplicated(['baostock_code','trade_date']).any()
           assert not (b.factor_date>b.trade_date).any()
           c.close()
-          def arr(g,col): return g[col].to_numpy(dtype=float)
+          def arr(g,col): return g[col].to_numpy(dtype=float,copy=True)
           def rolling(x,n): return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
           def lag(x,n): return np.r_[np.full(n,np.nan),x[:-n]]
           feats=[]; audit=Counter()
