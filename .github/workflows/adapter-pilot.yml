@@ -1,0 +1,64 @@
+name: Market data adapter pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/adapter-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Verify read-only adapter on previously used engineering sample
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          pip install duckdb==2.0.1
+          python - <<'PY'
+          import duckdb,json
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          # Only previously used engineering instruments and dates; no outcomes.
+          c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,symbol FROM security_master WHERE symbol IN ('600110','600111')""")
+          assert c.execute('SELECT count(*) FROM scope').fetchone()[0]==2
+          c.execute("""CREATE TEMP TABLE calendar AS SELECT calendar_date AS d FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2026-01-05' AND DATE '2026-09-24'""")
+          c.execute("""CREATE TEMP TABLE pilot AS
+            SELECT b.*, coalesce(f.back_factor,1.0) AS factor,
+                   f.ex_date AS factor_date, b.open*coalesce(f.back_factor,1.0) AS adj_open,
+                   b.close*coalesce(f.back_factor,1.0) AS adj_close
+            FROM (SELECT b.* FROM bars b JOIN scope s USING(security_id)
+            WHERE b.trade_date BETWEEN DATE '2026-01-05' AND DATE '2026-09-24') b
+            ASOF LEFT JOIN (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id)
+            WHERE ex_date<=DATE '2026-09-24') f
+            ON b.security_id=f.security_id AND b.trade_date>=f.ex_date""")
+          def report(label,q):
+              r=c.execute(q); cols=[x[0] for x in r.description]
+              print(label,json.dumps([dict(zip(cols,x)) for x in r.fetchall()],default=str),flush=True)
+          report('PILOT_COVERAGE',"""SELECT (SELECT count(*) FROM scope) AS instruments,
+            (SELECT count(*) FROM calendar) AS trading_days,
+            (SELECT count(*) FROM scope CROSS JOIN calendar) AS expected_rows,
+            count(*) AS actual_rows, count(*) FILTER(WHERE tradestatus=1) AS traded_rows,
+            count(*) FILTER(WHERE tradestatus=0) AS suspended_rows,
+            count(*) FILTER(WHERE tradestatus=1 AND (turn IS NULL OR volume<=0 OR amount<=0 OR adj_open<=0 OR adj_close<=0 OR NOT isfinite(adj_open) OR NOT isfinite(adj_close))) AS invalid_traded_rows,
+            count(*) FILTER(WHERE factor_date IS NULL) AS no_prior_factor_rows,
+            count(*) FILTER(WHERE factor_date>trade_date) AS future_factor_rows
+            FROM pilot""")
+          report('PILOT_MISSING',"""SELECT count(*) AS missing_calendar_rows FROM scope s CROSS JOIN calendar t LEFT JOIN pilot p ON p.security_id=s.security_id AND p.trade_date=t.d WHERE p.security_id IS NULL""")
+          report('PILOT_DUPLICATES',"""SELECT count(*) AS duplicate_keys FROM (SELECT security_id,trade_date FROM pilot GROUP BY 1,2 HAVING count(*)>1)""")
+          report('PILOT_FACTOR_CONTINUITY',"""WITH w AS (SELECT *,lag(close) OVER z AS prior_raw, lag(adj_close) OVER z AS prior_adjusted FROM pilot WINDOW z AS (PARTITION BY security_id ORDER BY trade_date))
+            SELECT count(*) AS comparisons,
+            count(*) FILTER(WHERE abs(preclose*factor/prior_adjusted-1)>0.005) AS errors_over_50bps,
+            count(*) FILTER(WHERE factor_date=trade_date) AS ex_dates
+            FROM w WHERE prior_adjusted>0 AND preclose>0 AND tradestatus=1""")
+          report('PILOT_WINDOW',"""WITH w AS (
+            SELECT s.security_id,t.d,p.tradestatus,p.turn,p.adj_close,p.volume,p.amount,
+             count(p.security_id) OVER (PARTITION BY s.security_id ORDER BY t.d ROWS BETWEEN 60 PRECEDING AND 1 PRECEDING) AS warmup,
+             count(*) FILTER(WHERE p.tradestatus=1 AND p.turn>=0 AND p.adj_close>0 AND p.volume>0 AND p.amount>0) OVER (PARTITION BY s.security_id ORDER BY t.d ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS complete_window
+             FROM scope s CROSS JOIN calendar t LEFT JOIN pilot p ON p.security_id=s.security_id AND p.trade_date=t.d)
+             SELECT count(*) FILTER(WHERE warmup=60 AND complete_window=20) AS feature_eligible_rows,
+             count(*) FILTER(WHERE warmup<60) AS insufficient_warmup_rows,
+             count(*) FILTER(WHERE warmup=60 AND complete_window<20) AS incomplete_feature_window_rows FROM w""")
+          print('ADAPTER_PILOT_COMPLETE_NO_RETURNS_NO_HOLDOUT',flush=True)
+          PY
