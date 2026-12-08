@@ -1,0 +1,33 @@
+name: Recover batch universe manifest
+on:
+  push:
+    paths:
+      - '.github/workflows/universe-manifest.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  manifest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Recover deterministic roster without reading prices
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 180 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          pip install duckdb==2.0.1
+          python -u - <<'PY'
+          import duckdb,hashlib,json
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          pool=c.execute("""SELECT DISTINCT baostock_code FROM security_master
+            WHERE list_date<=DATE '2026-09-24'
+            AND (delist_date IS NULL OR delist_date>DATE '2026-09-24')
+            AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""").fetchall()
+          c.close()
+          codes=sorted((r[0] for r in pool),key=lambda x:hashlib.sha256(('DAILY_DATA_QA_V1:'+x).encode()).hexdigest())[:300]
+          h=hashlib.sha256(('\n'.join(codes)+'\n').encode()).hexdigest()
+          assert h=='887163c1f8a481755822cd869edfa4ef31bcdf853ae1d9aabb576bcd3d8831d5'
+          print('ROSTER',json.dumps(codes),flush=True)
+          print('ROSTER_AUDIT',json.dumps({'n':len(codes),'pool':len(pool),'sha256':h,'scope':'metadata only; no development or holdout permission inferred'}),flush=True)
+          PY
