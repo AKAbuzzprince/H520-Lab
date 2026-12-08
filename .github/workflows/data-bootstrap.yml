@@ -1,23 +1,27 @@
-name: Data bootstrap
+name: H520 Data Audit
 on:
   push:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  verify:
+  audit:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Download and verify
+      - name: Restore and audit database
         run: |
           set -euo pipefail
           curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
           echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
-          pip install duckdb
+          pip install duckdb==2.0.1
           python - <<'PY'
           import duckdb
           c = duckdb.connect('ashare.duckdb', read_only=True)
-          print(c.execute('SHOW TABLES').fetchall())
-          print('HASH_AND_SCHEMA_VERIFIED')
+          for (t,) in c.execute('SHOW TABLES').fetchall():
+              q = '"' + t.replace('"', '""') + '"'
+              print('\nTABLE:', t)
+              print('ROWS:', c.execute(f'SELECT COUNT(*) FROM {q}').fetchone())
+              print('SCHEMA:', c.execute(f'DESCRIBE {q}').fetchall())
+          print('DATA_AUDIT_COMPLETE')
           PY
