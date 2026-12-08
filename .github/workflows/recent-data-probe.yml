@@ -1,0 +1,44 @@
+name: Recent daily data connectivity
+on:
+  push:
+    paths:
+      - '.github/workflows/recent-data-probe.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe existing engineering symbols only
+        run: |
+          python - <<'PY'
+          import urllib.request, urllib.parse, json, hashlib
+          for symbol in ('600110','600111'):
+              p={'secid':'1.'+symbol,'klt':'101','fqt':'0','beg':'20261207','end':'20261207','fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','ut':'fa5fd1943c7b386f172d6893dbfba10b'}
+              url='https://push2his.eastmoney.com/api/qt/stock/kline/get?'+urllib.parse.urlencode(p)
+              try:
+                  req=urllib.request.Request(url,headers={'User-Agent':'Mozilla/5.0','Referer':'https://quote.eastmoney.com/'})
+                  with urllib.request.urlopen(req,timeout=12) as resp: body=resp.read()
+                  rows=(json.loads(body).get('data') or {}).get('klines') or []
+                  valid=sum(len(r.split(','))==11 and r.split(',')[0]=='2026-12-07' and all(r.split(',')[i] not in ('','-') for i in (1,2,3,4,5,6,10)) for r in rows)
+                  print('HTTP_PROBE',json.dumps({'symbol':symbol,'rows':len(rows),'valid':valid,'sha256':hashlib.sha256(body).hexdigest()}),flush=True)
+              except Exception as e: print('HTTP_PROBE_ERROR',symbol,type(e).__name__,str(e)[:120],flush=True)
+          PY
+          if python -m pip install --disable-pip-version-check baostock; then
+            timeout 55 python -u - <<'PY' || echo "BAOSTOCK_PROBE_FAILED_OR_TIMED_OUT"
+          import baostock as bs,json,hashlib
+          lg=bs.login()
+          print('BAOSTOCK_LOGIN',lg.error_code,lg.error_msg,flush=True)
+          if lg.error_code=='0':
+              for sym in ('sh.600110','sh.600111'):
+                  q=bs.query_history_k_data_plus(sym,'date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST',start_date='2026-12-07',end_date='2026-12-07',frequency='d',adjustflag='3')
+                  rows=[]
+                  while q.error_code=='0' and q.next(): rows.append(q.get_row_data())
+                  valid=sum(len(x)==13 and x[0]=='2026-12-07' and all(x[i] not in ('','-') for i in (2,3,4,5,7,8,10)) for x in rows)
+                  print('BAOSTOCK_PROBE',json.dumps({'symbol':sym,'error':q.error_code,'rows':len(rows),'valid':valid,'sha256':hashlib.sha256(json.dumps(rows).encode()).hexdigest()}),flush=True)
+              bs.logout()
+          PY
+          fi
+          echo 'CONNECTIVITY_ONLY_NO_SIGNALS_OR_RETURNS'
