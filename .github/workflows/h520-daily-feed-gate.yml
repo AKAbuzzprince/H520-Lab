@@ -1,0 +1,123 @@
+name: H520-DAILY-FEED gated daily availability
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-daily-feed-gate.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '15 12 * * 1-5'
+permissions:
+  contents: read
+concurrency:
+  group: h520-daily-feed-gate
+  cancel-in-progress: false
+jobs:
+  daily_gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+    steps:
+      - name: Install pinned client and set up aggregate-only audit
+        run: |
+          set -euo pipefail
+          mkdir -p dailyqa wheel
+          python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
+          echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
+          python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl pandas numpy
+      - name: Check exchange session, coverage, fields and factor response
+        run: |
+          cat > daily_gate.py <<'PY'
+          import os, sys, re, json, time, hashlib, math
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+          import baostock as bs
+          import pandas as pd
+          import numpy as np
+          t0=time.monotonic()
+          now=lambda:datetime.now(timezone.utc).isoformat()
+          china=datetime.now(ZoneInfo('Asia/Shanghai'))
+          # Push is a fixed development-day smoke test, never a prospective observation.
+          mode='DEVELOPMENT_SMOKE' if os.environ.get('EVENT_NAME')=='push' else 'FEED_AVAILABILITY_ONLY'
+          day='2026-09-24' if mode=='DEVELOPMENT_SMOKE' else china.date().isoformat()
+          def emit(tag,data):
+              d={'tag':tag,'date':day,'mode':mode,'observed_at_utc':now(),'data':data}
+              line=json.dumps(d,ensure_ascii=False,allow_nan=False)
+              print('DAILY_GATE '+line,flush=True)
+              with open('dailyqa/results.jsonl','a',encoding='utf-8') as f:f.write(line+'\n')
+          def read(rs):
+              if str(rs.error_code)!='0':raise RuntimeError(str(rs.error_code)+':'+str(rs.error_msg))
+              rows=[]
+              while rs.next():rows.append(rs.get_row_data())
+              if str(rs.error_code)!='0':raise RuntimeError(str(rs.error_code)+':'+str(rs.error_msg))
+              return pd.DataFrame(rows,columns=rs.fields)
+          def digest(df):return hashlib.sha256(df.to_csv(index=False).encode()).hexdigest()
+          def gate(x,msg):
+              if not x:raise ValueError(msg)
+          if mode!='DEVELOPMENT_SMOKE':
+              if not ('2026-12-10'<=day<='2027-06-30'):
+                  emit('SKIP',{'reason':'outside pre-existing proposed interval'});sys.exit(0)
+              if china.hour<20:
+                  emit('SKIP',{'reason':'before 20:00 China time'});sys.exit(0)
+          emit('BEGIN',{'archive':'aggregate QA only; no raw data or candidate list uploaded; not prospective strategy observation','source':'BaoStock 0.9.4','coverage_denominator':'same-provider mainboard roster; exchange roster not independently certified','paid_services':False})
+          lg=bs.login()
+          if str(lg.error_code)!='0':
+              emit('HOLD',{'phase':'login','error_code':str(lg.error_code)});sys.exit(2)
+          try:
+              cal=read(bs.query_trade_dates(start_date=day,end_date=day))
+              gate(len(cal)==1 and cal.calendar_date.iloc[0]==day,'calendar missing or wrong date')
+              if str(cal.is_trading_day.iloc[0])=='0':
+                  emit('NON_TRADING_DAY',{});sys.exit(0)
+              gate(str(cal.is_trading_day.iloc[0])=='1','unknown calendar state')
+              pat=r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'
+              roster=read(bs.query_all_stock(day=day))
+              gate('code' in roster,'roster schema')
+              rc=set(roster.loc[roster.code.str.fullmatch(pat),'code'])
+              gate(len(rc)>=2500,'roster too small')
+              b=read(bs.query_daily_history_k_AStock(date=day))
+              req={'code','date','open','high','low','close','preclose','volume','amount','turn','tradestatus','isST','adjustflag'}
+              gate(req<=set(b.columns),'daily schema missing: '+','.join(sorted(req-set(b.columns))))
+              gate(len(b)>0 and set(b.date)=={day},'empty/stale/wrong date')
+              gate(not b.duplicated(['code','date']).any(),'duplicate daily key')
+              m=b[b.code.str.fullmatch(pat)].copy()
+              codes=set(m.code)
+              coverage=len(codes&rc)/len(rc)
+              emit('COVERAGE',{'all_rows':len(b),'mainboard_rows':len(m),'roster_count':len(rc),'coverage':coverage,'missing':len(rc-codes),'extra':len(codes-rc),'payload_sha256_csv':digest(b)})
+              gate(coverage>=.98 and not codes-rc,'coverage or roster mismatch')
+              gate(set(m.adjustflag)=={'3'},'unexpected adjustment flag')
+              gate(set(m.tradestatus)<= {'0','1'} and set(m.isST)<= {'0','1'},'unknown status')
+              n=m.loc[m.tradestatus=='1']
+              gate(len(n)>0,'no trading mainboard stocks')
+              f=['open','high','low','close','preclose','volume','amount','turn']
+              x=n[f].apply(pd.to_numeric,errors='coerce')
+              valid=np.isfinite(x).all(axis=1)&(x[['open','high','low','close','preclose','volume','amount']]>0).all(axis=1)&(x.turn>=0)&(x.turn<=100)&(x.high>=x[['open','close']].max(axis=1))&(x.low<=x[['open','close']].min(axis=1))
+              emit('FIELDS',{'active':len(n),'suspended':int((m.tradestatus=='0').sum()),'active_st':int((n.isST=='1').sum()),'invalid_active':int((~valid).sum())})
+              gate(bool(valid.all()),'invalid active OHLCV/turnover')
+              a=read(bs.query_daily_adjust_factor(date=day))
+              needed={'code','dividOperateDate','backAdjustFactor','foreAdjustFactor','adjustFactor'}
+              gate(needed<=set(a.columns),'factor schema')
+              gate(not a.duplicated(['code','dividOperateDate']).any(),'duplicate factor')
+              gate(len(a)==0 or set(a.dividOperateDate)=={day},'factor date mismatch')
+              v=a[['backAdjustFactor','foreAdjustFactor','adjustFactor']].apply(pd.to_numeric,errors='coerce')
+              gate(bool((np.isfinite(v)&(v>0)).all().all()),'invalid factor value')
+              emit('FACTOR_RESPONSE',{'rows':len(a),'mainboard_rows':int(a.code.str.fullmatch(pat).sum()),'payload_sha256_csv':digest(a),'empty_response_is_not_proof_of_no_actions':len(a)==0})
+              emit('PASS_FEED_ONLY',{'elapsed_seconds':time.monotonic()-t0,'strategy_ready':False,'remaining':['confirm lawful private archive and free budget','verify holdout boundary and acquire warmup only','reconcile prospective protocol','independent exchange roster and factor continuity','implement and test shadow ledger']})
+          except Exception as e:
+              # Do not print source payloads or stock identifiers.
+              emit('HOLD',{'phase':'quality gate','error_type':type(e).__name__,'error':str(e)[:180] if isinstance(e,ValueError) else 'provider or processing failure'})
+              raise SystemExit(2)
+          finally:bs.logout()
+          PY
+          set +e
+          timeout 340s python -u daily_gate.py
+          code=$?
+          printf '{"exit_code":%s}\n' "$code" | tee dailyqa/exit.json
+          exit "$code"
+      - name: Upload only aggregate diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-daily-feed-qa
+          path: dailyqa/
+          retention-days: 90
+          if-no-files-found: error
