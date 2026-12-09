@@ -1,0 +1,85 @@
+name: H520 alternative public daily data probe
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-http-probe.yml'
+  workflow_dispatch:
+    inputs:
+      signal_date:
+        description: 'Completed session YYYY-MM-DD'
+        required: true
+        default: '2026-12-09'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --disable-pip-version-check requests pandas
+      - name: Validate independent HTTP data source
+        env:
+          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
+        run: |
+          python -u - <<'PY'
+          import os,json,pathlib,requests,pandas as pd,time
+          from datetime import date
+          d=date.fromisoformat(os.environ['SIGNAL_DATE']).isoformat()
+          start='20240901'
+          out=pathlib.Path('live_http');out.mkdir(exist_ok=True)
+          codes={'600802':5.18,'001233':45.07,'600593':33.66,'002780':11.98}
+          baseline_date='2026-12-09'
+          report={'date':d,'source':'Eastmoney public historical K-line endpoint','scope':'data connectivity only; no certified F60 signal','stocks':[]}
+          columns=['date','open','close','high','low','volume_lots','amount_cny','amplitude_pct','change_pct','change_cny','turn_pct']
+          def get(secid,flag):
+              r=requests.get('https://push2his.eastmoney.com/api/qt/stock/kline/get',params={'secid':secid,'fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','klt':101,'fqt':flag,'beg':start,'end':d.replace('-',''),'lmt':1000},timeout=20)
+              r.raise_for_status()
+              obj=r.json()
+              if not obj.get('data') or not obj['data'].get('klines'):raise ValueError('no kline data')
+              rows=[x.split(',') for x in obj['data']['klines']]
+              df=pd.DataFrame(rows,columns=columns)
+              if df.date.duplicated().any() or not df.date.is_monotonic_increasing or df.date.iloc[-1]!=d:raise ValueError('stale or invalid dates')
+              for col in columns[1:]:df[col]=pd.to_numeric(df[col],errors='raise')
+              if df.isna().any().any():raise ValueError('missing fields')
+              return df
+          try:
+              cal=get('1.000001',0)
+              cal[['date']].to_csv(out/'index_session_proxy.csv',index=False)
+              report['calendar_proxy']={'source':'Shanghai Composite daily bars, not official exchange calendar','sessions':len(cal),'last':cal.date.iloc[-1]}
+          except Exception as e:
+              cal=None;report['calendar_error']=str(e)
+          for code,expected in codes.items():
+              item={'code':code}
+              try:
+                  secid=('1.' if code.startswith('6') else '0.')+code
+                  raw=get(secid,0);time.sleep(.5);adj=get(secid,1)
+                  raw.to_csv(out/(code+'_raw.csv'),index=False);adj.to_csv(out/(code+'_qfq.csv'),index=False)
+                  if not raw.date.equals(adj.date):raise ValueError('adjusted date mismatch')
+                  if cal is None:raise ValueError('no calendar proxy')
+                  sessions=cal.loc[cal.date>=raw.date.iloc[0],'date']
+                  gaps=sorted(set(sessions)-set(raw.date))
+                  item.update(rows=len(raw),first=raw.date.iloc[0],last=raw.date.iloc[-1],close=float(raw.close.iloc[-1]),turn=float(raw.turn_pct.iloc[-1]),missing_sessions=len(gaps),missing_dates=gaps[:20])
+                  if d==baseline_date and abs(item['close']-expected)>.005:raise ValueError('close differs from supplied screenshot')
+                  if len(raw)<61:raise ValueError('insufficient history')
+                  if raw.volume_lots.iloc[-1]<=0 or raw.turn_pct.iloc[-1]<=0:raise ValueError('invalid latest volume or turn')
+                  item['status']='ok'
+              except Exception as e:item.update(status='failed',error=str(e))
+              report['stocks'].append(item)
+              print('LIVE_HTTP_STOCK',json.dumps(item,ensure_ascii=False),flush=True)
+              time.sleep(.5)
+          report['status']='DATA_REACHED' if cal is not None and all(x['status']=='ok' for x in report['stocks']) else 'BLOCKED'
+          report['limitations']=['no historical ST/status field; missing sessions are not assumed tradable','index bars are calendar proxy','front-adjusted prices and turnover require parity checks against original snapshot before use','not a signal certification']
+          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+          print('LIVE_HTTP_REPORT',json.dumps(report,ensure_ascii=False),flush=True)
+          if report['status']!='DATA_REACHED':raise SystemExit(1)
+          PY
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-live-http-probe
+          path: live_http/
+          if-no-files-found: warn
