@@ -1,0 +1,92 @@
+name: H520 live data connectivity probe
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-data-probe.yml'
+  workflow_dispatch:
+    inputs:
+      signal_date:
+        description: 'Confirmed completed session (YYYY-MM-DD)'
+        required: true
+        default: '2026-12-09'
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install public data client
+        run: python -m pip install --disable-pip-version-check baostock pandas
+      - name: Check real daily data and calendar
+        env:
+          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
+        run: |
+          python -u - <<'PY'
+          import baostock as bs, pandas as pd, json, pathlib, importlib.metadata
+          from datetime import date
+          import os
+          d=date.fromisoformat(os.environ['SIGNAL_DATE']).isoformat()
+          start='2024-09-01'
+          assert d>=start
+          out=pathlib.Path('live_probe');out.mkdir(exist_ok=True)
+          fields='date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST'
+          codes=('sh.600802','sz.001233','sh.600593','sz.002780')
+          report={'signal_date':d,'start':start,'source':'BaoStock public API','version':importlib.metadata.version('baostock'),'scope':'connectivity and freshness only; no F60 signal or trading','stocks':[]}
+          def get(rs):
+              if rs.error_code!='0':raise RuntimeError(str(rs.error_code)+': '+str(rs.error_msg))
+              rows=[]
+              while rs.next(): rows.append(rs.get_row_data())
+              if rs.error_code!='0':raise RuntimeError(str(rs.error_code)+': '+str(rs.error_msg))
+              return pd.DataFrame(rows,columns=rs.fields)
+          failures=[]
+          login=bs.login()
+          try:
+              if login.error_code!='0': raise RuntimeError(str(login.error_code)+': '+str(login.error_msg))
+              cal=get(bs.query_trade_dates(start_date=start,end_date=d))
+              cal.to_csv(out/'calendar.csv',index=False)
+              sessions=cal.loc[cal.is_trading_day=='1','calendar_date'].tolist()
+              report['calendar_sessions']=len(sessions)
+              report['calendar_latest']=sessions[-1] if sessions else None
+              if not sessions or sessions[-1]!=d: raise RuntimeError('requested session missing or not a trading day')
+              for code in codes:
+                  item={'code':code}
+                  try:
+                      frames={}
+                      for flag in ('3','1'):
+                          df=get(bs.query_history_k_data_plus(code,fields,start_date=start,end_date=d,frequency='d',adjustflag=flag))
+                          df.to_csv(out/(code+'_'+flag+'.csv'),index=False)
+                          if df.empty or df.date.duplicated().any() or not df.date.is_monotonic_increasing or df.date.iloc[-1]!=d:
+                              raise RuntimeError('empty, duplicate, unordered or stale daily data, adjustflag='+flag)
+                          frames[flag]=df
+                      if not frames['3'].date.equals(frames['1'].date):raise RuntimeError('raw and adjusted dates differ')
+                      raw=frames['3'];adj=frames['1']
+                      expected=[x for x in sessions if x>=raw.date.iloc[0]]
+                      missing=sorted(set(expected)-set(raw.date))
+                      if missing:raise RuntimeError('missing calendar rows: '+str(missing[:10]))
+                      last=raw.iloc[-1];numeric=pd.to_numeric(last[['close','volume','amount','turn','tradestatus','isST']],errors='coerce')
+                      if numeric.isna().any() or numeric['close']<=0 or numeric['volume']<=0 or numeric['tradestatus']!=1 or numeric['isST']!=0:raise RuntimeError('invalid latest candidate fields')
+                      item.update(status='ok',rows=len(raw),first=raw.date.iloc[0],last=last.date,raw_close=float(last.close),adj_close=float(adj.close.iloc[-1]),turn=float(last.turn),volume=float(last.volume))
+                  except Exception as e:
+                      item.update(status='failed',error=str(e));failures.append(code)
+                  report['stocks'].append(item);print('LIVE_PROBE_STOCK',json.dumps(item,ensure_ascii=False),flush=True)
+          except Exception as e:
+              report['error']=str(e);failures.append('calendar_or_login')
+          finally:
+              try:bs.logout()
+              except Exception:pass
+              report['status']='PASS' if not failures and len(report['stocks'])==len(codes) else 'BLOCKED'
+              (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+              print('LIVE_PROBE_REPORT',json.dumps(report,ensure_ascii=False),flush=True)
+          if report['status']!='PASS':raise SystemExit(1)
+          PY
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-live-probe
+          path: live_probe/
+          if-no-files-found: warn
