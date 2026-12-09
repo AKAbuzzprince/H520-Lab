@@ -1,0 +1,99 @@
+name: H520 reference by date final evidence audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-reference-by-date.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-daily-v1
+          run-id: 48410932759
+          github-token: ${{ github.token }}
+          path: evidence
+      - run: python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.4.6
+      - name: Compare documented public daily files with archived Sina data
+        run: |
+          python -u - <<'PY'
+          import pandas as pd,numpy as np,json,pathlib,urllib.request,urllib.error,io,hashlib,time
+          p=pathlib.Path('evidence/live_sina')
+          out=pathlib.Path('reference_by_date');out.mkdir(exist_ok=True)
+          src=json.loads((p/'report.json').read_text())
+          dates=pd.DatetimeIndex(pd.read_csv(p/'index_calendar_proxy.csv',parse_dates=['date']).date)
+          assert src['date']=='2026-12-09' and dates[-1]==pd.Timestamp(src['date'])
+          target=dates[dates>pd.Timestamp('2026-09-24')]
+          symbols={i['code'][2:]+'.'+i['code'][:2].upper():i['code'] for i in src['stocks']}
+          rows=[]; manifest=[]; stopped=False
+          for d in target:
+              day=d.strftime('%Y%m%d')
+              item={'date':day}
+              if stopped:
+                  item['status']='NOT_ATTEMPTED_AFTER_ACCESS_DENIAL_OR_TRANSPORT_FAILURE';manifest.append(item);continue
+              try:
+                  url='https://money-tree.eyunzhu.com/daily_kline/date/'+day+'.csv'
+                  with urllib.request.urlopen(url,timeout=15) as response:
+                      body=response.read(20_000_001)
+                  if len(body)>20_000_000:raise ValueError('response size limit')
+                  df=pd.read_csv(io.BytesIO(body),dtype={'symbol':str,'trade_date':str})
+                  assert {'symbol','trade_date','open','high','low','close','pre_close','vol','amount'}<=set(df.columns)
+                  df=df[df.symbol.isin(symbols)].copy()
+                  assert df.symbol.is_unique and (df.trade_date==day).all()
+                  item.update(status='AVAILABLE',matched=len(df),sha256=hashlib.sha256(body).hexdigest())
+                  rows.extend(df.to_dict('records'))
+              except urllib.error.HTTPError as e:
+                  item.update(status='HTTP_ERROR',error=str(e))
+                  if e.code in (401,403,429):stopped=True
+              except Exception as e:
+                  item.update(status='ERROR',error=str(e));stopped=True
+              manifest.append(item)
+              print('REFERENCE_DAY',json.dumps(item),flush=True)
+              time.sleep(1.5)
+          ref=pd.DataFrame(rows,columns=['symbol','trade_date','open','high','low','close','pre_close','change','pct_chg','vol','amount'])
+          ref.to_csv(out/'candidate_reference_rows.csv',index=False)
+          (out/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          report={'date':src['date'],'source_run':48410932759,'expected_sessions':len(target),'available_date_files':sum(i['status']=='AVAILABLE' for i in manifest),'stocks':[],'formal_signal':None}
+          for item in src['stocks']:
+              code=item['code'];symbol=code[2:]+'.'+code[:2].upper()
+              for name,h in item['files'].items():assert hashlib.sha256((p/name).read_bytes()).hexdigest()==h
+              raw=pd.read_csv(p/(code+'_raw.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+              adj=pd.read_csv(p/(code+'_qfq.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+              r=ref[ref.symbol==symbol].copy()
+              r['date']=pd.to_datetime(r.trade_date,format='%Y%m%d')
+              assert r.date.is_unique
+              r=r.set_index('date').reindex(dates)
+              pre=pd.to_numeric(r.pre_close,errors='coerce')
+              rclose=pd.to_numeric(r.close,errors='coerce')
+              ratio=pre*(adj.close/raw.close)/adj.close.shift(1)
+              post=(dates>pd.Timestamp('2026-09-24'))
+              present=post&raw.close.notna().to_numpy()
+              paired=present&np.isfinite(pre.to_numpy(float))&(pre.to_numpy(float)>0)&np.isfinite(rclose.to_numpy(float))
+              mismatch=paired&((rclose-raw.close).abs().to_numpy()>.005)
+              bridge=paired&np.isfinite(ratio.to_numpy())&((ratio-1).abs().to_numpy()>.005)
+              near=paired&np.isfinite(ratio.to_numpy())&(((ratio-1).abs()-.005).abs().to_numpy()<=.001)
+              evidence=pd.DataFrame({'raw_close':raw.close,'reference_close':rclose,'preclose':pre,'qfq_close':adj.close,'bridge_ratio_proxy':ratio})
+              evidence.loc[post].to_csv(out/(code+'_reference.csv'))
+              def fmt(mask):return dates[mask].strftime('%Y-%m-%d').tolist()
+              result={'code':symbol,'expected_trading_rows':int(present.sum()),'paired_rows':int(paired.sum()),'missing_dates':fmt(present&~paired),'price_mismatch_dates':fmt(mismatch),'bridge_proxy_dates':fmt(bridge),'near_threshold_dates':fmt(near),'undefined_bridge_dates':fmt(paired&~np.isfinite(ratio.to_numpy()))}
+              report['stocks'].append(result)
+              print('REFERENCE_STOCK',json.dumps(result),flush=True)
+          report['status']='REFERENCE_COVERED_NOT_CERTIFIED' if report['available_date_files']==len(target) and all(not x['missing_dates'] and not x['price_mismatch_dates'] and not x['undefined_bridge_dates'] for x in report['stocks']) else 'PARTIAL_REFERENCE_NOT_CERTIFIED'
+          report['limitations']=['Dated reference files are distinct public documented endpoints; access denial stops requests.','Qfq rounded price-derived factor is not the original exact adjustment factor.','Historical daily ST and official suspension coverage remain unverified.','No formal trade signal.']
+          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print('REFERENCE_FINAL',json.dumps(report,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-reference-by-date
+          path: reference_by_date/
+          if-no-files-found: warn
