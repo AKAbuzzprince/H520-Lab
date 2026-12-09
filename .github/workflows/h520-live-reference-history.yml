@@ -1,0 +1,80 @@
+name: H520 live reference history and ST evidence
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-reference-history.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-daily-v1
+          run-id: 48410932759
+          github-token: ${{ github.token }}
+          path: evidence
+      - run: python -m pip install --disable-pip-version-check akshare==1.20.76 pandas==3.1.2 numpy==2.4.6
+      - name: Audit public origin CSV and historical-name evidence
+        run: |
+          python -u - <<'PY'
+          import akshare as ak,pandas as pd,numpy as np,json,pathlib,urllib.request,io,hashlib,time,inspect
+          p=pathlib.Path('evidence/live_sina');out=pathlib.Path('history_reference');out.mkdir(exist_ok=True)
+          s=json.loads((p/'report.json').read_text())
+          dates=pd.DatetimeIndex(pd.read_csv(p/'index_calendar_proxy.csv',parse_dates=['date']).date)
+          target=(dates>pd.Timestamp('2026-09-24'))&(dates<=pd.Timestamp(s['date']))
+          report={'date':s['date'],'source_run':48410932759,'stocks':[],'scope':'Supplemental evidence only; no certified trade signal'}
+          for item in s['stocks']:
+              code=item['code'];symbol=code[2:]+'.'+code[:2].upper()
+              row={'code':symbol}
+              try:
+                  with urllib.request.urlopen('https://money-tree.eyunzhu.com/daily_kline/origin/'+symbol+'.csv',timeout=25) as res:
+                      body=res.read(8_000_001)
+                  if len(body)>8_000_000:raise ValueError('size limit')
+                  ref=pd.read_csv(io.BytesIO(body),dtype={'symbol':str,'trade_date':str})
+                  assert {'symbol','trade_date','open','high','low','close','pre_close','vol','amount'}<=set(ref.columns)
+                  assert set(ref.symbol)=={symbol}
+                  ref['date']=pd.to_datetime(ref.trade_date,format='%Y%m%d')
+                  assert ref.date.is_unique
+                  ref=ref.set_index('date').reindex(dates)
+                  raw=pd.read_csv(p/(code+'_raw.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+                  adj=pd.read_csv(p/(code+'_qfq.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+                  for k,h in item['files'].items():assert hashlib.sha256((p/k).read_bytes()).hexdigest()==h
+                  f=adj.close/raw.close
+                  ratio=ref.pre_close*f/adj.close.shift(1)
+                  present=target&raw.close.notna().to_numpy()
+                  prevalid=(ref.pre_close>0)&np.isfinite(ref.pre_close)
+                  mism=present&((ref.close-raw.close).abs()>.005).to_numpy()
+                  absent=present&~prevalid.to_numpy()
+                  bridge=present&((ratio-1).abs()>.005).to_numpy()
+                  undefined=present&~np.isfinite(ratio.to_numpy())
+                  evidence=pd.DataFrame({'raw_close':raw.close,'reference_close':ref.close,'pre_close':ref.pre_close,'adjusted_close':adj.close,'bridge_ratio_proxy':ratio})
+                  evidence.loc[target].to_csv(out/(code+'_reference.csv'))
+                  row['reference']={'status':'AVAILABLE','sha256':hashlib.sha256(body).hexdigest(),'post_cutoff_sessions':int(target.sum()),'trading_rows':int(present.sum()),'missing_preclose_dates':dates[absent].strftime('%Y-%m-%d').tolist(),'close_mismatch_dates':dates[mism].strftime('%Y-%m-%d').tolist(),'bridge_proxy_dates':dates[bridge].strftime('%Y-%m-%d').tolist(),'undefined_bridge_dates':dates[undefined].strftime('%Y-%m-%d').tolist(),'note':'Sina price-derived factor is rounded proxy, not frozen factor source'}
+              except Exception as e:row['reference']={'status':'UNAVAILABLE','error':str(e)}
+              try:
+                  fn=ak.stock_info_change_name
+                  print('NAME_INTERFACE',str(inspect.signature(fn)),flush=True)
+                  names=fn(symbol=code[2:])
+                  if isinstance(names,pd.DataFrame):names=names.to_dict(orient='records')
+                  row['name_history']={'status':'RETURNED' if names else 'EMPTY_UNVERIFIED','result':names,'note':'Former names without effective dates cannot certify daily ST status; empty response is not proof'}
+              except Exception as e:row['name_history']={'status':'UNAVAILABLE','error':str(e)}
+              report['stocks'].append(row)
+              print('HISTORY_EVIDENCE',json.dumps(row,ensure_ascii=False,default=str),flush=True)
+              time.sleep(1)
+          report['status']='EVIDENCE_COLLECTED_NOT_CERTIFIED'
+          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,default=str,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-history-reference
+          path: history_reference/
+          if-no-files-found: warn
