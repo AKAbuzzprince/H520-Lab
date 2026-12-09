@@ -9,7 +9,7 @@ permissions:
 jobs:
   qualify:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - name: Restore fixed reference and pinned client
         run: |
@@ -20,12 +20,12 @@ jobs:
           python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
           echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
           python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl duckdb==2.0.1 pandas numpy
-      - name: Compare two predetermined development dates; stop on provider errors
+      - name: Complete second fixed development date and verify corporate-action factor mapping
         run: |
           cat > batchqa.py <<'PY'
           import baostock as bs, duckdb, pandas as pd, numpy as np, json, time, re, inspect, hashlib
           from datetime import datetime,timezone
-          days=['2026-09-23','2026-09-24']
+          days=['2026-09-24']
           def emit(tag,x):
               s=json.dumps(x,ensure_ascii=False,allow_nan=False)
               print(tag+' '+s,flush=True)
@@ -69,19 +69,34 @@ jobs:
                       fields[col]={'compared':int(ok.sum()),'one_missing':int((x.isna()!=y.isna()).sum()),'mismatch':int((ok&(d>tol)).sum())}
                   emit('BATCH_DAY',{'date':day,'all_rows':len(raw),'mainboard_rows':len(b),'roster_count':len(rc),'roster_missing':len(rc-set(b.code)),'out_of_roster':len(set(b.code)-rc),'reference_rows':len(ref),'matched':len(matched),'reference_only':int((j._merge=='left_only').sum()),'source_only':int((j._merge=='right_only').sum()),'adjustflag_values':sorted(set(b.adjustflag)),'metrics':fields,'serialized_payload_sha256':digest(raw),'elapsed_seconds':time.monotonic()-t,'observed_at_utc':datetime.now(timezone.utc).isoformat(),'same_provider_as_reference':True})
                   adj=read(bs.query_daily_adjust_factor(date=day))
-                  # Verify schema/coverage only; exact factor mapping must be audited before use.
-                  emit('BATCH_FACTOR',{'date':day,'rows':len(adj),'fields':list(adj.columns),'duplicates':int(adj.duplicated().sum()),'serialized_payload_sha256':digest(adj)})
+                  required_factor={'code','dividOperateDate','backAdjustFactor','foreAdjustFactor','adjustFactor'}
+                  assert required_factor<=set(adj.columns)
+                  assert not adj.duplicated(['code','dividOperateDate']).any()
+                  assert not len(adj) or set(adj.dividOperateDate)=={day}
+                  fa=adj[adj.code.str.fullmatch(pat)].copy()
+                  fr=c.execute("""SELECT s.baostock_code AS code,f.back_factor FROM adj_factors f JOIN security_master s USING(security_id)
+                    WHERE f.ex_date=?::DATE AND s.list_date<=?::DATE AND (s.delist_date IS NULL OR s.delist_date>=?::DATE)
+                    AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[day,day,day]).df()
+                  assert not fr.duplicated(['code']).any()
+                  j2=fr.merge(fa,on='code',how='outer',indicator=True)
+                  m=j2[j2._merge=='both'];x=pd.to_numeric(m.back_factor,errors='coerce');y=pd.to_numeric(m.backAdjustFactor,errors='coerce')
+                  valid=x.notna()&y.notna()&(x>0)&(y>0)
+                  d=(x[valid]/y[valid]-1).abs()
+                  emit('BATCH_FACTOR',{'date':day,'rows':len(adj),'mainboard_rows':len(fa),'reference_rows':len(fr),'matched':len(m),'reference_only':int((j2._merge=='left_only').sum()),'source_only':int((j2._merge=='right_only').sum()),'valid_pairs':int(valid.sum()),'relative_deviation_gt_1e6':int((d>1e-6).sum()),'max_relative_deviation':float(d.max()) if len(d) else None,'fields':list(adj.columns),'serialized_payload_sha256':digest(adj),'same_provider_as_reference':True})
+                  # A successful empty daily factor response does not prove no action; cross-check the snapshot.
+                  assert len(fa)==len(fr)==len(m)==int(valid.sum()) and not (d>1e-6).any(),'daily factor mapping mismatch'
                   time.sleep(1)
           except Exception as e:
               emit('BATCH_BLOCKED',{'phase':'data checks','error':type(e).__name__+':'+str(e)[:240]});raise
           finally:
               c.close();bs.logout()
-          emit('BATCH_COMPLETE',{'status':'two-day technical check only','license_status':'unconfirmed','prospective_enabled':False})
+          emit('BATCH_COMPLETE',{'status':'second-day technical check only','license_status':'unconfirmed','prospective_enabled':False})
           PY
           set +e
-          timeout 180s python -u batchqa.py
+          timeout 360s python -u batchqa.py
           status=$?
-          printf '{"exit_code":%s}\n' "$status" > batchqa/exit.json
+          printf '{"exit_code":%s}\n' "$status" | tee batchqa/exit.json
+          exit "$status"
       - name: Upload aggregate diagnostics
         if: always()
         uses: actions/upload-artifact@v4
