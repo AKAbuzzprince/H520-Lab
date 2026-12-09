@@ -19,18 +19,20 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install --disable-pip-version-check akshare pandas numpy
+      - run: python -m pip install --disable-pip-version-check akshare==1.20.76 pandas==3.1.2 numpy==2.4.6
       - name: Retrieve and preserve independent daily history
         env:
           SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
         run: |
           python -u - <<'PY'
           import akshare as ak,pandas as pd,numpy as np,json,pathlib,os,hashlib,importlib.metadata,time
+          import inspect
           from datetime import date
+          print('SINA_INTERFACE',str(inspect.signature(ak.stock_zh_a_hist_sina)),flush=True)
           d=date.fromisoformat(os.environ['SIGNAL_DATE']).isoformat()
           out=pathlib.Path('live_sina');out.mkdir(exist_ok=True)
           expected={'sh600802':(5.18,19.16),'sz001233':(45.07,9.94),'sh600593':(33.66,5.94),'sz002780':(11.98,4.04)}
-          report={'source':'Sina via AKShare stock_zh_a_daily','version':importlib.metadata.version('akshare'),'date':d,'stocks':[],'scope':'data probe only; no formal signal'}
+          report={'source':'Sina via AKShare stock_zh_a_hist_sina','version':importlib.metadata.version('akshare'),'date':d,'stocks':[],'scope':'data probe only; no formal signal'}
           def save(df,name):
               p=out/name;df.to_csv(p,index=False);return hashlib.sha256(p.read_bytes()).hexdigest()
           try:
@@ -48,7 +50,9 @@ jobs:
               try:
                   frames={}
                   for flag in ('','qfq','hfq'):
-                      df=ak.stock_zh_a_daily(symbol=code,start_date='20240901',end_date=d.replace('-',''),adjust=flag)
+                      df=ak.stock_zh_a_hist_sina(symbol=code,start_date='20240901',end_date=d.replace('-',''),adjust=flag)
+                      print('SINA_COLUMNS',code,flag,list(df.columns),flush=True)
+                      df=df.rename(columns={'日期':'date','开盘':'open','最高':'high','最低':'low','收盘':'close','成交量':'volume','换手率':'turnover','成交额':'amount'})
                       df['date']=pd.to_datetime(df.date).dt.strftime('%Y-%m-%d')
                       df=df[df.date<=d].sort_values('date').reset_index(drop=True)
                       name=code+'_'+(flag or 'raw')+'.csv'
