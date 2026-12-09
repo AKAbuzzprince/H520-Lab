@@ -915,7 +915,7 @@ jobs:
           known=np.array([code in ('sz.002971','sz.002579') for code in codes])
           # Stage 1: separate selection from capacity; no strategy promotion or new holdout.
           import os
-          os.makedirs('rd31',exist_ok=True)
+          os.makedirs('rd32',exist_ok=True)
           out=open('rd32/results.jsonl','w')
           def emit(tag,d):
               line=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
