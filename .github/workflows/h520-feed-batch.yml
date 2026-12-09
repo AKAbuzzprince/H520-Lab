@@ -1,0 +1,91 @@
+name: H520-FEED-BATCH full-day API qualification
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-feed-batch.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Restore fixed reference and pinned client
+        run: |
+          set -euo pipefail
+          mkdir -p batchqa wheel
+          curl -fL --retry 2 --max-time 300 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
+          echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
+          python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl duckdb==2.0.1 pandas numpy
+      - name: Compare two predetermined development dates; stop on provider errors
+        run: |
+          cat > batchqa.py <<'PY'
+          import baostock as bs, duckdb, pandas as pd, numpy as np, json, time, re, inspect, hashlib
+          from datetime import datetime,timezone
+          days=['2026-09-23','2026-09-24']
+          def emit(tag,x):
+              s=json.dumps(x,ensure_ascii=False,allow_nan=False)
+              print(tag+' '+s,flush=True)
+              with open('batchqa/results.jsonl','a') as f:f.write(json.dumps({'tag':tag,'data':x},ensure_ascii=False)+'\n')
+          def read(rs):
+              if str(rs.error_code)!='0':raise RuntimeError(str(rs.error_code)+':'+str(rs.error_msg))
+              rows=[]
+              while rs.next():rows.append(rs.get_row_data())
+              if str(rs.error_code)!='0':raise RuntimeError(str(rs.error_code)+':'+str(rs.error_msg))
+              return pd.DataFrame(rows,columns=rs.fields)
+          def digest(df):
+              return hashlib.sha256(df.to_csv(index=False).encode()).hexdigest()
+          funcs=['query_daily_history_k_AStock','query_daily_adjust_factor','query_all_stock']
+          emit('BATCH_API',{'methods':{n:str(inspect.signature(getattr(bs,n))) if callable(getattr(bs,n,None)) else None for n in funcs},'days':days,'scope':'development only; no raw output, no holdout'})
+          if not all(callable(getattr(bs,n,None)) for n in funcs):
+              emit('BATCH_BLOCKED',{'phase':'client methods absent'});raise SystemExit(2)
+          lg=bs.login()
+          if lg.error_code!='0':
+              emit('BATCH_BLOCKED',{'phase':'login','error':str(lg.error_code)+':'+str(lg.error_msg)});raise SystemExit(2)
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          pat=r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'
+          try:
+              for day in days:
+                  assert '2025-01-01'<=day<='2026-09-24'
+                  t=time.monotonic()
+                  raw=read(bs.query_daily_history_k_AStock(date=day))
+                  required={'date','code','open','high','low','close','preclose','volume','amount','turn','tradestatus','isST','adjustflag'}
+                  assert required<=set(raw.columns),sorted(required-set(raw.columns))
+                  assert len(raw)>0 and set(raw.date)=={day}
+                  assert not raw.duplicated(['code','date']).any()
+                  b=raw[raw.code.str.fullmatch(pat)].copy()
+                  roster=read(bs.query_all_stock(day=day)); assert 'code' in roster
+                  rc=set(roster.loc[roster.code.str.fullmatch(pat),'code'])
+                  ref=c.execute("""SELECT s.baostock_code AS code,b.open,b.high,b.low,b.close,b.preclose,b.volume,b.amount,b.turn,b.tradestatus,b.isST FROM bars b JOIN security_master s USING(security_id) WHERE b.trade_date=?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date) AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[day]).df()
+                  assert not ref.duplicated(['code']).any()
+                  j=ref.merge(b,on='code',how='outer',indicator=True,suffixes=('_ref','_src'))
+                  matched=j[j._merge=='both'];fields={}
+                  for col,tol in [('open',.0001),('high',.0001),('low',.0001),('close',.0001),('preclose',.0001),('volume',1),('amount',1),('turn',.001),('tradestatus',0),('isST',0)]:
+                      x=pd.to_numeric(matched[col+'_ref'],errors='coerce');y=pd.to_numeric(matched[col+'_src'],errors='coerce')
+                      ok=x.notna()&y.notna();d=(x-y).abs()
+                      fields[col]={'compared':int(ok.sum()),'one_missing':int((x.isna()!=y.isna()).sum()),'mismatch':int((ok&(d>tol)).sum())}
+                  emit('BATCH_DAY',{'date':day,'all_rows':len(raw),'mainboard_rows':len(b),'roster_count':len(rc),'roster_missing':len(rc-set(b.code)),'out_of_roster':len(set(b.code)-rc),'reference_rows':len(ref),'matched':len(matched),'reference_only':int((j._merge=='left_only').sum()),'source_only':int((j._merge=='right_only').sum()),'adjustflag_values':sorted(set(b.adjustflag)),'metrics':fields,'serialized_payload_sha256':digest(raw),'elapsed_seconds':time.monotonic()-t,'observed_at_utc':datetime.now(timezone.utc).isoformat(),'same_provider_as_reference':True})
+                  adj=read(bs.query_daily_adjust_factor(date=day))
+                  # Verify schema/coverage only; exact factor mapping must be audited before use.
+                  emit('BATCH_FACTOR',{'date':day,'rows':len(adj),'fields':list(adj.columns),'duplicates':int(adj.duplicated().sum()),'serialized_payload_sha256':digest(adj)})
+                  time.sleep(1)
+          except Exception as e:
+              emit('BATCH_BLOCKED',{'phase':'data checks','error':type(e).__name__+':'+str(e)[:240]});raise
+          finally:
+              c.close();bs.logout()
+          emit('BATCH_COMPLETE',{'status':'two-day technical check only','license_status':'unconfirmed','prospective_enabled':False})
+          PY
+          set +e
+          timeout 180s python -u batchqa.py
+          status=$?
+          printf '{"exit_code":%s}\n' "$status" > batchqa/exit.json
+      - name: Upload aggregate diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-feed-batch
+          path: batchqa/
+          if-no-files-found: warn
