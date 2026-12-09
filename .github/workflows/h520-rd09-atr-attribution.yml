@@ -11,6 +11,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
+      - uses: actions/checkout@v4
+      - name: Check embedded Python syntax before data retrieval
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('.github/workflows/h520-rd09-atr-attribution.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code='\n'.join(x[10:] for x in s[start:end].splitlines())
+          compile(code,'rd09_embedded','exec')
+          print('RD09_SYNTAX_OK')
+          PY
       - name: Restore verified snapshot
         run: |
           set -euo pipefail
@@ -858,7 +870,7 @@ jobs:
                       result[r].append([z['return'],z['mdd'],z['cagr252']/abs(z['mdd']) if z['mdd']<0 else 0.])
               for r in ranks:
                   ar=np.array(result[r]);t=np.array(result['turn']);v=np.array(result['CLV10'])
-                  emit('RD09_OFFSETS',{'rank':r,'cost_bps':floor*10000,'return_q':np.quantile(ar[:,0],[0,.5,1]).tolist(),'mdd_q':np.quantile(ar[:,1],[0,.5,1]).tolist(),'calmar_gt_both':int((ar[:,2]>np.maximum(t[:,2],v[:,2])).sum()),'joint_gt_both':int(((ar[:,0]>np.maximum(t[:,0],v[:,0]))&(ar[:,1]>np.maximum(t[:,1],v[:,1])).sum())})
+                  emit('RD09_OFFSETS',{'rank':r,'cost_bps':floor*10000,'return_q':np.quantile(ar[:,0],[0,.5,1]).tolist(),'mdd_q':np.quantile(ar[:,1],[0,.5,1]).tolist(),'calmar_gt_both':int((ar[:,2]>np.maximum(t[:,2],v[:,2])).sum()),'joint_gt_both':int(((ar[:,0]>np.maximum(t[:,0],v[:,0]))&(ar[:,1]>np.maximum(t[:,1],v[:,1]))).sum())})
           emit('RD09_COMPLETE',{'accounts':accounts,'seconds':time.monotonic()-t0,'status':'development attribution only; no promotion or holdout'})
           out.close()
           PY
