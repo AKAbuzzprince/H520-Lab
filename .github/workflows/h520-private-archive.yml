@@ -1,0 +1,21 @@
+name: H520-ARCHIVE private local archive synthetic tests
+on:
+  push:
+    paths:
+      - 'scripts/h520_private_archive.py'
+      - 'scripts/h520_feed_gate.py'
+      - '.github/workflows/h520-private-archive.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify feed gate and immutable archive using synthetic fixtures only
+        run: |
+          set -euo pipefail
+          python3 scripts/h520_feed_gate.py --self-test
+          python3 scripts/h520_private_archive.py --self-test
