@@ -1,7 +1,9 @@
 name: H520-DAILY-FEED gated daily availability
-# Automatic capture paused until prospective date permissions and private persistence are verified.
+# Approved same-day aggregate availability monitoring only; no raw market data persisted here.
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '15 12 * * 1-5'
 permissions:
   contents: read
 concurrency:
@@ -33,10 +35,10 @@ jobs:
           t0=time.monotonic()
           now=lambda:datetime.now(timezone.utc).isoformat()
           china=datetime.now(ZoneInfo('Asia/Shanghai'))
-          # Push is a fixed development-day smoke test, never a prospective observation.
-          # Manual smoke test is restricted to the already authorized development date.
-          mode='DEVELOPMENT_SMOKE'
-          day='2026-09-24'
+          # The user approved only newly produced data from 2026-12-10.
+          # No date override, backfill or strategy evaluation on this public runner.
+          mode='FEED_AVAILABILITY_ONLY'
+          day=china.date().isoformat()
           def emit(tag,data):
               d={'tag':tag,'date':day,'mode':mode,'observed_at_utc':now(),'data':data}
               line=json.dumps(d,ensure_ascii=False,allow_nan=False)
@@ -53,7 +55,7 @@ jobs:
               if not x:raise ValueError(msg)
           if mode!='DEVELOPMENT_SMOKE':
               if not ('2026-12-10'<=day<='2027-06-30'):
-                  emit('SKIP',{'reason':'outside pre-existing proposed interval'});sys.exit(0)
+                  emit('SKIP',{'reason':'outside approved collection interval'});sys.exit(0)
               if china.hour<20:
                   emit('SKIP',{'reason':'before 20:00 China time'});sys.exit(0)
           emit('BEGIN',{'archive':'aggregate QA only; no raw data or candidate list uploaded; not prospective strategy observation','source':'BaoStock 0.9.4','coverage_denominator':'same-provider mainboard roster; exchange roster not independently certified','paid_services':False})
@@ -98,7 +100,7 @@ jobs:
               v=a[['backAdjustFactor','foreAdjustFactor','adjustFactor']].apply(pd.to_numeric,errors='coerce')
               gate(bool((np.isfinite(v)&(v>0)).all().all()),'invalid factor value')
               emit('FACTOR_RESPONSE',{'rows':len(a),'mainboard_rows':int(a.code.str.fullmatch(pat).sum()),'payload_sha256_csv':digest(a),'empty_response_is_not_proof_of_no_actions':len(a)==0})
-              emit('PASS_FEED_ONLY',{'elapsed_seconds':time.monotonic()-t0,'strategy_ready':False,'remaining':['confirm lawful private archive and free budget','verify holdout boundary and acquire warmup only','reconcile prospective protocol','independent exchange roster and factor continuity','implement and test shadow ledger']})
+              emit('PASS_FEED_ONLY',{'elapsed_seconds':time.monotonic()-t0,'strategy_ready':False,'remaining':['durable private archive with permitted local storage','60 admitted warmup sessions from 2026-12-10 only','independent roster and initial factor continuity','daily shadow ledger state']})
           except Exception as e:
               # Do not print source payloads or stock identifiers.
               emit('HOLD',{'phase':'quality gate','error_type':type(e).__name__,'error':str(e)[:180] if isinstance(e,ValueError) else 'provider or processing failure'})
