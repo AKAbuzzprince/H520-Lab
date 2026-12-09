@@ -540,7 +540,16 @@ jobs:
                   if k==end:continue
                   # Deterministic ranking using signal-close data only.
                   candidates=byday.get(k,[])
-                  if rank in conditional: candidates=conditional_pool(candidates,rank)
+                  if rank in conditional:
+                      admitted=conditional_pool(candidates,rank)
+                      rejected=set(candidates)-set(admitted)
+                      assert len(admitted)+len(rejected)==len(candidates)
+                      counters['conditional_rejected']+=len(rejected)
+                      if track:
+                          for e in rejected:
+                              assert e not in decisions
+                              decisions[e]='conditional_rejected'
+                      candidates=admitted
                   if market_gate is not None and not market_gate[k]:
                       counters['market_block_signals']+=len(candidates);candidates=[]
                   if rank in conditional:candidates=sorted(candidates,key=lambda e:sort_key(e,conditional[rank][2]))
@@ -708,7 +717,10 @@ jobs:
               result.update(blocked_only_stress_return=float((eq[-1]-blocked_haircut)/initial-1),cost_floor_bps=float(cost_floor*10000),max_exposure=float(max(exposures)),days_exposure_above_half=int((np.array(exposures)>.5).sum()))
               if detail:result.update(nav=eq.tolist(),daily_exposures=exposures,terminal=terminal,trades=trades,ledger=ledger)
               if capture:result['registry']=registry
+              if rank in conditional:
+                  assert counters['signals_seen']+counters['conditional_rejected']==len(sel),(rank,counters['signals_seen'],counters['conditional_rejected'],len(sel))
               if track:
+                  assert sum(v=='conditional_rejected' for v in decisions.values())==counters['conditional_rejected']
                   assert set(decisions)==set(sel.tolist()),(len(decisions),len(sel))
                   assert sum(v=='filled' for v in decisions.values())==result['buys']
                   result['decisions']=[(int(e),v) for e,v in decisions.items()];result['order_context']=order_context
