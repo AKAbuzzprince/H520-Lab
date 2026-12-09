@@ -1,0 +1,66 @@
+name: H520 post-cutoff disclosure evidence audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-disclosure-audit.yml'
+  workflow_dispatch:
+    inputs:
+      signal_date:
+        description: 'Completed session YYYY-MM-DD'
+        required: true
+        default: '2026-12-09'
+      candidates:
+        description: 'Six-digit mainboard codes separated by commas or spaces'
+        required: true
+        default: '600802,001233,600593,002780'
+permissions:
+  contents: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install --disable-pip-version-check akshare==1.20.76 pandas==3.1.2 numpy==2.4.6
+      - name: Obtain official-disclosure search results for manual review
+        env:
+          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
+          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
+        run: |
+          python -u - <<'PY'
+          import akshare as ak,pandas as pd,inspect,os,re,json,pathlib,hashlib,time
+          from datetime import date
+          d=date.fromisoformat(os.environ['SIGNAL_DATE'])
+          assert d>date(2026,9,24)
+          codes=list(dict.fromkeys(x for x in re.split(r'[\s,，、;；]+',os.environ['CANDIDATES'].strip()) if x))
+          assert 1<=len(codes)<=20 and all(re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',x) for x in codes)
+          out=pathlib.Path('disclosure_evidence');out.mkdir(exist_ok=True)
+          fn=ak.stock_zh_a_disclosure_report_cninfo
+          print('DISCLOSURE_INTERFACE',str(inspect.signature(fn)),flush=True)
+          report={'date':str(d),'start':'2026-09-24','source':'CNINFO via AKShare','status':'MANUAL_REVIEW_REQUIRED','formal_signal':None,'stocks':[]}
+          for code in codes:
+              item={'code':code,'queries':[]}
+              # Start at the anchor, search both event categories and keyword variants.
+              for label,category,keyword in [('special','特别处理和退市',''),('distribution','权益分派',''),('warning','','风险警示'),('exright','','除权除息')]:
+                  q={'label':label,'category':category,'keyword':keyword}
+                  try:
+                      df=fn(symbol=code,market='沪深京',keyword=keyword,category=category,start_date='20260924',end_date=d.strftime('%Y%m%d'))
+                      if not isinstance(df,pd.DataFrame):raise TypeError('unexpected response')
+                      p=out/(code+'_'+label+'.csv');df.to_csv(p,index=False)
+                      q.update(status='RETURNED' if len(df) else 'EMPTY_UNVERIFIED',rows=len(df),columns=list(df.columns),sha256=hashlib.sha256(p.read_bytes()).hexdigest(),records=df.head(40).to_dict(orient='records'))
+                  except Exception as e:q.update(status='UNAVAILABLE',error=str(e))
+                  item['queries'].append(q)
+                  print('DISCLOSURE_QUERY',code,json.dumps(q,ensure_ascii=False,default=str),flush=True)
+                  time.sleep(1)
+              report['stocks'].append(item)
+          report['limitations']=['Empty search is not proof of no events; review announcement effective dates and search coverage.','No replacement for raw preclose and date-effective factors.','Shadow execution remains unchanged.']
+          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,default=str,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-disclosure-evidence
+          path: disclosure_evidence/
+          if-no-files-found: warn
