@@ -29,17 +29,17 @@ jobs:
         with:
           python-version: '3.11'
       - uses: actions/download-artifact@v4
-        if: github.event_name == 'push' || inputs.use_saved_example
+        if: github.event_name == 'workflow_dispatch' && inputs.use_saved_example
         with:
           name: h520-live-sina
           run-id: 48409579003
           github-token: ${{ github.token }}
           path: live_sina
       - name: Retrieve fresh candidate data
-        if: github.event_name == 'workflow_dispatch' && !inputs.use_saved_example
+        if: github.event_name == 'push' || !inputs.use_saved_example
         env:
-          SIGNAL_DATE: ${{ inputs.signal_date }}
-          CANDIDATES: ${{ inputs.candidates }}
+          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
+          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
         run: |
           python -m pip install --disable-pip-version-check akshare==1.20.76 pandas==3.1.2 numpy==2.4.6
           python -u - <<'PY'
@@ -207,4 +207,52 @@ jobs:
           path: |
             parity/
             live_sina/
+          if-no-files-found: warn
+
+  reference_probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Check public supplemental pre-close data availability (not a certification)
+        env:
+          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
+          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
+        run: |
+          python -u - <<'PY'
+          import csv,io,json,os,re,urllib.request,urllib.error,pathlib,hashlib
+          from datetime import date
+          p=pathlib.Path('reference_probe');p.mkdir(exist_ok=True)
+          d=date.fromisoformat(os.environ['SIGNAL_DATE']).strftime('%Y%m%d')
+          codes=set(re.split(r'[\s,，、;；]+',os.environ['CANDIDATES']))-{''}
+          report={'source':'Money Tree public CSV documentation https://money-tree.eyunzhu.com/','date':d,'tests':[],'certification':'NOT_CERTIFIED'}
+          paths=['/daily_kline/date/'+d+'.csv','/adj_factor/date/'+d+'.csv','/stocks/stocks_list.csv']
+          for n,path in enumerate(paths):
+              item={'path':path}
+              try:
+                  with urllib.request.urlopen('https://money-tree.eyunzhu.com'+path,timeout=25) as resp:
+                      body=resp.read(20_000_001)
+                      if len(body)>20_000_000:raise ValueError('response size limit')
+                  rows=csv.DictReader(io.StringIO(body.decode('utf-8-sig')))
+                  cols=rows.fieldnames or []
+                  if 'symbol' not in cols:raise ValueError('not expected CSV schema')
+                  matched=[r for r in rows if r['symbol'].split('.')[0] in codes]
+                  fields={'symbol','trade_date','pre_close'} if n==0 else ({'symbol','trade_date','adj_factor'} if n==1 else {'symbol','name','observed_date'})
+                  if not fields<=set(cols):raise ValueError('missing documented fields')
+                  if n<2 and any(r['trade_date']!=d for r in matched):raise ValueError('date mismatch')
+                  item.update(status='AVAILABLE' if {r['symbol'].split('.')[0] for r in matched}==codes else 'PARTIAL',columns=cols,matched=[{k:r.get(k) for k in sorted(fields|({'close','pct_chg'} if n==0 else set()))} for r in matched],sha256=hashlib.sha256(body).hexdigest())
+                  (p/(str(n)+'_candidate_rows.json')).write_text(json.dumps(item['matched'],ensure_ascii=False,indent=2))
+              except Exception as e:item.update(status='UNAVAILABLE',error=str(e))
+              report['tests'].append(item)
+              print('REFERENCE_PROBE',json.dumps(item,ensure_ascii=False),flush=True)
+          report['limitations']=['Only requested date tested; no historical ST proof. No automatic acceptance of supplemental source.']
+          (p/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-reference-probe
+          path: reference_probe/
           if-no-files-found: warn
