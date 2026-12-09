@@ -1,11 +1,7 @@
 name: H520-DAILY-FEED gated daily availability
+# Automatic capture paused until prospective date permissions and private persistence are verified.
 on:
-  push:
-    paths:
-      - '.github/workflows/h520-daily-feed-gate.yml'
   workflow_dispatch:
-  schedule:
-    - cron: '15 12 * * 1-5'
 permissions:
   contents: read
 concurrency:
@@ -38,8 +34,9 @@ jobs:
           now=lambda:datetime.now(timezone.utc).isoformat()
           china=datetime.now(ZoneInfo('Asia/Shanghai'))
           # Push is a fixed development-day smoke test, never a prospective observation.
-          mode='DEVELOPMENT_SMOKE' if os.environ.get('EVENT_NAME')=='push' else 'FEED_AVAILABILITY_ONLY'
-          day='2026-09-24' if mode=='DEVELOPMENT_SMOKE' else china.date().isoformat()
+          # Manual smoke test is restricted to the already authorized development date.
+          mode='DEVELOPMENT_SMOKE'
+          day='2026-09-24'
           def emit(tag,data):
               d={'tag':tag,'date':day,'mode':mode,'observed_at_utc':now(),'data':data}
               line=json.dumps(d,ensure_ascii=False,allow_nan=False)
