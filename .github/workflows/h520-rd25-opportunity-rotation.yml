@@ -1,0 +1,1046 @@
+name: H520-RD25 opportunity-conditioned rotation audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rd25-opportunity-rotation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  grid:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check embedded Python syntax before data retrieval
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          s=Path('.github/workflows/h520-rd25-opportunity-rotation.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code='\n'.join(x[10:] for x in s[start:end].splitlines())
+          compile(code,'rd25_embedded','exec')
+          print('RD25_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run exploratory parameter grid and report aggregates
+        run: |
+          python -u - <<'PY'
+          import duckdb, numpy as np, pandas as pd, itertools, hashlib, json, time, zipfile, re, requests
+          from collections import Counter
+          t0=time.monotonic()
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          pool=c.execute("""SELECT DISTINCT baostock_code FROM security_master
+            WHERE list_date<=DATE '2026-09-24'
+            AND (delist_date IS NULL OR delist_date>DATE '2026-09-24')
+            AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""").fetchall()
+          roster=sorted((r[0] for r in pool),key=lambda x:hashlib.sha256(('DAILY_DATA_QA_V1:'+x).encode()).hexdigest())[:300]
+          assert hashlib.sha256(('\n'.join(roster)+'\n').encode()).hexdigest()=='887163c1f8a481755822cd869edfa4ef31bcdf853ae1d9aabb576bcd3d8831d5'
+          previous=set(x for x in roster if x not in {'sh.600586','sz.002121','sh.600527','sz.002538','sh.603889'})
+          assert len(previous)==295
+          from collections import defaultdict
+          with zipfile.ZipFile('cn_data.zip') as z:
+              raw=z.read('cn_data/instruments/csi1000.txt')
+          assert hashlib.sha256(raw).hexdigest()=='657815f6b00f124caee73f064f560df07a3b6650010b2b4eb64ad9c63d7a7a61'
+          spans=defaultdict(list)
+          for l in raw.decode('utf-8-sig').strip().splitlines():
+              code,a,b=l.split()
+              m=re.fullmatch(r'([0-9]{6})[.](SH|SZ|BJ)',code.upper())
+              if m: code=m.group(2).lower()+'.'+m.group(1)
+              else:
+                  m=re.fullmatch(r'(SH|SZ|BJ)[.]?([0-9]{6})',code.upper())
+                  assert m is not None
+                  code=m.group(1).lower()+'.'+m.group(2)
+              a,b=pd.Timestamp(a),pd.Timestamp(b)
+              assert a<=b
+              spans[code].append((a,b))
+          cal=c.execute("""SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY 1""").df().iloc[:,0]
+          dates=pd.DatetimeIndex(cal); assert dates.is_unique
+          window=(dates>=pd.Timestamp('2025-01-01'))
+          members={}
+          for code,intervals in spans.items():
+              active=np.zeros(len(dates),dtype=np.int16)
+              for a,b in intervals: active+=((dates>=a)&(dates<=b)).astype(np.int16)
+              assert active[window].max()<=1
+              if active[window].any(): members[code]=active.astype(bool)
+          index_members=dict(members)
+          assert len(index_members)==1307
+          assert (np.stack(list(index_members.values())).sum(axis=0)[window]==1000).all()
+          extra=c.execute("""SELECT DISTINCT baostock_code FROM security_master
+            WHERE list_date<=DATE '2026-09-24'
+            AND (delist_date IS NULL OR delist_date>=DATE '2025-01-01')
+            AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""").fetchall()
+          codes=sorted(set(index_members)|{r[0] for r in extra})
+          mainboard=np.array([bool(re.fullmatch(r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}',x)) for x in codes])
+          new=np.array([x not in previous for x in codes])
+          index_main=sum(bool(re.fullmatch(r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}',x)) for x in index_members)
+          assert index_main==832
+          print('SCOPE',json.dumps({'union':len(codes),'mainboard':int(mainboard.sum()),'outside_previous_295':int(new.sum()),'new_mainboard':int((new&mainboard).sum()),'overlap_295':int((~new).sum()),'signal_days':int(window.sum()),'classification':'historical index plus mainboard candidates; exploratory, not independent holdout'}),flush=True)
+          c.register('requested',pd.DataFrame({'baostock_code':codes}))
+          c.execute("""CREATE TEMP TABLE scope AS SELECT s.security_id,s.baostock_code,s.list_date,s.delist_date FROM security_master s JOIN requested r USING(baostock_code) WHERE s.list_date<=DATE '2026-09-24' AND (s.delist_date IS NULL OR s.delist_date>=DATE '2024-09-01')""")
+          assert c.execute('SELECT count(DISTINCT baostock_code) FROM scope').fetchone()[0]==len(codes)
+          def get_index(code):
+              z=c.execute("""SELECT trade_date,open,close FROM index_daily WHERE baostock_code=? AND trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY trade_date""",[code]).df()
+              src='duckdb'
+              if len(z)!=len(dates) or not pd.DatetimeIndex(z.trade_date).equals(dates):
+                  r=requests.get('https://push2his.eastmoney.com/api/qt/stock/kline/get',params={'fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','beg':'20240901','end':'20260924','klt':101,'fqt':0,'secid':'1.'+code.split('.')[1],'ut':'fa5fd1943c7b386f172d6893dbfba10b'},headers={'User-Agent':'Mozilla/5.0','Referer':'https://quote.eastmoney.com/'},timeout=45)
+                  r.raise_for_status()
+                  rows=[x.split(',') for x in r.json()['data']['klines']]
+                  z=pd.DataFrame([(pd.Timestamp(x[0]),float(x[1]),float(x[2])) for x in rows],columns=['trade_date','open','close'])
+                  src='eastmoney'
+              assert len(z)==len(dates) and pd.DatetimeIndex(z.trade_date).equals(dates),(code,len(z),len(dates))
+              assert np.isfinite(z[['open','close']].to_numpy()).all() and (z[['open','close']]>0).all().all()
+              print('BENCHMARK',json.dumps({'code':code,'source':src,'rows':len(z)}),flush=True)
+              return z
+          idx=get_index('sh.000852')
+          idx500=get_index('sh.000905')
+          b=c.execute("""WITH selected AS (
+              SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+              WHERE trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+            ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+            SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+            FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+            ORDER BY b.baostock_code,b.trade_date""").df()
+          assert not b.duplicated(['baostock_code','trade_date']).any()
+          assert not (b.factor_date>b.trade_date).any()
+          master=c.execute("SELECT baostock_code,security_id,list_date,delist_date FROM scope").df()
+          # Inspect the pinned source schema for a genuinely independent share-capital field.
+          schema=c.execute("SELECT table_name,column_name FROM information_schema.columns WHERE table_schema='main' ORDER BY 1,2").fetchall()
+          print('CAP_SCHEMA',json.dumps({'tables':sorted(set(x[0] for x in schema)),'capital_like_columns':[x for x in schema if re.search('share|float|capital|market.?cap|circul',x[1],re.I)]}),flush=True)
+          c.register('rankbars',b[['security_id','baostock_code','trade_date','close','factor','tradestatus','isST']])
+          # Historical industry snapshots strictly before each decision date; source publication timestamp unavailable.
+          # Industry return = same-day equal-weight mainboard peer return, including own stock.
+          mf=c.execute("""WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24'
+          ), x AS (
+            SELECT z.*,d.k,ind.industry,z.close*z.factor AS ac
+            FROM rankbars z JOIN d ON z.trade_date=d.calendar_date
+            ASOF LEFT JOIN industry ind ON ind.security_id=z.security_id AND ind.snap_date<z.trade_date
+            WHERE regexp_full_match(z.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          ), y AS (
+            SELECT *,CASE WHEN k-lag(k) OVER w=1 AND tradestatus=1 AND lag(tradestatus) OVER w=1 AND ac>0 AND lag(ac) OVER w>0 THEN ac/lag(ac) OVER w-1 END AS r
+            FROM x WINDOW w AS(PARTITION BY security_id ORDER BY k)
+          ), z AS (
+            SELECT *,avg(r) OVER(PARTITION BY k,industry) AS ir,count(r) OVER(PARTITION BY k,industry) AS peers FROM y
+          ), u AS (
+            SELECT *,CASE WHEN count(r) OVER w20=20 AND k-lag(k,19) OVER w=19 THEN stddev_samp(r) OVER w20 END AS sigma,
+              CASE WHEN count(CASE WHEN peers>=5 AND industry IS NOT NULL THEN r END) OVER w60=60 AND k-lag(k,59) OVER w=59 THEN covar_samp(r,ir) OVER w60/nullif(var_samp(ir) OVER w60,0) END AS beta
+            FROM z WINDOW w AS(PARTITION BY security_id ORDER BY k),w20 AS(PARTITION BY security_id ORDER BY k ROWS 19 PRECEDING),w60 AS(PARTITION BY security_id ORDER BY k ROWS 59 PRECEDING)
+          ) SELECT baostock_code,trade_date,industry,sigma,beta FROM u ORDER BY baostock_code,trade_date""").df()
+          assert not mf.duplicated(['baostock_code','trade_date']).any()
+          mg=mf.groupby('baostock_code',sort=False)
+          print('MATCH_FEATURE_QA',json.dumps({'rows':len(mf),'industry_present':int(mf.industry.notna().sum()),'beta_present':int(mf.beta.notna().sum()),'sigma_present':int(mf.sigma.notna().sum()),'industry_timestamp':'strictly earlier snap_date; publication not independently checked'}),flush=True)
+          c.close()
+          def arr(g,col): return g[col].to_numpy(dtype=float,copy=True)
+          def rolling(x,n): return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n): return np.r_[np.full(n,np.nan),x[:-n]]
+          feats=[]; industries=[]; market_rows=[]; peer_rows=[]; open_gate={}; audit=Counter(); paths={}; risk={}; cap_stats=Counter(); small_codes=set(); extra_signal_codes=set(); grouped=b.groupby('baostock_code',sort=False); daily_size=np.zeros((5,len(dates)),dtype=np.int32); daily_extra=np.zeros(len(dates),dtype=np.int32)
+          im_o=idx.open.to_numpy(); im_c=idx.close.to_numpy()
+          master_groups=master.groupby('baostock_code',sort=False)
+          entry_low={};entry_high={};holding_turn={};holding_atr={};holding_room={}
+          for si,code in enumerate(codes):
+              raw=grouped.get_group(code).set_index('trade_date') if code in grouped.groups else b.iloc[:0].set_index('trade_date')
+              g=raw.reindex(dates)
+              idx_active=index_members.get(code,np.zeros(len(dates),bool))&window
+              active=idx_active.copy()
+              audit['active_member_rows']+=int(active.sum())
+              audit['active_missing_rows']+=int((active&g.security_id.isna().to_numpy()).sum())
+              audit['securities_with_rows']+=int(len(raw)>0)
+              audit['raw_rows']+=len(raw)
+              audit['missing_calendar_rows']+=int(g.security_id.isna().sum())
+              op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=map(lambda col:arr(g,col),['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST'])
+              ao=op*fac; ac=cl*fac
+              tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+              normal=tradable&(st==0)
+              implied=np.divide(vol*100,turn,out=np.full_like(vol,np.nan),where=(turn>0)&normal)
+              vwap=np.divide(amt,vol,out=np.full_like(vol,np.nan),where=(vol>0))
+              vwap_ok=np.isfinite(vwap)&(vwap>=lo*.99)&(vwap<=hi*1.01)
+              implied[~vwap_ok]=np.nan
+              med=pd.Series(implied).rolling(5,min_periods=3).median().to_numpy()
+              stable=np.isfinite(implied)&np.isfinite(med)&(med>0)&(np.abs(implied/med-1)<=.10)
+              cap=np.where(stable,cl*implied/1e8,np.nan)
+              validcap=normal&np.isfinite(cap)&(cap>0)
+              if mainboard[si]:
+                  cap_stats['normal_mainboard_days']+=int((normal&window).sum())
+                  cap_stats['valid_mainboard_cap_days']+=int((validcap&window).sum())
+                  cap_stats['invalid_vwap_mainboard_days']+=int((normal&window&~vwap_ok).sum())
+                  for bi,(low,high) in enumerate(zip([0,20,50,100,200],[20,50,100,200,np.inf])):
+                      daily_size[bi]+=(window&validcap&(cap>=low)&(cap<high)).astype(np.int32)
+                  eligible_extra=window&validcap&(cap<100)&~idx_active
+                  daily_extra+=eligible_extra.astype(np.int32)
+                  if eligible_extra.any():small_codes.add(code)
+                  active|=eligible_extra
+              else:eligible_extra=np.zeros(len(dates),bool)
+              audit['active_normal_rows']+=int((active&normal).sum())
+              audit['active_suspended_rows']+=int((active&(status==0)).sum())
+              audit['active_ST_rows']+=int((active&(st==1)).sum())
+              audit['normal_rows']+=int(normal.sum())
+              audit['suspended_rows']+=int((status==0).sum())
+              audit['ST_rows']+=int((st==1).sum())
+              audit['other_non_normal_rows']+=int(((status==1)&~tradable).sum())
+              # Quarantine material adjusted-price discontinuities versus prior ex-right reference.
+              prev=lag(ac,1)
+              bridge=np.abs(pre*fac/prev-1)>0.005
+              bridge &= np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+              audit['bridge_errors']+=int(bridge.sum())
+              for x in (ac,ao,vol,amt,turn): x[~tradable]=np.nan
+              ma5,ma20=rolling(ac,5),rolling(ac,20)
+              avol=rolling(vol,20); v5=rolling(vol,5)
+              vr=vol/lag(v5,1); vr520=v5/avol
+              t=rolling(turn,20); a=rolling(amt,20)/1e8
+              g5=100*(ac/lag(ac,5)-1); g20=100*(ac/lag(ac,20)-1)
+              # Same sixty-session warmup as previous experiment; missing/suspended sessions
+              # inside the actual feature window invalidate the signal, not silently compressed.
+              base=normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&(ma5<ma20)&(g5>0)&(ac>ma5)
+              # Ordinary rebound comparison: same price/volume conditions, MA5 >= MA20,
+              # still negative 20-day return. Do not modify the frozen 520 arm.
+              ordinary=normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&(ma5>=ma20)&(g5>0)&(ac>ma5)
+              eligible=active&(np.arange(len(dates))>=60)
+              mask=base&eligible
+              primary_mask=mask.copy()
+              fullcore=base&window&mainboard[si]&(np.arange(len(dates))>=60)
+              down20=ma20<lag(ma20,1)
+              fullordinary=ordinary&window&mainboard[si]&(np.arange(len(dates))>=60)
+              mask|=fullcore|fullordinary
+              mask|=ordinary&eligible&mainboard[si]&validcap&(cap>=50)&(cap<100)
+              if mainboard[si] and code in mg.groups:
+                  mmf=mg.get_group(code).set_index('trade_date').reindex(dates)
+                  inds=mmf.industry.to_numpy();sigmas=mmf.sigma.to_numpy(float);betas=mmf.beta.to_numpy(float)
+              else:
+                  inds=np.full(len(dates),None,object);sigmas=np.full(len(dates),np.nan);betas=sigmas.copy()
+              audit['core_signal_rows']+=int(primary_mask.sum())
+              audit['eligible_feature_rows']+=int((normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&active&(np.arange(len(dates))>=60)).sum())
+              # A conservative 10% main-board price-limit proxy, with nearest cent.
+              limit=.10 if mainboard[si] else .20
+              upper=np.floor(pre*(1+limit)*100+0.50000001)/100
+              lower=np.floor(pre*(1-limit)*100+0.50000001)/100
+              paths[si]=(ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac)
+              entry_low[si]=lo.copy();entry_high[si]=hi.copy();holding_turn[si]=np.where(tradable&~bridge&np.isfinite(turn)&(turn>0),turn,np.nan)
+              tr=np.maximum(hi*fac-lo*fac,np.maximum(np.abs(hi*fac-lag(ac,1)),np.abs(lo*fac-lag(ac,1))))
+              atr14=rolling(np.where(tradable,tr,np.nan),14)
+              holding_atr[si]=np.where(normal&~bridge&(ac>0),atr14/ac,np.nan)
+              # Close-to-close log return, adjusted for date-effective corporate actions.
+              # Ratios of sums (not mean of ratios); turn expressed as daily fraction.
+              # Zero/missing turnover is not treated as infinite efficiency.
+              rr0=np.log(ac/lag(ac,1))
+              valid=tradable&(lag(tradable.astype(float),1)==1)&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+              def eff(n):
+                  up=rr0>0;dn=rr0<0
+                  us=rolling(np.where(valid,np.maximum(rr0,0),np.nan),n)
+                  ds=rolling(np.where(valid,np.maximum(-rr0,0),np.nan),n)
+                  ut=rolling(np.where(valid,np.where(up,turn/100,0.),np.nan),n)
+                  dt0=rolling(np.where(valid,np.where(dn,turn/100,0.),np.nan),n)
+                  total=rolling(np.where(valid,turn/100,np.nan),n)
+                  nu=rolling(np.where(valid,up.astype(float),np.nan),n)*n
+                  nd=rolling(np.where(valid,dn.astype(float),np.nan),n)*n
+                  u=np.divide(us,ut,out=np.full(len(dates),np.nan),where=(ut>0)&(nu>=2-1e-8))
+                  d=np.divide(ds,dt0,out=np.full(len(dates),np.nan),where=(dt0>0)&(nd>=2-1e-8))
+                  net=np.divide(us-ds,total,out=np.full(len(dates),np.nan),where=total>0)
+                  return u,d,u-d,net
+              u10,d10,as10,net10=eff(10)
+              u20,d20,as20,net20=eff(20)
+              # RD18: prior-session extrema only; same price scale after adjustment.
+              hi_valid=np.where(valid,hi*fac,np.nan)
+              lo_valid=np.where(valid,lo*fac,np.nan)
+              def prev_extreme(x,n,kind):
+                  roll=pd.Series(x).rolling(n,min_periods=n)
+                  return lag((roll.max() if kind=='max' else roll.min()).to_numpy(),1)
+              l20=prev_extreme(lo_valid,20,'min');l60=prev_extreme(lo_valid,60,'min')
+              h20=prev_extreme(hi_valid,20,'max');h60=prev_extreme(hi_valid,60,'max')
+              h30=prev_extreme(hi_valid,30,'max');h120=prev_extreme(hi_valid,120,'max')
+              # Prior-day VWAP mass above current adjusted close, turnover-weighted;
+              # not a volume-at-price histogram, not present-day holder cost.
+              pv=np.where(valid&np.isfinite(vwap)&(vwap>=lo-.01)&(vwap<=hi+.01),vwap*fac,np.nan)
+              overhead=np.full(len(dates),np.nan)
+              if len(dates)>60:
+                  vv=np.lib.stride_tricks.sliding_window_view(pv[:-1],60)
+                  tt=np.lib.stride_tricks.sliding_window_view(np.where(valid,turn,np.nan)[:-1],60)
+                  cc=ac[60:]
+                  ok=np.isfinite(vv).all(axis=1)&np.isfinite(tt).all(axis=1)&np.isfinite(cc)&(tt.sum(axis=1)>0)
+                  mass=np.sum(np.where(vv>cc[:,None],tt,0.),axis=1)
+                  overhead[60:]=np.divide(-mass,tt.sum(axis=1),out=np.full(len(cc),np.nan),where=ok)
+              with np.errstate(divide='ignore',invalid='ignore'):
+                  near20=-(ac/l20-1)
+                  near60=-(ac/l60-1)
+                  room20=h20/ac-1
+                  room60=h60/ac-1
+                  ma_room=ma20/ac-1
+                  rr_space=np.maximum(h20-ac,0.)/np.maximum(ac-l20,atr14)
+              structure=np.column_stack([near20,near60,room20,room60,ma_room,rr_space,overhead,h30/ac-1,h120/ac-1])
+              holding_room[si]=np.where(normal&~bridge,room60,np.nan)
+              structure[~np.isfinite(structure)]=np.nan
+              # Raw price anchors available at the signal close. Normalize past traded amounts to signal-date price scale.
+              vwap_valid=tradable&np.isfinite(vwap)&(vwap>=lo-.01)&(vwap<=hi+.01)
+              vw1=np.where(vwap_valid,vwap,np.nan)
+              vw5=rolling(np.where(vwap_valid,amt*fac,np.nan),5)/rolling(np.where(vwap_valid,vol,np.nan),5)/fac
+              # Keep the original engine intact for reproduction; separate sell eligibility.
+              # Use security master lifetime only to recognize a delisting already effective.
+              endmask=np.zeros(len(dates),bool)
+              mm=master_groups.get_group(code)
+              for row in mm.itertuples(index=False):
+                  if pd.notna(row.delist_date):
+                      endmask|=(dates>pd.Timestamp(row.delist_date))
+              # A reused ticker with another identity is ambiguous; stop if it is involved.
+              reused=len(mm)>1
+              if reused:endmask[:]=False
+              slimit=np.where((st==1)&mainboard[si]&(dates<pd.Timestamp('2026-07-06')),.05,limit)
+              # At least one tick of movement, for penny-priced shares.
+              slow=np.minimum(np.floor(pre*(1-slimit)*100+.50000001)/100,pre-.01)
+              # Unclassified risk-warning/retirement sessions use conservative limit proxy.
+              # Do not infer permission to sell from future OHLC or future listing status.
+              sell=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0)&np.isfinite(pre)&(pre>0)&np.isin(st,[0,1])
+              mark=np.where(np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0),cl*fac,np.nan)
+              risk[si]=(sell,slow,st,status,mark,endmask,reused,g.security_id.to_numpy(copy=True))
+              # Open-time proxy uses status, open, preclose, ST, date-effective factor only.
+              # Does not use full-day volume, high, low, close, amount or turnover.
+              known=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)&np.isin(st,[0,1])
+              open_gate[si]=(known&(st==0)&(op<upper-1e-8),known&(op>slow+1e-8),op*fac)
+              if (mask&eligible_extra).any():extra_signal_codes.add(code)
+              turn5=rolling(turn,5);turn60=rolling(turn,60)
+              if mainboard[si]:
+                  # Use all actual normal mainboard rows, including non-520 and non-index names.
+                  # No future breadth or latest membership list.
+                  r1=ac/lag(ac,1)-1
+                  goodret=normal&np.isfinite(r1)&(lag(status,1)==1)&~bridge
+                  good20=normal&np.isfinite(ma20)&(rolling(bridge.astype(float),20)==0)
+                  pp0=np.flatnonzero(normal&np.isfinite(amt))
+                  if len(pp0):
+                      market_rows.append(pd.DataFrame({'k':pp0,'n':1,'n_r':goodret[pp0].astype(int),'up':(goodret&(r1>0))[pp0].astype(int),'down':(goodret&(r1<0))[pp0].astype(int),'r':np.where(goodret,r1,np.nan)[pp0],'n20':good20[pp0].astype(int),'above20':(good20&(ac>ma20))[pp0].astype(int),'amount':amt[pp0]}))
+              if mainboard[si]:
+                  pp=np.flatnonzero(window&normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&pd.notna(inds)&np.isfinite(turn5)&np.isfinite(vr520)&np.isfinite(t))
+                  if len(pp):
+                      peer_rows.append(pd.DataFrame({'si':si,'k':pp,'industry':inds[pp],'turn5':turn5[pp],'vr':vr520[pp],'turn20':t[pp]}))
+              # Close-known proxies, not signed order flow or identified accumulation.
+              span=hi-lo
+              clv=np.divide(2*cl-hi-lo,span,out=np.zeros_like(cl),where=(span>0)&np.isfinite(span))
+              clv=np.where(tradable,np.clip(clv,-1.,1.),np.nan)
+              clv10=rolling(clv*turn,10)/rolling(turn,10)
+              with np.errstate(divide='ignore',invalid='ignore'):
+                  intra5=5*rolling(np.where(tradable,np.log(cl/op),np.nan),5)
+              for i in np.flatnonzero(mask):
+                  vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]
+                  if not np.isfinite(vals).all():continue
+                  vals.extend([float(cap[i]) if validcap[i] else np.nan,float(idx_active[i]),float(eligible_extra[i]),float(primary_mask[i]),float(sigmas[i]),float(betas[i]),float(cl[i]),float(med[i]*cl[i]/1e8) if np.isfinite(med[i]) else np.nan,float(turn[i]),float(turn5[i]),float(turn60[i]),float(turn5[i]/t[i]) if t[i]>0 else np.nan,float(t[i]/turn60[i]) if turn60[i]>0 else np.nan])
+                  vals.extend([float(fullcore[i]),float(down20[i]),float(fullordinary[i]),float((ma20[i]-ma5[i])/ac[i])])
+                  vals.extend([float(clv10[i]),float(intra5[i]),float((ac[i]/ma5[i])-1),float((ma20[i-5]-ma5[i-5])/ac[i-5]-(ma20[i]-ma5[i])/ac[i]) if i>=5 else np.nan])
+                  vals.extend([float(vw1[i]),float(vw5[i]),float(ma5[i]/fac[i]),float(ma20[i]/fac[i]),float(hi[i])])
+                  vals.extend([float(atr14[i]/fac[i]),float(u10[i]),float(d10[i]),float(as10[i]),float(net10[i]),float(as20[i])])
+                  vals.extend(structure[i].tolist())
+                  industries.append(str(inds[i]) if pd.notna(inds[i]) else None)
+                  out=[]
+                  for h in (5,10,20):
+                      j=i+1; k=i+h
+                      if k>=len(dates):
+                          out.append((0,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      if not normal[j] or op[j]>=upper[j]-1e-8:
+                          out.append((1,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      if not tradable[k] or st[k]!=0 or cl[k]<=lower[k]+1e-8:
+                          # Keep blocked cases and theoretical marks where possible; no assumption of fill.
+                          theoretical=ac[k]*(1-.00175)/(ao[j]*(1+.00175))-1 if np.isfinite(ac[k]) else np.nan
+                          out.append((2,theoretical,np.nan,np.nan,np.nan,np.nan));continue
+                      if bridge[j:k+1].any():
+                          out.append((3,np.nan,np.nan,np.nan,np.nan,np.nan));continue
+                      gross=ac[k]/ao[j]
+                      net=gross*(1-.00175)/(1+.00175)-1
+                      net8=gross*(1-.0008)/(1+.0008)-1
+                      market=im_c[k]/im_o[j]-1
+                      out.append((4,net,net-market,net8,market,k))
+                  feats.append((si,i,*vals,out))
+          print('SIZE_QA',json.dumps({**dict(cap_stats),'extra_unique_codes':len(small_codes),'extra_core_signal_codes':len(extra_signal_codes),'extra_security_days':int(daily_extra.sum()),'extra_daily_min':int(daily_extra[window].min()),'extra_daily_median':float(np.median(daily_extra[window])),'extra_daily_max':int(daily_extra[window].max()),'band_security_days':daily_size.sum(axis=1).tolist(),'band_daily_medians':np.median(daily_size[:,window],axis=1).tolist(),'cap_independent_reference':'not verified; proxy only'},allow_nan=False),flush=True)
+          print('COVERAGE',json.dumps({**dict(audit),'calendar_days':len(dates),'signal_window_days':int((dates>=pd.Timestamp('2025-01-01')).sum()),'securities':len(codes),'rows_by_year':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}}),flush=True)
+          assert len(feats)>0
+          A=np.array([f[:-1] for f in feats],dtype=float)
+          O=np.array([f[-1] for f in feats],dtype=float)
+          S=A[:,0].astype(int); I=A[:,1].astype(int)
+          assert np.all(np.diff(S)>=0)
+          year=dates.year.to_numpy()[I]
+          hs=[5,10,20]
+          def cooldown(mask):
+              last=np.full(len(codes),-10000,dtype=int); selected=[]
+              for i in np.flatnonzero(mask):
+                  s=S[i]; d=I[i]
+                  if d-last[s]>=20:
+                      last[s]=d; selected.append(i)
+              return np.array(selected,dtype=int)
+          def calc(sel,h,details=False):
+              j=hs.index(h)
+              o=O[sel,j]; status=o[:,0].astype(int)
+              v=sel[status==4]
+              ret=O[v,j,1]; ex=O[v,j,2]; n=len(v)
+              d={'signals':len(sel),'n':n,'immature':int((status==0).sum()),'entry_block':int((status==1).sum()),'exit_block':int((status==2).sum()),'factor_block':int((status==3).sum())}
+              if not n:return d
+              days=I[v]; unique,inv=np.unique(days,return_inverse=True)
+              de=np.bincount(inv,weights=ex)/np.bincount(inv)
+              order=np.argsort(ret)
+              trim=ex[order[:-2]]
+              w=ret[ret>0]; l=ret[ret<0]
+              d.update(stocks=int(len(np.unique(S[v]))),dates=int(len(unique)),net=float(ret.mean()),median=float(np.median(ret)),win=float((ret>0).mean()),payoff=float(w.mean()/-l.mean()) if len(w) and len(l) else None,excess=float(ex.mean()),date_excess=float(de.mean()),trim_excess=float(trim.mean()) if len(trim) else None,net8=float(O[v,j,3].mean()),p05=float(np.quantile(ret,.05)),worst=float(ret.min()))
+              d['excess500']=float((ret-(idx500.close.to_numpy()[I[v]+h]/idx500.open.to_numpy()[I[v]+1]-1)).mean())
+              if details:
+                  d['years']={str(y):{'n':int((year[v]==y).sum()),'net':float(ret[year[v]==y].mean()),'excess':float(ex[year[v]==y].mean())} for y in np.unique(year[v])}
+                  d['blocked_exit_theoretical_marks']=int(np.isfinite(o[status==2,1]).sum())
+                  d['mean_with_blocked_exit_marks']=float(np.r_[ret,o[status==2,1][np.isfinite(o[status==2,1])]].mean())
+              return d
+          def select(p,strict=False,group=None):
+              t,a,k,v,g,d=p
+              vv=A[:,4 if k=='daily' else 5]
+              return cooldown((A[:,2]>t if strict else A[:,2]>=t)&(A[:,3]>a if strict else A[:,3]>=a)&(vv>v if strict else vv>=v)&(A[:,6]<g)&(A[:,7]<d)&(True if group is None else group))
+          # Account-level replay, with all orders sized and ranked before the next session.
+          # Corporate actions: adjusted-value proxy, not an exact cash dividend / share ledger.
+          # Main-board only; initial capital CNY 20,000, no deposits, leverage or withdrawals.
+          import math
+          initial=20000.
+          first=int(np.flatnonzero(window)[0]); last=len(dates)-1
+          models={'V16C':(4,0,'avg5_20',.8,3,100000),'G03':(3,7.5,'avg5_20',.9,10,100000),'G04B12.5':(4,12.5,'avg5_20',.9,10,100000)}
+          main=mainboard[S]; idxflag=A[:,9]==1; extra=A[:,10]==1; cap=A[:,8]; core=A[:,11]==1; industry=np.array(industries,dtype=object); assert len(industry)==len(A)
+          groups={'INDEX_MAIN':main&idxflag,'INDEX_NEW_MAIN':main&idxflag&new[S],'EXPANDED_MAIN':main&(idxflag|extra),'EXTRA_SMALL':main&extra}
+          for lo,hi in zip([0,20,50,100,200],[20,50,100,200,np.inf]):
+              groups['CAP_'+str(lo)+'_'+str(hi)]=main&(idxflag|extra)&np.isfinite(cap)&(cap>=lo)&(cap<hi)
+          groups={n:g&core for n,g in groups.items()}
+          ordinary_group=main&~core&np.isfinite(cap)&(cap>=50)&(cap<100)
+          # 5-day trailing median implied shares is a same-source sensitivity, not independent capital data.
+          altcap=A[:,15]
+          print('CAP_PROXY_SENS',json.dumps({'primary_candidate_rows':int((groups['CAP_50_100']&(A[:,2]>=4)&(A[:,5]>=.8)&(A[:,6]<3)).sum()),'band_disagreement_rows':int((main&core&np.isfinite(cap)&np.isfinite(altcap)&((cap>=50)&(cap<100))!= (main&core&np.isfinite(cap)&np.isfinite(altcap)&((altcap>=50)&(altcap<100)))).sum()),'independent_cap_verified':False}),flush=True)
+          def ma_exit(ma5,ac,k,rule):
+              if k<1 or not np.isfinite(ma5[k-1:k+1]).all():return False
+              down=ma5[k]<ma5[k-1]
+              if rule=='MA_TURN':return k>=2 and np.isfinite(ma5[k-2]) and ma5[k-1]>=ma5[k-2] and down
+              if rule=='MA_DOWN2':return k>=2 and np.isfinite(ma5[k-2]) and ma5[k-2]>ma5[k-1]>ma5[k]
+              if rule=='MA_TURN_BREAK':return k>=2 and np.isfinite(ma5[k-2]) and ma5[k-1]>=ma5[k-2] and down and ac[k]<ma5[k]
+              if rule=='MA_DOWN':return down
+              return False
+          z=np.array([10.,11.,10.5,10.,10.2])
+          assert ma_exit(z,z,2,'MA_TURN') and not ma_exit(z,z,3,'MA_TURN')
+          assert ma_exit(z,z,3,'MA_DOWN2') and not ma_exit(z,z,2,'MA_DOWN2')
+          assert not ma_exit(z,z,2,'MA_TURN_BREAK') and ma_exit(z,z-.1,2,'MA_TURN_BREAK')
+          print('MA_TESTS',json.dumps({'passed':6,'strict_turn':'MA5[t-2]<=MA5[t-1] and MA5[t]<MA5[t-1]'}),flush=True)
+          cost_floor=0.
+          def fee(value,side,min_comm=5.):
+              commission=max(min_comm,value*.0003)
+              transfer=value*.00001
+              stamp=value*.0005 if side=='sell' else 0.
+              slip=value*.0005
+              return max(commission+transfer+stamp+slip,value*cost_floor)
+          def quantity(budget,cap,min_comm=5.):
+              if not np.isfinite(cap) or cap<=0 or budget<=0:return 0
+              q=int(budget//(cap*100))*100
+              while q>0 and q*cap+fee(q*cap,'buy',min_comm)>budget+1e-8:q-=100
+              return q
+          assert quantity(1000,10)==0 and quantity(1006,10)==100
+          assert quantity(20000,10)%100==0
+          assert abs(fee(1000,'buy')-5.51)<1e-9 and abs(fee(1000,'sell')-6.01)<1e-9
+          assert abs(fee(20000,'buy')-16.2)<1e-9
+          print('ACCOUNT_TESTS',json.dumps({'passed':5,'checks':['minimum commission','sell-side stamp assumption','100-share lot sizing','cash cap','fee arithmetic']}),flush=True)
+          def run(label,p,groupname,group,slots,rule,rank,min_comm=5.,detail=False,repaired=True,begin=None,finish=None,seed=0,open_safe=True,policy='original',capture=False,diversify=False,market_gate=None,budget_divisor=None,slot_schedule=None,exit_gate=None,horizon=20,strict_select=False,track=False):
+              start=first if begin is None else begin; end=last if finish is None else finish
+              sel=select(p,strict_select,group&(I>=start)&(I<end))
+              byday=defaultdict(list); otherday=defaultdict(list)
+              for e in sel:
+                  i=int(I[e]);k=i+(0 if confirmation is None else 1)
+                  if k>=end:continue
+                  # A confirmation is only evaluated on its own close; this list is
+                  # consumed solely at k, never at the earlier signal close.
+                  if confirmation is None or confirm(e,k,confirmation):
+                      byday[k].append(int(e))
+              if capture or policy in ('ordinary','ordwithin'):
+                  for e in select(p,False,ordinary_group&(I>=start)&(I<end)):otherday[int(I[e])].append(int(e))
+              registry=[]; collision=Counter(); decisions={}; order_context=[]; rotation_log=[]
+              cash=initial; positions={}; orders=[]; equity=initial; release_at=-1
+              seat_for={}; seat_fills=Counter(); seat_pnl=defaultdict(float)
+              marks=[]; exposures=[]; npos=[]; trades=[]; ledger=[]; counters=Counter()
+              totalfees=0.; gross_turnover=0.; cost_commission=0.; corporate_events=set(); bridge_events=set(); blocked=Counter(); terminal=[]; issue_rows=[]; st_seen=set(); rng=np.random.default_rng(seed)
+              def blocked_reason(si,k,pos):
+                  sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                  if dead[k]:return 'delisted'
+                  if reused and pd.notna(ids[k]) and ids[k]!=pos['id']:return 'identity_change'
+                  if not np.isfinite(status[k]):return 'missing'
+                  if status[k]==0:return 'suspended'
+                  if st[k]==1 and not repaired:return 'ST_prohibited_by_old_engine'
+                  if not sell[k]:return 'invalid'
+                  return 'price_limit'
+              def record_block(si,k,pos):
+                  reason=blocked_reason(si,k,pos);blocked[(si,reason)]+=1
+                  pos['blocked']+=1
+                  if pos['blocked']==1:pos['first_block']=k
+              def close_position(si,k,phase,reason):
+                  nonlocal cash,totalfees,gross_turnover,cost_commission,release_at
+                  pos=positions[si]; ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                  px=(open_gate[si][2][k] if open_safe else ao[k]) if phase=='open' else ac[k]
+                  rawpx=op[k] if phase=='open' else cl[k]
+                  # Economic notional includes the known-date adjustment factor relative to entry.
+                  v=pos['qty']*px/pos['factor']
+                  assert np.isfinite(v) and v>0
+                  charge=fee(v,'sell',min_comm)
+                  cash+=v-charge;totalfees+=charge;gross_turnover+=v;cost_commission+=max(min_comm,v*.0003)
+                  pnl=v-charge-pos['cost']; ret=pnl/pos['cost']
+                  seat_pnl[pos.get('seat','NONE')]+=pnl
+                  trades.append({'code':codes[si],'entry':pos['entry'],'exit':k,'pnl':pnl,'ret':ret,'hold':k-pos['entry']+1,'reason':reason})
+                  ledger.append((int(k),phase,'SELL',codes[si],pos['qty'],float(rawpx),float(v),float(charge),float(cash)))
+                  if reason=='state_ma_slope' and rule in embargo_modes:
+                      assert slots==1
+                      mode=embargo_modes[rule]
+                      release_at=max(release_at,pos['signal']+horizon if mode=='SCHEDULED' else k+int(mode))
+                  del positions[si]
+              for k in range(start,end+1):
+                  # Orders were determined at the preceding close. Opening sales never fund
+                  # this morning's new purchases, and freed slots only become available tonight.
+                  for si,pos in list(positions.items()):
+                      ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                      if bridge[k]:bridge_events.add((si,k))
+                      if np.isfinite(fac[k]) and fac[k]!=pos['last_factor']:
+                          corporate_events.add((si,k));pos['last_factor']=fac[k]
+                      sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                      if st[k]==1:st_seen.add(si)
+                      if repaired and (dead[k] or (reused and pd.notna(ids[k]) and ids[k]!=pos['id'])):
+                          # Zero recovery is a conservative scenario, not an observed market sale.
+                          trades.append({'code':codes[si],'entry':pos['entry'],'exit':k,'pnl':-pos['cost'],'ret':-1.,'hold':k-pos['entry']+1,'reason':'writeoff_zero_recovery'})
+                          issue_rows.append({'code':codes[si],'entry':str(dates[pos['entry']].date()),'date':str(dates[k].date()),'reason':'writeoff_zero_recovery','prior_mark':float(pos['mark']),'blocked_days':pos['blocked']})
+                          ledger.append((int(k),'open','WRITEOFF',codes[si],pos['qty'],0.,0.,0.,float(cash)))
+                          counters['writeoffs']+=1;del positions[si];continue
+                      if repaired and st[k]==1 and k>pos['entry'] and not pos['pending']:pos['pending']='risk_warning'
+                      if pos['pending'] and k>pos['entry']:
+                          can=bool(open_gate[si][1][k]) if open_safe else ((sell[k] and op[k]>slow[k]+1e-8 and np.isfinite(ao[k])) if repaired else (normal[k] and op[k]>lower[k]+1e-8))
+                          if can:
+                              if pos['blocked']:issue_rows.append({'code':codes[si],'entry':str(dates[pos['entry']].date()),'date':str(dates[k].date()),'reason':'delayed_sale','blocked_days':pos['blocked']})
+                              close_position(si,k,'open',pos['pending'])
+                          else:
+                              counters['blocked_sell_open']+=1;record_block(si,k,pos)
+                  for e,q,cap,reserved in orders:
+                      si=int(S[e]); i=int(I[e]); assert i+(1 if confirmation is None else 2)==k
+                      ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                      if si in positions or len(positions)>=slots:raise AssertionError('planned slots invalid')
+                      if track:assert decisions[e]=='ordered'
+                      if not (open_gate[si][0][k] if open_safe else (normal[k] and np.isfinite(op[k]) and op[k]<upper[k]-1e-8)):
+                          counters['entry_block']+=1
+                          if track:decisions[e]='entry_block'
+                          continue
+                      if op[k]>cap+1e-8:
+                          counters['entry_above_order_cap']+=1
+                          if track:decisions[e]='above_cap'
+                          continue
+                      px=float(op[k]);phase='open'
+                      if anchor_config is not None:
+                          px,phase=anchor_fill(e,k,cap,anchor_config)
+                          if px is None:
+                              counters['anchor_'+phase]+=1
+                              if track:decisions[e]='anchor_'+phase
+                              continue
+                          counters['anchor_fill_'+phase]+=1
+                      v=q*px; charge=fee(v,'buy',min_comm)
+                      assert v+charge<=reserved+1e-7
+                      assert cash+1e-7>=v+charge
+                      cash-=v+charge; totalfees+=charge; gross_turnover+=v;cost_commission+=max(min_comm,v*.0003)
+                      assert q>0 and q%100==0 and fac[k]>0
+                      positions[si]={'entry':k,'signal':i,'qty':q,'factor':fac[k],'last_factor':fac[k],'entry_adj':px*fac[k],'cost':v+charge,'mark':v,'pending':None,'blocked':0,'first_block':None,'id':risk[si][7][k],'last_mark_day':k,'industry':industry[e]}
+                      ledger.append((int(k),phase,'BUY',codes[si],int(q),float(px),float(v),float(charge),float(cash)))
+                      counters['buys']+=1
+                      if rank in ('DUAL_T','DUAL_C'):
+                          positions[si]['seat']=seat_for[e];seat_fills[seat_for[e]]+=1
+                          assert len({v['seat'] for v in positions.values()})==len(positions)
+                      if track:decisions[e]='filled'
+                  orders=[]
+                  # Time exit known in advance, day-20 closing auction proxy.
+                  # A stop recognized at the close is executed no earlier than the next open.
+                  for si,pos in list(positions.items()):
+                      ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                      sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                      px=mark[k] if repaired else ac[k]
+                      if np.isfinite(px) and px>0:
+                          pos['mark']=pos['qty']*px/pos['factor']
+                          if status[k]==1:pos['last_mark_day']=k
+                      else:counters['stale_mark_sessions']+=1
+                      if k>=pos['signal']+horizon and not pos['pending']:
+                          if k>pos['entry'] and ((sell[k] and cl[k]>slow[k]+1e-8 and np.isfinite(ac[k])) if repaired else (normal[k] and cl[k]>lower[k]+1e-8)):
+                              close_position(si,k,'close','time'+str(horizon));continue
+                          pos['pending']='time_delayed';counters['blocked_sell_close']+=1
+                      # Close-known peak, including entry-day close. No intraday trigger.
+                      if np.isfinite(ac[k]) and normal[k]:
+                          pos['peak_close']=max(pos.get('peak_close',pos['entry_adj']),float(ac[k]))
+                      if not pos['pending'] and normal[k] and rule!='TIME20' and np.isfinite(ac[k]):
+                          stop=rule in ('STOP8','STOP12','MA_DOWN_STOP8') and ac[k]/pos['entry_adj']-1<=-(.12 if rule=='STOP12' else .08)
+                          ma=ma_exit(ma5,ac,k,'MA_DOWN' if rule=='MA_DOWN_STOP8' else rule)
+                          if stop or ma:
+                              pos['pending']='stop' if stop else 'ma';counters['stop_triggers' if stop else 'ma_triggers']+=1
+                          if not pos['pending'] and rule in extra_exit_rules:
+                              why=extra_exit_rules[rule](pos,k,ac,ma5,si)
+                              if why:
+                                  pos['pending']=why;counters[why+'_triggers']+=1
+                      # All breadth information is only known after close; queue next-open exit.
+                      if exit_gate is not None and exit_gate[k] and not pos['pending']:
+                          pos['pending']='breadth_fail';counters['breadth_fail_triggers']+=1
+                  invested=sum(pos['mark'] for pos in positions.values()); equity=cash+invested
+                  assert cash>=-1e-7 and len(positions)<=slots and equity>0
+                  assert all(pos['qty']%100==0 for pos in positions.values())
+                  marks.append(float(equity));exposures.append(float(invested/equity));npos.append(len(positions))
+                  if k==end:continue
+                  # Deterministic ranking using signal-close data only.
+                  candidates=byday.get(k,[])
+                  if rank in conditional:
+                      admitted=conditional_pool(candidates,rank)
+                      rejected=set(candidates)-set(admitted)
+                      assert len(admitted)+len(rejected)==len(candidates)
+                      counters['conditional_rejected']+=len(rejected)
+                      if track:
+                          for e in rejected:
+                              assert e not in decisions
+                              decisions[e]='conditional_rejected'
+                      candidates=admitted
+                  if quality_gate is not None:
+                      assert rank=='HT_HATR' and slots==1 and market_gate is None
+                      if not quality_gate[k]:
+                          counters['quality_rejected']+=len(candidates)
+                          if track:
+                              for e in candidates:
+                                  assert e not in decisions
+                                  decisions[e]='quality_rejected'
+                          candidates=[]
+                  if market_gate is not None and not market_gate[k]:
+                      counters['market_block_signals']+=len(candidates);candidates=[]
+                  if rank in conditional:candidates=sorted(candidates,key=lambda e:sort_key(e,conditional[rank][2]))
+                  elif rank=='amount':candidates=sorted(candidates,key=lambda e:(-A[e,3],-A[e,2],codes[int(S[e])]))
+                  elif rank=='turn':candidates=sorted(candidates,key=lambda e:(-A[e,2],-A[e,3],codes[int(S[e])]))
+                  elif rank=='random':candidates=list(rng.permutation(candidates))
+                  elif rank in state_policies:
+                      # Only the current signal close's state determines the new order rank.
+                      # Existing positions and cooldown are unchanged.
+                      use_clv=bool(state_policies[rank][k])
+                      if use_clv:candidates=sorted(candidates,key=lambda e:(-A[e,25],-A[e,2],-A[e,3],codes[int(S[e])]))
+                      else:candidates=sorted(candidates,key=lambda e:(-A[e,2],-A[e,3],codes[int(S[e])]))
+                  elif rank=='EQUAL':
+                      # Percentiles computed only over today's cooled candidates; average ties.
+                      if candidates:
+                          cc=np.array(candidates,int)
+                          t=pd.Series(A[cc,2]).rank(pct=True).to_numpy()
+                          c=pd.Series(A[cc,25]).rank(pct=True).to_numpy()
+                          score=dict(zip(cc,(t+c)/2))
+                          candidates=sorted(candidates,key=lambda e:(-score[e],-A[e,2],-A[e,3],codes[int(S[e])]))
+                  elif rank in ('DUAL_T','DUAL_C'):
+                      assert slots==2 and slot_schedule is None
+                      # Persistent seat identities; shared cash, same sizing/fees and no duplicate stock.
+                      # When both seats are empty, first seat has explicitly fixed priority.
+                      ranked0={'T':sorted(candidates,key=lambda e:(-A[e,2],-A[e,3],codes[int(S[e])])), 'C':sorted(candidates,key=lambda e:(-A[e,25],-A[e,2],-A[e,3],codes[int(S[e])]))}
+                      seat_order=['T','C'] if rank=='DUAL_T' else ['C','T']
+                      free_seats=[z for z in seat_order if z not in {v['seat'] for v in positions.values()}]
+                  elif rank in rank_scores:
+                      score=rank_scores[rank]
+                      candidates=sorted(candidates,key=lambda e:(-score[e] if np.isfinite(score[e]) else np.inf,-A[e,2],-A[e,3],codes[int(S[e])]))
+                  else:raise ValueError(rank)
+                  # Current close only. Sale never funds orders at the same opening.
+                  if rule in rotation_modes:
+                      assert slots==1 and rank in conditional
+                      if len(positions)==1:
+                          si,pos=next(iter(positions.items()))
+                          if not pos['pending']:
+                              day=k-pos['entry']+1
+                              if day in rotation_modes[rule][0] and valid_state(si,pos['entry'],k):
+                                  counters['rotation_landmarks']+=1
+                                  estimated_cash=cash+pos['mark']-fee(pos['mark'],'sell',min_comm)
+                                  viable=[]
+                                  for e in candidates:
+                                      sj=int(S[e])
+                                      if sj==si:continue
+                                      cap=math.floor(paths[sj][3][k]*1.10*100+.50000001)/100
+                                      if quantity(estimated_cash,cap,min_comm)>0:viable.append(e)
+                                  if viable:
+                                      counters['rotation_opportunity']+=1
+                                      e=viable[0];sj=int(S[e])
+                                      va=holding_atr[si][k];vr=holding_room[si][k]
+                                      na=volatility[e];nr=A[e,43]
+                                      assert np.isclose(na,holding_atr[sj][k],rtol=1e-9,atol=1e-12)
+                                      weak=bool(paths[si][8][k]<paths[si][8][k-1])
+                                      atr_up=bool(np.isfinite(va) and na>va)
+                                      dom=bool(atr_up and np.isfinite(vr) and np.isfinite(nr) and nr<vr)
+                                      mode=rotation_modes[rule][1]
+                                      hit={'ANY':True,'WEAK':weak,'ATR':atr_up,'DOM':dom,'WEAKDOM':weak and dom}.get(mode)
+                                      if mode.startswith('RAND'):
+                                          hit=int(hashlib.sha256(f'RD25:{mode}:{codes[si]}:{k}'.encode()).hexdigest()[:12],16)%2==0
+                                      assert hit is not None
+                                      rotation_log.append({'k':int(k),'old':codes[si],'new':codes[sj],'entry':int(pos['entry']),'day':int(day),'weak':weak,'atr_up':atr_up,'dominance':dom,'trigger':bool(hit),'n':len(viable),'old_atr':float(va) if np.isfinite(va) else None,'new_atr':float(na),'old_room':float(vr) if np.isfinite(vr) else None,'new_room':float(nr) if np.isfinite(nr) else None})
+                                      if hit:
+                                          pos['pending']='rotation';counters['rotation_triggers']+=1
+                  limit_slots=slots if slot_schedule is None else min(slots,int(slot_schedule[k]))
+                  free=max(0,limit_slots-len(positions));available=cash; order_budgets=[]
+                  if k<release_at:
+                      assert slots==1 and not positions
+                      counters['embargo_days']+=1;free=0
+                  if limit_slots<slots:counters['restricted_new_entry_days']+=1
+                  if len(positions)>limit_slots:counters['existing_over_target_days']+=1
+                  sector_used={pos['industry'] for pos in positions.values() if pos['industry'] is not None}
+                  def dual_iter():
+                      seen=set()
+                      for seat in free_seats:
+                          before=len(orders)
+                          for e in ranked0[seat]:
+                              if e in seen:continue
+                              seen.add(e);seat_for[e]=seat
+                              yield e
+                              if len(orders)>before:break
+                      # Count remaining candidates as rejected under normal loop if full;
+                      # do not let exhausted seats borrow the other's rank.
+                  skipped=0
+                  it=dual_iter() if rank in ('DUAL_T','DUAL_C') else candidates
+                  for e in it:
+                      counters['signals_seen']+=1
+                      si=int(S[e]);ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                      if si in positions:
+                          counters['already_held']+=1
+                          if track:decisions[e]='already_held'
+                          continue
+                      if len(orders)>=free:
+                          counters['slot_full']+=1
+                          if track:decisions[e]='existing_full' if free==0 else 'same_day_rank'
+                          continue
+                      if diversify and industry[e] is not None and industry[e] in sector_used:counters['sector_block']+=1;continue
+                      # Size against prior-close +10% limit buffer, not tomorrow's opening price.
+                      cap=math.floor(cl[k]*1.10*100+.50000001)/100
+                      budget=min(available,equity/(slots if budget_divisor is None else budget_divisor))
+                      q=quantity(budget,cap,min_comm)
+                      if q<=0:
+                          counters['lot_or_cash']+=1
+                          if track:decisions[e]='lot_or_cash'
+                          continue
+                      if skipped<rank_skip:
+                          skipped+=1;counters['rank_skip']+=1
+                          if track:decisions[e]='rank_skip'
+                          continue
+                      reserve=q*cap+fee(q*cap,'buy',min_comm)
+                      assert reserve<=available+1e-7
+                      available-=reserve;orders.append((e,q,cap,reserve));order_budgets.append(budget);counters['orders']+=1
+                      if track:decisions[e]='ordered'
+                      if industry[e] is not None:sector_used.add(industry[e])
+                  if rank in ('DUAL_T','DUAL_C'):
+                      assert len({seat_for[o[0]] for o in orders})==len(orders)
+                      assert not ({seat_for[o[0]] for o in orders}&{v['seat'] for v in positions.values()})
+                  assert available>=-1e-7
+                  if track and orders:
+                      order_context.append({'k':k,'cash':float(cash),'equity':float(equity),'held':list(positions),'free':free,'orders':[list(x) for x in orders]})
+                  # Match only the actual marginal (last allocated) slot on oversubscribed
+                  # dates. No future return or future entry qualification used in selection.
+                  if (capture or policy!='original') and free>0 and len(orders)==free:
+                      chosen,q,lim,res=orders[-1]; budget=order_budgets[-1]; selected={x[0] for x in orders}
+                      rejected=[int(e) for e in candidates if e not in selected and int(S[e]) not in positions]
+                      def quote(e):
+                          limit=math.floor(A[e,14]*1.10*100+.50000001)/100
+                          return quantity(budget,limit,min_comm),limit
+                      affordable=[e for e in rejected if quote(e)[0]>0]
+                      if affordable:
+                          collision['days']+=1
+                          collision['affordable_rejected']+=len(affordable)
+                          used={int(S[e]) for e in selected}|set(positions)
+                          def feasible(pool):
+                              out=[]
+                              for e in pool:
+                                  if int(S[e]) in used:continue
+                                  q2,l2=quote(e)
+                                  if q2>0:out.append((int(e),int(q2),float(l2)))
+                              return out
+                          same=feasible(affordable); ordinary=feasible(otherday.get(k,[]))
+                          def distance(row):
+                              e,q2,l2=row;x=A[e];y=A[chosen]
+                              if not np.isfinite(x[[8,12,13,6,7]]).all() or not np.isfinite(y[[8,12,13,6,7]]).all():return None
+                              d=np.array([abs(np.log(x[8]/y[8]))/.25,abs(x[12]-y[12])/.01,abs(x[6]-y[6])/1.,abs(x[7]-y[7])/5.,abs(x[13]-y[13])/.25])
+                              return (float(d@d),codes[int(S[e])],e,q2,l2)
+                          def match(pool,within=False):
+                              rr=[distance(row) for row in pool if not within or (industry[chosen] is not None and industry[row[0]]==industry[chosen])]
+                              rr=[x for x in rr if x is not None]
+                              return min(rr) if rr else None
+                          alt=match(same); within=match(same,True); ordalt=match(ordinary); ordwithin=match(ordinary,True)
+                          collision['same_pool_matches']+=int(alt is not None)
+                          collision['within_industry_matches']+=int(within is not None)
+                          collision['ordinary_matches']+=int(ordalt is not None)
+                          collision['ordinary_within_industry_matches']+=int(ordwithin is not None)
+                          collision['ordinary_feasible']+=len(ordinary)
+                          if capture:
+                              registry.append({'k':k,'chosen':int(chosen),'qty':int(q),'cap':float(lim),'budget':float(budget),'alt':list(alt) if alt else None,'within':list(within) if within else None,'ordinary':list(ordalt) if ordalt else None,'ordwithin':list(ordwithin) if ordwithin else None,'all':same,'ordall':ordinary,'rejected':len(affordable),'free':free})
+                          replacement={'matched':alt,'within':within,'ordinary':ordalt,'ordwithin':ordwithin}.get(policy)
+                          if replacement:
+                              _,_,ee,qq,ll=replacement
+                              reserve=qq*ll+fee(qq*ll,'buy',min_comm)
+                              assert reserve<=budget+1e-7 and reserve<=available+res+1e-7
+                              orders[-1]=(ee,qq,ll,reserve)
+                              counters['matched_substitution']+=1
+              eq=np.array([initial]+marks)
+              r=eq[1:]/eq[:-1]-1
+              dd=eq/np.maximum.accumulate(eq)-1
+              months={}
+              years={}
+              for i,k in enumerate(range(start,end+1)):
+                  months[str(dates[k].to_period('M'))]=eq[i+1]
+                  years[str(dates[k].year)]=eq[i+1]
+              def returns_from_levels(levels):
+                  result={};prior=initial
+                  for name,v in levels.items():result[name]=float(v/prior-1);prior=v
+                  return result
+              monthly=returns_from_levels(months);annual=returns_from_levels(years)
+              rr=np.array([x['ret'] for x in trades],dtype=float)
+              days=np.array([x['hold'] for x in trades],dtype=float)
+              wins=rr[rr>0];losses=rr[rr<0]
+              result={'model':label,'group':groupname,'slots':slots,'rule':rule,'rank':rank,'min_comm':min_comm,'initial':initial,'final':float(eq[-1]),'return':float(eq[-1]/initial-1),'mdd':float(dd.min()),'cagr252':float((eq[-1]/initial)**(252/len(r))-1),'sharpe0':float(r.mean()/r.std(ddof=1)*np.sqrt(252)) if r.std(ddof=1)>0 else None,'avg_month':float(np.mean(list(monthly.values()))),'monthly_win':float(np.mean(np.array(list(monthly.values()))>0)),'annual':annual,'buys':int(counters['buys']),'sells':len(trades),'open_positions':len(positions),'final_cash':float(cash),'open_mark':float(sum(x['mark'] for x in positions.values())),'avg_exposure':float(np.mean(exposures)),'avg_positions':float(np.mean(npos)),'fees':float(totalfees),'commissions':float(cost_commission),'turnover':float(gross_turnover),'trade_win':float((rr>0).mean()) if len(rr) else None,'trade_payoff':float(wins.mean()/-losses.mean()) if len(wins) and len(losses) else None,'avg_hold':float(days.mean()) if len(days) else None,'worst_trade':float(rr.min()) if len(rr) else None,'corp_events':len(corporate_events),'bridge_events':len(bridge_events),'counters':dict(counters),'ledger_hash':hashlib.sha256(json.dumps(ledger,separators=(',',':')).encode()).hexdigest()}
+              assert abs(result['final_cash']+result['open_mark']-result['final'])<1e-6
+              assert result['buys']-result['sells']==result['open_positions']
+              for si,pos in positions.items():
+                  sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                  illiquid=bool(pos['pending'] or end-pos['last_mark_day']>5 or dead[end])
+                  confirmed_block=bool(dead[end] or end-pos['last_mark_day']>5 or (pos['pending'] and pos['blocked']>0))
+                  terminal.append({'code':codes[si],'entry':str(dates[pos['entry']].date()),'mark':float(pos['mark']),'pending':pos['pending'],'blocked_days':pos['blocked'],'last_traded_mark':str(dates[pos['last_mark_day']].date()),'illiquid':illiquid,'confirmed_block':confirmed_block,'delisted':bool(dead[end]),'st':float(st[end]) if np.isfinite(st[end]) else None})
+              haircut=sum(x['mark'] for x in terminal if x['illiquid'])
+              blocked_haircut=sum(x['mark'] for x in terminal if x['confirmed_block'])
+              result.update(repaired=repaired,period=[str(dates[start].date()),str(dates[end].date())],blocked_by_reason=dict(Counter({r:sum(v for (si,z),v in blocked.items() if z==r) for _,r in blocked})),st_positions=len(st_seen),writeoffs=int(counters['writeoffs']),illiquid_mark=float(haircut),stress_final=float(eq[-1]-haircut),stress_return=float((eq[-1]-haircut)/initial-1),seed=seed)
+              if detail:
+                  result['monthly']=monthly;result['terminal']=terminal;result['issues']=issue_rows;result['blocked_detail']=[{'code':codes[si],'reason':r,'days':n} for (si,r),n in sorted(blocked.items(),key=lambda x:-x[1])];result['month_end_equity']={k:float(v) for k,v in months.items()}
+              contrib=defaultdict(float)
+              for tr in trades:contrib[tr['code']]+=tr['pnl']
+              for si,pos in positions.items():contrib[codes[si]]+=pos['mark']-pos['cost']
+              assert abs(sum(contrib.values())-(eq[-1]-initial))<1e-5
+              biggest=sorted(contrib.items(),key=lambda z:-z[1])[:2]
+              # Lagged closing exposure index proxy: approximates systematic return, not exact intraday replication.
+              exp=np.r_[0.,np.array(exposures[:-1])]
+              ixr=idx.close.to_numpy()[start:end+1]/idx.close.to_numpy()[start-1:end]-1
+              assert len(exp)==len(ixr)
+              index_proxy=float(np.prod(1+exp*ixr)-1)
+              result.update(open_safe=open_safe,policy=policy,collision=dict(collision),diversify=diversify,top_two=biggest,without_top_two_pnl_return=float((eq[-1]-initial-sum(x[1] for x in biggest))/initial),budget_divisor=budget_divisor,lagged_exposure_index_return=index_proxy)
+              result.update(blocked_only_stress_return=float((eq[-1]-blocked_haircut)/initial-1),cost_floor_bps=float(cost_floor*10000),max_exposure=float(max(exposures)),days_exposure_above_half=int((np.array(exposures)>.5).sum()))
+              if detail:result.update(nav=eq.tolist(),daily_exposures=exposures,terminal=terminal,trades=trades,ledger=ledger,rotation_log=rotation_log)
+              if capture:result['registry']=registry
+              if rank in conditional:
+                  assert counters['signals_seen']+counters['conditional_rejected']+counters['quality_rejected']==len(sel),(rank,dict(counters),len(sel))
+              if track:
+                  assert sum(v=='conditional_rejected' for v in decisions.values())==counters['conditional_rejected']
+                  assert sum(v=='quality_rejected' for v in decisions.values())==counters['quality_rejected']
+                  assert set(decisions)==set(sel.tolist()),(len(decisions),len(sel))
+                  assert sum(v=='filled' for v in decisions.values())==result['buys']
+                  result['decisions']=[(int(e),v) for e,v in decisions.items()];result['order_context']=order_context
+              if rank in ('DUAL_T','DUAL_C'):
+                  result['seat_fills']=dict(seat_fills);result['seat_realized_pnl']=dict(seat_pnl)
+              return result
+          # Pre-specified market gates, never selected on the terminal holdout.
+          # The frozen cooldown precedes the gate: blocked signals are not recycled.
+          p=models['V16C'];group=groups['CAP_50_100'];sel=select(p,False,group)
+          assert len(sel)==648
+          known=np.array([code in ('sz.002971','sz.002579') for code in codes])
+          # Stage 1: separate selection from capacity; no strategy promotion or new holdout.
+          import os
+          os.makedirs('rd25',exist_ok=True)
+          out=open('rd25/results.jsonl','w')
+          def emit(tag,d):
+              line=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
+              print(tag,line,flush=True)
+              out.write(json.dumps({'tag':tag,'result':json.loads(line)})+'\n');out.flush()
+          assert A.shape[1]==49,A.shape
+          fullcore=A[:,21]==1; down20=A[:,22]==1
+          # V1 volume ratio at the close is approximated by full-day volume / prior five-day mean.
+          # Alternate V1 uses 5/20 average volume solely as sensitivity, not as original intraday volume ratio.
+          arms={
+           'V1_CLOSE_PROXY':((2,5,'daily',.8,100000,0),fullcore&down20,True),
+           'V1_AVG_PROXY':((2,5,'avg5_20',.8,100000,0),fullcore&down20,True),
+           'P02A':(p,group,False),
+           'V2_NO_CAP':(p,fullcore,False)
+          }
+          split=int(np.flatnonzero(dates>=pd.Timestamp('2026-01-01'))[0])
+          periods=[('FULL',first,last),('2025',first,split-1),('2026',split,last)]
+          rank_scores={}
+          emit('ROT_PROTOCOL',{'arms':{n:{'params':v[0],'strict':v[2]} for n,v in arms.items()},'v1':'mainboard, nonST, MA5<MA20, MA5 rising, close>MA5, MA20 falling, prior20 return<0, average turnover>2%, average amount>5e8, daily volume proxy>0.8','v2':'frozen P02A; no-cap sensitivity includes all mainboard core signals','cooldown':'20 sessions for all arms, including short holding variants; blocked signals not recycled','account':'20k CNY, 1/2/4/8 equal-budget slots, 100-share lots; next-open buy, STOP8 or time exit, no same-open sale funding','period':'2025-01-02 to 2026-09-24, development only','limitations':'volume ratio is close proxy not actual intraday data; missing/blocked events reported, event results conditional on complete feasible endpoints; no forced rotation in stage1'})
+          def raw_mask(q,g,strict):
+              t,a,k,v,m,d=q;vv=A[:,4 if k=='daily' else 5]
+              return g&(A[:,2]>t if strict else A[:,2]>=t)&(A[:,3]>a if strict else A[:,3]>=a)&(vv>v if strict else vv>=v)&(A[:,6]<m)&(A[:,7]<d)
+          def outcome(ss,h):
+              z=calc(ss,h)
+              j=hs.index(h);v=ss[O[ss,j,0]==4]
+              if len(v):
+                  rr=O[v,j,1];days,inv=np.unique(I[v],return_inverse=True)
+                  z['date_net']=float((np.bincount(inv,weights=rr)/np.bincount(inv)).mean())
+                  z['positive5pct']=float((rr>=.05).mean())
+                  z['positive10pct']=float((rr>=.10).mean())
+              return z
+          def concise(z):
+              return {k:z[k] for k in ('return','stress_return','blocked_only_stress_return','mdd','avg_exposure','avg_positions','avg_hold','buys','sells','fees','trade_win','trade_payoff','lagged_exposure_index_return','without_top_two_pnl_return','counters','ledger_hash')}
+          q=arms['V2_NO_CAP'][0]; ordinaryfull=A[:,23]==1
+          assert not np.any(fullcore&ordinaryfull)
+          pools={'B02_520':fullcore,'ORDINARY':ordinaryfull,'NO_SHAPE':fullcore|ordinaryfull}
+          assert len(select(q,False,fullcore))==2651
+          assert len(select(q,False,ordinaryfull))==5838
+          rank_scores={'CLV10':A[:,25],'INTRA5':A[:,26]}
+          emit('RD01_PROTOCOL',{'scope':'development only, 2025-01-02 to 2026-09-24','frozen_baseline':'2 slots, 5 sessions, STOP8, 20-session cooldown, no gate/rotation, 20/50bps','ablation':'union raw groups before common cooldown','factors':{'CLV10':'10-day turnover-weighted close location, flat bars zero','INTRA5':'sum log(C/O) over 5 sessions'},'limits':'daily bar proxies, not actual signed order flow; no independent alpha or holdout'})
+          def daystats(days,values):
+              if not len(values):return {'n':0,'dates':0,'mean':None,'ci95':None}
+              d=pd.Series(values,index=days).groupby(level=0).mean()
+              v=d.reindex(np.arange(int(d.index.min()),int(d.index.max())+1)).to_numpy(float)
+              N=len(v);rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  z=v[ii];z=z[np.isfinite(z)]
+                  if len(z):draw.append(float(z.mean()))
+              return {'n':len(values),'dates':len(d),'mean':float(d.mean()),'ci95':np.quantile(draw,[.025,.975]).tolist() if draw else None}
+          def replay(label,gg,rank,begin,finish,seed=0):
+              return run(label,q,'RD01',gg,2,'STOP8',rank,5.,True,True,begin,finish,seed,True,'original',False,False,None,2,None,None,5,False,True)
+          # Only B02 pool; no data beyond development snapshot. Baselines reproduced exactly.
+          gg=fullcore;es=select(q,False,gg)
+          assert len(es)==2651 and np.isfinite(A[es,25]).all()
+          rank_scores={'CLV10':A[:,25]}
+          ranks=['turn','CLV10','EQUAL','DUAL_T','DUAL_C']
+          def rr(rank,beg,end,g=gg):
+              return run('520',q,'RD03',g,2,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,2,None,None,5,False,False)
+          def stats(z):
+              v=np.array(z['nav']);r=v[1:]/v[:-1]-1
+              tr=np.array([x['ret'] for x in z['trades']])
+              return {**concise(z),'cagr252':z['cagr252'],'calmar252':z['cagr252']/abs(z['mdd']) if z['mdd']<0 else None,'sharpe0':z['sharpe0'],'trade_loss8':float((tr<=-.08).mean()) if len(tr) else None,'downside_rms':float(np.sqrt(np.mean(np.minimum(tr,0)**2))) if len(tr) else None,'seat_fills':z.get('seat_fills'),'seat_realized_pnl':z.get('seat_realized_pnl'),'monthly':z['monthly']}
+          # RD11: fixed daily median splits, no outcome-fitted cutoffs.
+          state_policies={}
+          anchor_config=None
+          confirmation=None
+          volatility=A[:,34]/A[:,14]
+          rank_scores={'CLV10':A[:,25],'HIGH_ATR':volatility,'LOW_ATR':-volatility}
+          assert len(es)==2651 and np.isfinite(volatility[es]).all()
+          # (turnover half, ATR half, ordering). H includes median ties; L strictly below.
+          conditional={'HT_TURN':('H',None,'turn'),'HT_HATR':('H',None,'HIGH_ATR'),'HT_LATR':('H',None,'LOW_ATR'),'LT_TURN':('L',None,'turn'),'LT_HATR':('L',None,'HIGH_ATR'),'LT_LATR':('L',None,'LOW_ATR'),'HH_TURN':('H','H','turn'),'LL_TURN':('L','L','turn')}
+          ranks=['turn','CLV10','HIGH_ATR','LOW_ATR']+list(conditional)
+          def sort_key(e,r):
+              if r=='turn':return (-A[e,2],-A[e,3],codes[int(S[e])])
+              return (-rank_scores[r][e],-A[e,2],-A[e,3],codes[int(S[e])])
+          def conditional_pool(candidates,r):
+              if r not in conditional or not candidates:return list(candidates)
+              t,a,_=conditional[r]
+              ids=np.asarray(candidates,int)
+              tm=np.median(A[ids,2]);am=np.median(volatility[ids])
+              if frozen_medians is not None:
+                  k=int(I[ids[0]])
+                  assert np.all(I[ids]==k) and k in frozen_medians
+                  tm,am=frozen_medians[k]
+              keep=(A[ids,2]>=tm) if t=='H' else (A[ids,2]<tm)
+              if a is not None:keep&=(volatility[ids]>=am) if a=='H' else (volatility[ids]<am)
+              ids=ids[keep]
+              if r in struct_rules:
+                  ids=ids[np.isfinite(A[ids,40:47]).all(axis=1)]
+                  m,side=struct_rules[r]
+                  if struct_ref is None:
+                      if len(ids)<2:return []
+                      ref=np.median(A[ids,40:47],axis=0)
+                  else:
+                      ref=struct_ref.get(int(I[candidates[0]]))
+                      if ref is None:return []
+                  if m is not None:
+                      ids=ids[(A[ids,40+m]>=ref[m]) if side=='H' else (A[ids,40+m]<ref[m])]
+              if r in audit_rules:
+                  ids=audit_rules[r](ids)
+              return ids.tolist()
+          # Test ties and edge behavior with actual arrays. Partition must be disjoint
+          # and exhaustive even on dates where all turnover values tie or n=1.
+          frozen_medians=None
+          struct_rules={};struct_ref=None;audit_rules={};extra_exit_rules={};embargo_modes={};rotation_modes={}
+          for k in np.unique(I[es]):
+              ids=es[I[es]==k].tolist();h=conditional_pool(ids,'HT_TURN');l=conditional_pool(ids,'LT_TURN')
+              assert set(h).isdisjoint(l) and set(h)|set(l)==set(ids)
+              assert set(conditional_pool(ids,'HH_TURN'))<=set(h)
+              assert set(conditional_pool(ids,'LL_TURN'))<=set(l)
+          emit('RD25_PARENT_PROTOCOL',{'pool':'2651 frozen B02 cooled development events, 2025-01-02 to 2026-09-24','conditional':conditional,'baselines':ranks[:4],'gate':'median calculated on full current-day cooled candidate pool, before affordability/holdings or outcome checks; H >= median, L < median. No refill from other half, singleton in H. No new cooldown after filter. Period/offset/stress replays preserve existing base engine boundary-specific initial cooldown.','comparison':'HT_HATR vs HT_TURN and HT_LATR; LT_LATR vs LT_TURN and LT_HATR. HH/LL gates vs same turnover-half controls. Four unconstrained ranks as controls. Same day paired top picks from each half before endpoint check; common dates for difference-in-differences; frozen actual marginal order budget contexts for within-half ranking only.','account':'2 slots, next open, STOP8, signal+5 close, original lot sizing; 20/50bps per side; 20 starting offsets and each strategy own top2 stress','limitations':'development-only multiple exploratory comparisons; no true order flow; median relative to 520 candidates (not market-wide); account exclusion stresses are ex post, not tradable screens; no promotion or forward protocol change'})
+          codes_e=np.array(codes,object)[S]
+          def account(r,beg,end,g=gg,track=False):
+              return run('520',q,'RD11',g,2,'STOP8',r,5.,True,True,beg,end,0,True,'original',False,False,None,2,None,None,5,False,track)
+          # Fixed selection, opportunity conditioned exits only.
+          rank_skip=0
+          quality_gate=None
+          E='HT_HATR';F='F60'
+          conditional[F]=('H',None,'HIGH_ATR')
+          def f60(ids):
+              ids=ids[np.isfinite(A[ids,43])]
+              return ids[A[ids,43]<np.median(A[ids,43])] if len(ids)>=2 else ids[:0]
+          audit_rules[F]=f60
+          def valid_state(si,a,k):
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              return a>=5 and k>=a and (normal[a:k+1]&~bridge[a:k+1]).all() and np.isfinite(ac[a:k+1]).all() and np.isfinite(ma5[k-1:k+1]).all() and ma5[k-1]>0 and ma5[k]>0
+          def trigger(pos,k,ac,ma5,si):
+              if ac[k]/pos['entry_adj']-1<=-.08:return 'stop8'
+              a=pos['entry']
+              if k-a==2 and valid_state(si,a,k) and ma5[k]/ma5[k-1]-1<0:return 'state_ma_slope'
+              return None
+          def stoponly(pos,k,ac,ma5,si):
+              return 'stop8' if ac[k]/pos['entry_adj']-1<=-.08 else None
+          extra_exit_rules['D3']=trigger
+          rotation_modes.update({'OPP3':((3,),'ANY'),'BOTH3':((3,),'WEAK'),'ATR3':((3,),'ATR'),'DOM3':((3,),'DOM'),'WEAKDOM3':((3,),'WEAKDOM'),'BOTH123':((1,2,3),'WEAK')})
+          arms=['BASE5','D3']+list(rotation_modes)
+          for seed in range(30):rotation_modes[f'RAND{seed}']=((3,),f'RAND{seed}')
+          for name in rotation_modes:extra_exit_rules[name]=stoponly
+          emit('RD25_PROTOCOL',{'scope':'same frozen 2025-01-02 to 2026-09-24 development; F/E exact parity; no change to prospective','arms':{'BASE5':'5day STOP8','D3':'exact RD23 MA5 down on day3 without opportunity requirement','OPP3':'at day3 close, top new affordable eligible signal exists','BOTH3':'OPP3 plus held MA5 down','ATR3':'OPP3 plus candidate relative ATR > held relative ATR same close','DOM3':'ATR3 plus candidate distance to prior60 high strictly smaller than held same-close distance','WEAKDOM3':'DOM3 plus held MA5 down','BOTH123':'same as BOTH3 at any holding day1,2,3'},'opportunity':'same day cooled F or E pool using unchanged median screens; top candidate excluding held stock, affordable from hypothetical current-close liquidation net of costs plus cash, not actual proceeds; compare raw scale invariant ATR/close and prior60 high/close-1 with same-day held metrics; missing comparative factors fail respective gate. No learned threshold.','execution':'single seat only; STOP8 priority; close-known decision, sell next executable open, then only new current-close signal can be ordered, earliest buy second subsequent open. Original candidate is NOT carried forward, no signal resurrection, no same-open funding, no substitute intraday fill, no cancellation after trigger. Trigger candidate may disappear; audit realized replacement timing and identity. Day4 excluded: no earlier close decision than original time exit.','placebo':'30 deterministic 50% random exits conditional on day3 opportunity; approximate frequency only, not count matched; same seeds both costs','accounts':'F/E eight arms full and annual, F independent quarter resets, 20 offsets, common F baseline top5 and F/E union top2 and own top5 stress; 20/50bps side; no parameter search','limits':'not direct same-day rotation; opportunity can expire before capital released; estimated affordability not guaranteed; no causal proof from full paths; all development only'})
+          codes_e=np.array(codes,object)[S]
+          def run25(r,name,beg,end,g=gg):
+              return run('520',q,'RD25',g,1,'STOP8' if name=='BASE5' else name,r,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+          def winners(z,n):
+              p=defaultdict(float)
+              for t in z['trades']:p[t['code']]+=float(t['pnl'])
+              return [k for k,v in sorted(p.items(),key=lambda x:(-x[1],x[0])) if v>0][:n]
+          def record(tag,r,name,bps,z,**meta):
+              tr=z['trades'];cnt=z['counters']
+              emit(tag,{'rank':r,'arm':name,'cost_bps':bps,**meta,'return':z['return'],'mdd':z['mdd'],'calmar':z['cagr252']/abs(z['mdd']) if z['mdd']<0 else None,'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'hold':z['avg_hold'],'win':z['trade_win'],'payoff':z['trade_payoff'],'reasons':dict(Counter(t['reason'] for t in tr)),'landmarks':cnt.get('rotation_landmarks',0),'opportunities':cnt.get('rotation_opportunity',0),'triggers':cnt.get('rotation_triggers',0),'ledger_hash':z['ledger_hash']})
+          def rotation_qa(z,r,name,bps):
+              triggers=[x for x in z['rotation_log'] if x['trigger']]
+              sells={(t['code'],t['entry']):t for t in z['trades'] if t['reason']=='rotation'}
+              buys=[x for x in z['ledger'] if x[2]=='BUY'];trades={(t['code'],t['entry']):t for t in z['trades']}
+              rows=[]
+              for x in triggers:
+                  t=sells.get((x['old'],x['entry']))
+                  if t is None:rows.append({**x,'sell':None});continue
+                  b=next((b for b in buys if b[0]>t['exit']),None)
+                  assert t['exit']>x['k']
+                  if b is not None:
+                      assert b[0]>=t['exit']+1
+                      u=trades.get((b[3],b[0]))
+                  else:u=None
+                  rows.append({**x,'sell':t['exit'],'sale_ret':t['ret'],'replacement':b[3] if b else None,'replacement_day':b[0] if b else None,'same_candidate':bool(b is not None and b[3]==x['new']),'replacement_ret':u['ret'] if u else None,'replacement_pnl':u['pnl'] if u else None})
+              assert len(triggers)==z['counters'].get('rotation_triggers',0)
+              assert len(sells)==sum(x['sell'] is not None for x in rows)
+              complete=[x for x in rows if x.get('replacement_day') is not None]
+              lag=[x['replacement_day']-x['sell'] for x in complete]
+              emit('RD25_ROTATION_QA',{'rank':r,'arm':name,'cost_bps':bps,'triggered':len(rows),'sold':len(sells),'reentered':len(complete),'same_candidate':sum(x['same_candidate'] for x in complete),'lag_median':float(np.median(lag)) if lag else None,'lag_max':max(lag) if lag else None,'within1':sum(v==1 for v in lag),'replacement_pnl':sum(x['replacement_pnl'] for x in complete if x['replacement_pnl'] is not None),'rows':rows})
+          accounts=0
+          for floor in (.002,.005):
+              cost_floor=floor;bps=round(floor*10000);base={}
+              for r in (F,E):
+                  for name in arms:
+                      for period,beg,end in periods:
+                          z=run25(r,name,beg,end);accounts+=1;record('RD25_ACCOUNT',r,name,bps,z,period=period)
+                          if period=='FULL':
+                              base[r,name]=z
+                              if name in rotation_modes:rotation_qa(z,r,name,bps)
+                  expect={F:{.002:(4.245871326094437,4.911632766314954),.005:(2.3077099527422056,2.751194879928116)},E:{.002:(2.9543088,2.1445869494426937),.005:(1.66730525,.8998515951314214)}}
+                  for name,val in zip(('BASE5','D3'),expect[r][floor]):assert abs(base[r,name]['return']-val)<1e-8
+              shared={'F_BASE_TOP5':winners(base[F,'BASE5'],5),'UNION_TOP2':sorted({c for r in (F,E) for c in winners(base[r,'BASE5'],2)})}
+              for name in arms:
+                  for case,excluded in {**shared,'OWN_TOP5':winners(base[F,name],5)}.items():
+                      z=run25(F,name,first,last,gg&~np.isin(codes_e,excluded));accounts+=1;record('RD25_STRESS',F,name,bps,z,case=case,excluded=excluded)
+              quarter=pd.PeriodIndex(dates,freq='Q')
+              for label in pd.unique(quarter[first:last+1]):
+                  ids=np.flatnonzero((quarter==label)&(np.arange(len(dates))>=first)&(np.arange(len(dates))<=last))
+                  if len(ids)<20:continue
+                  for name in arms:
+                      z=run25(F,name,int(ids[0]),int(ids[-1]));accounts+=1;record('RD25_QUARTER',F,name,bps,z,quarter=str(label),sessions=len(ids))
+              rr={name:[] for name in arms}
+              for off in range(20):
+                  for name in arms:
+                      z=run25(F,name,first+off,last);accounts+=1;rr[name].append([z['return'],z['mdd'],z['cagr252']/abs(z['mdd']) if z['mdd']<0 else 0.])
+              for name in arms:
+                  ar=np.array(rr[name]);b=np.array(rr['BASE5']);d=np.array(rr['D3'])
+                  emit('RD25_OFFSETS',{'arm':name,'cost_bps':bps,'return_q':np.quantile(ar[:,0],[0,.5,1]).tolist(),'mdd_q':np.quantile(ar[:,1],[0,.5,1]).tolist(),'calmar_gt_base':int((ar[:,2]>b[:,2]).sum()),'joint_gt_base':int(((ar[:,0]>b[:,0])&(ar[:,1]>b[:,1])).sum()),'calmar_gt_D3':int((ar[:,2]>d[:,2]).sum())})
+              ar=[]
+              for seed in range(30):
+                  z=run25(F,f'RAND{seed}',first,last);accounts+=1
+                  ar.append([z['return'],z['mdd'],z['cagr252']/abs(z['mdd']) if z['mdd']<0 else 0.,z['counters'].get('rotation_triggers',0)])
+              ar=np.array(ar)
+              for name in arms:
+                  d=base[F,name];dc=d['cagr252']/abs(d['mdd'])
+                  emit('RD25_PLACEBO',{'arm':name,'cost_bps':bps,'n':len(ar),'return_q':np.quantile(ar[:,0],[0,.5,1]).tolist(),'trigger_q':np.quantile(ar[:,3],[0,.5,1]).tolist(),'random_ge_return':int((ar[:,0]>=d['return']).sum()),'random_ge_calmar':int((ar[:,2]>=dc).sum()),'random_joint_ge':int(((ar[:,0]>=d['return'])&(ar[:,1]>=d['mdd'])).sum())})
+          emit('RD25_COMPLETE',{'accounts':accounts,'seconds':time.monotonic()-t0,'status':'development only; no promotion or holdout'})
+          out.close()
+          PY
+      - name: Upload rotation opportunity evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-rd25
+          path: rd25/
