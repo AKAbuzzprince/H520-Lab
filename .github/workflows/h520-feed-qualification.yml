@@ -1,0 +1,130 @@
+name: H520-FEED pre-prospective source qualification
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-feed-qualification.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Restore pinned development reference
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 420 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 baostock==0.9.4 pandas numpy requests
+          mkdir -p feedqa
+      - name: Qualify bounded BaoStock and public daily-kline endpoints
+        run: |
+          cat > feed_qa.py <<'PY'
+          import duckdb, numpy as np, pandas as pd, requests, hashlib, json, time, re, sys, os
+          import baostock as bs
+          from collections import Counter
+          from datetime import datetime, timezone
+          start='2026-06-15'; end='2026-09-24'
+          assert start>= '2025-01-01' and end<= '2026-09-24'
+          source=sys.argv[1]
+          def emit(tag,x):
+              record={'tag':tag,'source':source,'data':x}
+              line=json.dumps(record,ensure_ascii=False,allow_nan=False)
+              print(tag+' '+line,flush=True)
+              with open('feedqa/'+source+'.jsonl','a') as f:f.write(line+'\n')
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[start,end]).df().iloc[:,0]
+          dates=set(pd.to_datetime(cal).dt.strftime('%Y-%m-%d'))
+          assert len(dates)>=60
+          roster=c.execute("""SELECT DISTINCT baostock_code FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,end]).df().iloc[:,0].tolist()
+          # Fixed hash selection, independent of returns; separate corporate-action enrichment.
+          fixed=sorted(roster,key=lambda s:hashlib.sha256(('H520_FEED_QA_V1:'+s).encode()).hexdigest())[:12]
+          action=c.execute("""SELECT DISTINCT s.baostock_code FROM adj_factors f JOIN security_master s USING(security_id) WHERE f.ex_date BETWEEN ?::DATE AND ?::DATE AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[start,end]).df().iloc[:,0].tolist()
+          enriched=sorted(set(action)&set(roster)-set(fixed),key=lambda s:hashlib.sha256(('H520_ACTION_QA_V1:'+s).encode()).hexdigest())[:4]
+          codes=fixed+enriched
+          c.register('selected',pd.DataFrame({'baostock_code':codes}))
+          ref=c.execute("""WITH z AS (SELECT b.*,s.baostock_code FROM bars b JOIN security_master s USING(security_id) JOIN selected r USING(baostock_code) WHERE b.trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date))
+          SELECT z.baostock_code AS code,z.trade_date,z.open,z.high,z.low,z.close,z.preclose,z.volume,z.amount,z.turn,z.tradestatus,z.isST,coalesce(f.back_factor,1.0) AS factor FROM z ASOF LEFT JOIN adj_factors f ON z.security_id=f.security_id AND z.trade_date>=f.ex_date ORDER BY code,trade_date""",[start,end]).df()
+          assert not ref.duplicated(['code','trade_date']).any()
+          ref['date']=pd.to_datetime(ref.trade_date).dt.strftime('%Y-%m-%d')
+          assert set(ref.date)<=dates
+          c.close()
+          emit('FEED_PROTOCOL',{'start':start,'end':end,'reference_rows':len(ref),'calendar_sessions':len(dates),'codes':len(codes),'random_codes':len(fixed),'action_enriched_codes':len(enriched),'roster_reference_count':len(roster),'roster_reference_limitation':'security-master lifetime, not independently verified exchange roster','source_same_as_reference':source=='baostock','no_new_dates_or_holdout':True,'raw_rows_persisted':False,'observed_at_utc':datetime.now(timezone.utc).isoformat()})
+          def br(rs):
+              if rs.error_code!='0':raise RuntimeError(str(rs.error_code)+':'+str(rs.error_msg))
+              data=[]
+              while rs.next():
+                  data.append(rs.get_row_data())
+              return pd.DataFrame(data,columns=rs.fields)
+          def compare(data,adj=None):
+              assert not data.duplicated(['code','date']).any()
+              assert set(data.date)<=dates
+              joined=ref.merge(data,on=['code','date'],how='outer',suffixes=('_ref','_src'),indicator=True)
+              counts=joined._merge.value_counts().to_dict()
+              matched=joined[joined._merge=='both'].copy()
+              metrics={}
+              for field,tol in [('open',.0001),('high',.0001),('low',.0001),('close',.0001),('preclose',.0001),('volume',1),('amount',1),('turn',.001),('tradestatus',0),('isST',0)]:
+                  if field+'_src' not in matched:continue
+                  a=pd.to_numeric(matched[field+'_ref'],errors='coerce');b=pd.to_numeric(matched[field+'_src'],errors='coerce')
+                  ok=a.notna()&b.notna();d=(a-b).abs()
+                  metrics[field]={'compared':int(ok.sum()),'both_missing':int((a.isna()&b.isna()).sum()),'one_missing':int((a.isna()!=b.isna()).sum()),'mismatch':int((ok&(d>tol)).sum()),'max_abs_diff':float(d[ok].max()) if ok.any() else None}
+              factor_check=None
+              if adj is not None and len(adj):
+                  z=ref[['code','date','close','factor','tradestatus']].merge(adj[['code','date','close']].rename(columns={'close':'adjclose'}),on=['code','date'])
+                  z['adjclose']=pd.to_numeric(z.adjclose,errors='coerce');z=z[(z.tradestatus==1)&(z.close>0)&(z.adjclose>0)&(z.factor>0)].sort_values(['code','date'])
+                  # Scaling is irrelevant to MA comparisons; compare within-code normalized price paths.
+                  z['r']=z.adjclose/(z.close*z.factor)
+                  z['rel']=z.r/z.groupby('code').r.transform('first')-1
+                  factor_check={'compared':len(z),'codes':int(z.code.nunique()),'deviation_gt_0_5pct':int((z.rel.abs()>.005).sum()),'max_abs_relative_deviation':float(z.rel.abs().max()) if len(z) else None,'same_provider_not_independent':True}
+              emit('FEED_COMPARE',{'matched':int(counts.get('both',0)),'reference_only':int(counts.get('left_only',0)),'source_only':int(counts.get('right_only',0)),'metrics':metrics,'adjusted_path':factor_check,'coverage_limit':'small stratified smoke test, not full-market acceptance'})
+          out=[];adjs=[];errors=[];t0=time.monotonic()
+          if source=='baostock':
+              lg=bs.login()
+              if lg.error_code!='0':
+                  emit('FEED_BLOCKED',{'phase':'login','error':str(lg.error_code)+':'+str(lg.error_msg)})
+                  sys.exit(2)
+              try:
+                  tc=br(bs.query_trade_dates(start_date=start,end_date=end))
+                  tc=tc[tc.is_trading_day=='1'];ds=set(tc.calendar_date)
+                  ro=br(bs.query_all_stock(day=end))
+                  rc={x for x in ro.code if re.fullmatch(r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}',x)}
+                  emit('FEED_ROSTER',{'calendar_count':len(ds),'calendar_symmetric_difference':len(ds^dates),'roster_count':len(rc),'roster_reference_only':len(set(roster)-rc),'roster_source_only':len(rc-set(roster))})
+                  fields='date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,pctChg,isST'
+                  for code in codes:
+                      try:
+                          out.append(br(bs.query_history_k_data_plus(code,fields,start_date=start,end_date=end,frequency='d',adjustflag='3')))
+                          adjs.append(br(bs.query_history_k_data_plus(code,'date,code,close',start_date=start,end_date=end,frequency='d',adjustflag='1')))
+                      except Exception as e:errors.append(type(e).__name__+':'+str(e)[:160])
+                      time.sleep(.2)
+              finally:bs.logout()
+          elif source=='eastmoney':
+              session=requests.Session()
+              for code in codes:
+                  try:
+                      secid=('1.' if code.startswith('sh.') else '0.')+code.split('.')[1]
+                      r=session.get('https://push2his.eastmoney.com/api/qt/stock/kline/get',params={'fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','beg':start.replace('-',''),'end':end.replace('-',''),'klt':101,'fqt':0,'secid':secid,'ut':'fa5fd1943c7b386f172d6893dbfba10b'},headers={'User-Agent':'Mozilla/5.0','Referer':'https://quote.eastmoney.com/'},timeout=12)
+                      r.raise_for_status()
+                      kl=r.json()['data']['klines'];d=pd.DataFrame([x.split(',') for x in kl],columns=['date','open','close','high','low','lots','amount','amp','pct','change','turn']);d['code']=code;d['volume']=pd.to_numeric(d.lots,errors='coerce')*100
+                      out.append(d)
+                  except Exception as e:errors.append(type(e).__name__+':'+str(e)[:160])
+                  time.sleep(.5)
+          else:raise ValueError(source)
+          data=pd.concat(out,ignore_index=True) if out else pd.DataFrame(columns=['code','date'])
+          compare(data,pd.concat(adjs,ignore_index=True) if adjs else None)
+          emit('FEED_COMPLETE',{'elapsed_seconds':time.monotonic()-t0,'codes_with_rows':int(data.code.nunique()),'requests_failed':len(errors),'errors':dict(Counter(errors)),'limitations':['No independent exchange-level validation','No verification of publication latency or future feed availability','No bulk import or raw data export','Eastmoney daily K-lines do not establish point-in-time ST, suspension, or corporate-action fields'],'license_and_cost_gate':'research only; provider terms and bulk archiving rights not yet verified'})
+          PY
+          set +e
+          timeout 210s python -u feed_qa.py baostock
+          b=$?
+          timeout 210s python -u feed_qa.py eastmoney
+          e=$?
+          printf '{"baostock_exit":%s,"eastmoney_exit":%s}\n' "$b" "$e" | tee feedqa/exits.json
+          # The workflow completed even if providers failed; exit codes and coverage are evidence.
+      - name: Upload aggregate-only source QA
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-feed-qualification
+          path: feedqa/
+          if-no-files-found: warn
