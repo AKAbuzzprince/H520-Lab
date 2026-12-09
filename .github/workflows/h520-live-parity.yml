@@ -1,0 +1,116 @@
+name: H520 live execution parity and cooldown audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-live-parity.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-live-sina
+          run-id: 48409579003
+          github-token: ${{ github.token }}
+          path: live_sina
+      - name: Restore original frozen research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.4.6 pandas==3.1.2
+      - name: Audit overlap and reconstruct historical cooldown
+        run: |
+          python -u - <<'PY'
+          import pandas as pd,numpy as np,duckdb,json,hashlib,pathlib
+          p=pathlib.Path('live_sina')
+          out=pathlib.Path('parity');out.mkdir(exist_ok=True)
+          src=json.loads((p/'report.json').read_text())
+          assert src['status']=='DATA_REACHED' and src['date']=='2026-12-09'
+          for item in src['stocks']:
+              for name,h in item['files'].items():
+                  assert hashlib.sha256((p/name).read_bytes()).hexdigest()==h
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          dates0=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          dates=pd.DatetimeIndex(pd.read_csv(p/'index_calendar_proxy.csv',parse_dates=['date']).date)
+          assert dates0.equals(dates[dates<=pd.Timestamp('2026-09-24')])
+          cut=len(dates0)
+          w=(dates>=pd.Timestamp('2025-01-01'))&(np.arange(len(dates))>=60)
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n=1):return np.r_[np.full(n,np.nan),x[:-n]]
+          def signal(ac,vol,turn,trad,normal,bridge):
+              ac=np.where(trad,ac,np.nan);vol=np.where(trad,vol,np.nan);turn=np.where(trad,turn,np.nan)
+              ma5=roll(ac,5);ma20=roll(ac,20);g5=100*(ac/lag(ac,5)-1)
+              return w[:len(ac)]&normal&(roll(trad.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)&(ma5<ma20)&(g5>0)&(ac>ma5)&(g5<3)&(roll(turn,20)>=4)&(roll(vol,5)/roll(vol,20)>=.8)
+          def cool(raw,last=-10000,offset=0):
+              keep=[]
+              for i in np.flatnonzero(raw):
+                  k=i+offset
+                  if k-last>=20:keep.append(k);last=k
+              return keep
+          def ds(i):return dates[i].strftime('%Y-%m-%d')
+          def num(df,col):return df[col].to_numpy(dtype=float,copy=True)
+          report={'scope':'overlap audit and provisional cooldown only; not a certified live signal','date':src['date'],'historical_cutoff':'2026-09-24','stocks':[],'source_run':48409579003}
+          for item in src['stocks']:
+              code=item['code'];bs=code[:2]+'.'+code[2:]
+              r=c.execute("""WITH x AS (
+                  SELECT b.* FROM bars b JOIN security_master s USING(security_id) WHERE s.baostock_code=? AND b.trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+                  ), f AS (SELECT f.* FROM adj_factors f JOIN security_master s USING(security_id) WHERE s.baostock_code=?)
+                  SELECT x.*,coalesce(f.back_factor,1.0) factor FROM x ASOF LEFT JOIN f ON x.security_id=f.security_id AND x.trade_date>=f.ex_date ORDER BY x.trade_date""",[bs,bs]).df()
+              assert not r.trade_date.duplicated().any()
+              old=r.set_index('trade_date').reindex(dates0)
+              op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=map(lambda col:num(old,col),['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST'])
+              ac=cl*fac
+              trad=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+              normal=trad&(st==0)
+              prev=lag(ac)
+              bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&trad&(lag(status)==1)
+              exact=signal(ac,vol,turn,trad,normal,bridge)
+              exact_keep=cool(exact)
+              rr=pd.read_csv(p/(code+'_raw.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+              adj=pd.read_csv(p/(code+'_qfq.csv'),parse_dates=['date']).set_index('date').reindex(dates)
+              xop,xcl,xhi,xlo,xv,xa,xt=map(lambda col:num(rr,col),['open','close','high','low','volume','amount','turnover'])
+              xt*=100
+              xc,xh,xl=map(lambda col:num(adj,col),['close','high','low'])
+              proxy=(xop>0)&(xcl>0)&(xhi>=np.maximum(xop,xcl))&(xlo<=np.minimum(xop,xcl))&(xlo>0)&(xv>0)&(xa>0)&np.isfinite(xt)&(xt>=0)&(xt<=100)&(xc>0)&(xh>0)&(xl>0)
+              # Not a substitute for ST or preclose/bridge fields. This is a permissive diagnostic only.
+              raw_proxy=signal(xc,xv,xt,proxy,proxy,np.zeros(len(dates),bool))
+              both=trad&proxy[:cut]
+              overlap=int(both.sum())
+              assert overlap>0
+              ids=np.flatnonzero(both)
+              scale=ac[ids[-1]]/xc[ids[-1]]
+              adj_err=np.abs(xc[:cut][both]*scale/ac[both]-1)
+              close_err=np.abs(xcl[:cut][both]-cl[both])
+              turn_err=np.abs(xt[:cut][both]-turn[both])
+              vol_ratio=xv[:cut][both]/vol[both]
+              proxy_keep=cool(raw_proxy[:cut])
+              last=exact_keep[-1] if exact_keep else -10000
+              continuation=cool(raw_proxy[cut:],last=last,offset=cut)
+              valid_proxy=proxy&(lag(proxy.astype(float))==1)&(xt>0)&np.isfinite(xc/lag(xc))
+              room=(pd.Series(np.where(valid_proxy,xh,np.nan)).rolling(60,min_periods=60).max().shift(1).to_numpy()/xc-1)
+              tr=np.maximum(xh-xl,np.maximum(np.abs(xh-lag(xc)),np.abs(xl-lag(xc))))
+              atr=roll(np.where(proxy,tr,np.nan),14)/xc
+              def v(x):return float(x) if np.isfinite(x) else None
+              row={'code':bs,'overlap_rows':overlap,'raw_close_max_error':v(close_err.max()),'adjusted_relative_max_error':v(adj_err.max()),'turn_abs_max_pp':v(turn_err.max()),'turn_abs_median_pp':v(np.median(turn_err)),'volume_ratio_median':v(np.median(vol_ratio)),'exact_raw_signals':int(exact.sum()),'exact_cooled_dates':[ds(i) for i in exact_keep],'proxy_raw_disagreements':int((exact!=raw_proxy[:cut]).sum()),'proxy_cooled_disagreement_dates':[ds(i) for i in sorted(set(exact_keep)^set(proxy_keep))],'post_cutoff_proxy_cooled_dates':[ds(i) for i in continuation],'today_proxy_raw':bool(raw_proxy[-1]),'today_proxy_cooled':bool(len(dates)-1 in continuation),'room60_proxy':v(room[-1]),'relative_atr_proxy':v(atr[-1]),'turn20_proxy':v(roll(xt,20)[-1]),'certification':'BLOCKED_MISSING_LIVE_ST_PRECLOSE_AND_BRIDGE'}
+              report['stocks'].append(row)
+              print('PARITY_STOCK',json.dumps(row,ensure_ascii=False),flush=True)
+          c.close()
+          report['status']='AUDIT_COMPLETE_NOT_CERTIFIED'
+          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+          print('PARITY_REPORT',json.dumps(report,ensure_ascii=False),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-live-parity
+          path: parity/
+          if-no-files-found: warn
