@@ -14,7 +14,7 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -35,6 +35,15 @@ jobs:
           report={'date':d,'source':'Eastmoney public historical K-line endpoint','scope':'data connectivity only; no certified F60 signal','stocks':[]}
           columns=['date','open','close','high','low','volume_lots','amount_cny','amplitude_pct','change_pct','change_cny','turn_pct']
           def get(secid,flag):
+              # Bounded retry only for transient transport errors; stop on explicit access denial.
+              for attempt in range(3):
+                  try:
+                      return get_once(secid,flag)
+                  except (requests.exceptions.ConnectionError,requests.exceptions.Timeout) as exc:
+                      print('LIVE_RETRY',secid,flag,attempt+1,type(exc).__name__,flush=True)
+                      if attempt==2:raise
+                      time.sleep(3*(attempt+1))
+          def get_once(secid,flag):
               r=requests.get('https://push2his.eastmoney.com/api/qt/stock/kline/get',params={'secid':secid,'fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','klt':101,'fqt':flag,'beg':start,'end':d.replace('-',''),'lmt':1000},timeout=20)
               r.raise_for_status()
               obj=r.json()
@@ -55,7 +64,7 @@ jobs:
               item={'code':code}
               try:
                   secid=('1.' if code.startswith('6') else '0.')+code
-                  raw=get(secid,0);time.sleep(.5);adj=get(secid,1)
+                  raw=get(secid,0);raw.to_csv(out/(code+'_raw.csv'),index=False);time.sleep(2);adj=get(secid,1)
                   raw.to_csv(out/(code+'_raw.csv'),index=False);adj.to_csv(out/(code+'_qfq.csv'),index=False)
                   if not raw.date.equals(adj.date):raise ValueError('adjusted date mismatch')
                   if cal is None:raise ValueError('no calendar proxy')
@@ -69,7 +78,7 @@ jobs:
               except Exception as e:item.update(status='failed',error=str(e))
               report['stocks'].append(item)
               print('LIVE_HTTP_STOCK',json.dumps(item,ensure_ascii=False),flush=True)
-              time.sleep(.5)
+              time.sleep(2)
           report['status']='DATA_REACHED' if cal is not None and all(x['status']=='ok' for x in report['stocks']) else 'BLOCKED'
           report['limitations']=['no historical ST/status field; missing sessions are not assumed tradable','index bars are calendar proxy','front-adjusted prices and turnover require parity checks against original snapshot before use','not a signal certification']
           (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
