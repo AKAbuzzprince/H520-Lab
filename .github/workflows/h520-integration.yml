@@ -1,0 +1,166 @@
+name: H520-INTEGRATION real development-day archive and signal parity
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-integration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore pinned inputs
+        run: |
+          set -euo pipefail
+          mkdir -p qa wheel
+          curl -fL --retry 2 --max-time 420 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
+          echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
+          python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl duckdb==2.0.1 pandas numpy
+      - name: Test real daily ingest, restart, factor continuity and frozen signal ranking
+        run: |
+          cat > integration.py <<'PY'
+          import sys, os, tempfile, json, hashlib, time, re
+          from pathlib import Path
+          from datetime import datetime, timezone
+          import duckdb, baostock as bs, pandas as pd, numpy as np
+          sys.path.insert(0,'scripts')
+          from h520_private_archive import connect, append, verify, canonical
+          from h520_feed_gate import gate
+          days=['2026-09-23','2026-09-24']
+          assert max(days)<='2026-09-24'
+          pat=r'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'
+          def emit(tag,data):
+              x={'tag':tag,'data':data}
+              s=json.dumps(x,allow_nan=False,ensure_ascii=False)
+              print('INTEGRATION '+s,flush=True)
+              with open('qa/results.jsonl','a') as f:f.write(s+'\n')
+          def read(rs):
+              if str(rs.error_code)!='0':raise RuntimeError('provider error '+str(rs.error_code))
+              rows=[]
+              while rs.next():rows.append(rs.get_row_data())
+              if str(rs.error_code)!='0':raise RuntimeError('provider error '+str(rs.error_code))
+              return pd.DataFrame(rows,columns=rs.fields)
+          def norm(v):
+              return None if pd.isna(v) else v.item() if isinstance(v,np.generic) else v
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2026-05-01' AND DATE '2026-09-24' ORDER BY 1").df()
+          dates=pd.DatetimeIndex(pd.to_datetime(cal.calendar_date))
+          assert len(dates)>=62 and [str(d.date()) for d in dates[-2:]]==days
+          start=str(dates[0].date())
+          hist=c.execute("""WITH z AS (
+            SELECT b.*,s.baostock_code AS code FROM bars b JOIN security_master s USING(security_id)
+            WHERE b.trade_date BETWEEN ?::DATE AND DATE '2026-09-24'
+            AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+            AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'))
+            SELECT z.code,z.security_id,z.trade_date,z.open,z.high,z.low,z.close,z.preclose,z.volume,z.amount,z.turn,z.tradestatus,z.isST,coalesce(f.back_factor,1.0) AS factor
+            FROM z ASOF LEFT JOIN adj_factors f ON z.security_id=f.security_id AND z.trade_date>=f.ex_date ORDER BY code,trade_date""",[start]).df()
+          hist['trade_date']=pd.to_datetime(hist.trade_date)
+          assert not hist.duplicated(['code','trade_date']).any()
+          # Strictly date-effective security identity from the frozen master, not an independent exchange roster.
+          def roster(day):
+              r=c.execute("""SELECT baostock_code,security_id FROM security_master
+              WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE)
+              AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[day,day]).df()
+              assert not r.baostock_code.duplicated().any()
+              return {str(x.baostock_code):str(x.security_id) for x in r.itertuples(index=False)}
+          def rows_at(day):
+              return hist[hist.trade_date==pd.Timestamp(day)]
+          def prev_state(day):
+              return {str(r.code):{'security_id':str(r.security_id),'date':day,'close':norm(r.close),'factor':norm(r.factor),'tradestatus':str(int(r.tradestatus))} for r in rows_at(day).itertuples(index=False)}
+          def initial_factors(day,rc,prev):
+              # New identity seed only from strictly preceding dated factors. No future information.
+              new=set(rc)-set(prev)
+              if not new:return {}
+              rr=c.execute("""SELECT s.baostock_code AS code,f.back_factor AS factor FROM security_master s
+                ASOF LEFT JOIN adj_factors f ON s.security_id=f.security_id AND ?::DATE>f.ex_date
+                WHERE s.list_date<=?::DATE AND (s.delist_date IS NULL OR s.delist_date>=?::DATE)
+                AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[day,day,day]).df()
+              return {r.code:float(r.factor) for r in rr.itertuples(index=False) if r.code in new and pd.notna(r.factor)}
+          def frozen_rank(frame,day):
+              # Independent vectorized implementation of frozen close-known feature gates.
+              out=[]
+              sub=frame[frame.trade_date<=pd.Timestamp(day)]
+              dd=dates[dates<=pd.Timestamp(day)]
+              assert len(dd)>60
+              for code,g in sub.groupby('code',sort=True):
+                  g=g.set_index('trade_date').reindex(dd)
+                  op,cl,pre,hi,lo,v,a,t,f,st,s= [pd.to_numeric(g[k],errors='coerce').to_numpy(float) for k in ['open','close','preclose','high','low','volume','amount','turn','factor','isST','tradestatus']]
+                  tr=(s==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(v>0)&(a>0)&np.isfinite(t)&(t>=0)&(t<=100)&np.isfinite(f)&(f>0)
+                  ac=cl*f
+                  lag=np.r_[np.nan,ac[:-1]]
+                  with np.errstate(divide='ignore',invalid='ignore'):
+                      bridge=(np.abs(pre*f/lag-1)>.005)&np.isfinite(lag)&(lag>0)&tr&(np.r_[np.nan,s[:-1]]==1)
+                  if not (tr[-21:].all() and not bridge[-21:].any() and st[-1]==0):continue
+                  m5=ac[-5:].mean();m20=ac[-20:].mean();g5=100*(ac[-1]/ac[-6]-1);g20=100*(ac[-1]/ac[-21]-1)
+                  turn=t[-20:].mean();amount=a[-20:].mean()/1e8;vr=v[-5:].mean()/v[-20:].mean()
+                  daily=v[-1]/v[-6:-1].mean()
+                  if not np.isfinite([turn,amount,vr,g5,g20,daily]).all():continue
+                  if m5<m20 and 0<g5<3 and ac[-1]>m5 and turn>=4 and vr>=.8 and amount>=0 and g20<100000:
+                      out.append((code,float(turn),float(amount)))
+              return sorted(out,key=lambda x:(-x[1],-x[2],x[0]))
+          emit('PROTOCOL',{'dates':days,'reference_warmup_start':start,'calendar_sessions':len(dates),'scope':'real development data only, temporary local archive, no raw or candidate output','ranking':'raw pre-cooldown B02 close signal parity; no strategy modification','identity':'frozen security master and provider roster cross-check; not independent exchange certification'})
+          lg=bs.login()
+          if str(lg.error_code)!='0':raise RuntimeError('login failed')
+          updated=hist.copy()
+          try:
+              with tempfile.TemporaryDirectory() as temp:
+                  db=Path(temp)/'private'/'archive.sqlite'
+                  ar=connect(db)
+                  prevday=str(dates[-3].date());previous=prev_state(prevday)
+                  for day in days:
+                      t0=time.monotonic()
+                      rc=roster(day)
+                      prov=read(bs.query_all_stock(day=day))
+                      pc={x for x in prov.code if re.fullmatch(pat,x)}
+                      assert set(rc)==pc,'roster mismatch'
+                      b=read(bs.query_daily_history_k_AStock(date=day))
+                      b=b[b.code.str.fullmatch(pat)].copy()
+                      assert set(b.code)==pc and not b.duplicated(['code','date']).any()
+                      a=read(bs.query_daily_adjust_factor(date=day))
+                      a=a[a.code.str.fullmatch(pat)].copy()
+                      initial=initial_factors(day,rc,previous)
+                      bundle={'target_date':day,'previous_session':prevday,'allowed_start':'2025-01-01','allowed_end':'2026-09-24','observed_at':datetime.now(timezone.utc).isoformat(),'roster':rc,'bars':b.to_dict('records'),'actions':a.to_dict('records'),'previous':previous,'verified_initial_factors':initial}
+                      raw=canonical(bundle)
+                      result=append(ar,raw)
+                      receipt=result['receipt']
+                      emit('ADMISSION',{'date':day,'status':result['status'],'coverage':receipt['coverage'],'flags':receipt['flags'],'action_rows':receipt['action_rows'],'raw_sha256':receipt['raw_sha256'],'roster':len(rc)})
+                      assert result['status']=='accepted','admission hold; no state advance'
+                      state=json.loads(ar.execute('SELECT state FROM attempts WHERE accepted=1 ORDER BY seq DESC LIMIT 1').fetchone()[0])
+                      ref=prev_state(day)
+                      assert set(ref)==set(state)
+                      mismatched=sum(str(ref[k]['security_id'])!=state[k]['security_id'] or ref[k]['tradestatus']!=state[k]['tradestatus'] or not np.isclose(ref[k]['factor'],state[k]['factor'],rtol=1e-10,atol=0) for k in state)
+                      assert mismatched==0,'factor/identity parity failed'
+                      # Replace only today with independently fetched daily batch and admitted factor.
+                      d=b.copy()
+                      d['trade_date']=pd.Timestamp(day)
+                      d['security_id']=d.code.map(rc)
+                      d['factor']=d.code.map({k:v['factor'] for k,v in state.items()})
+                      for col in ['open','high','low','close','preclose','volume','amount','turn','tradestatus','isST']:
+                          d[col]=pd.to_numeric(d[col],errors='coerce')
+                      updated=pd.concat([updated[updated.trade_date!=pd.Timestamp(day)],d[hist.columns]],ignore_index=True)
+                      x=frozen_rank(hist,day);y=frozen_rank(updated,day)
+                      same_order=[v[0] for v in x]==[v[0] for v in y]
+                      assert same_order,'raw candidate/rank divergence'
+                      emit('SIGNAL_PARITY',{'date':day,'reference_raw_signals':len(x),'incremental_raw_signals':len(y),'same_rank_order':same_order,'rank_hash':hashlib.sha256(canonical([v[0] for v in y])).hexdigest(),'factor_mismatches':mismatched,'elapsed_seconds':time.monotonic()-t0})
+                      ar.close();ar=connect(db)
+                      assert append(ar,raw)['status']=='duplicate_exact'
+                      assert verify(ar)['accepted']==days.index(day)+1
+                      previous=state;prevday=day
+                  emit('COMPLETE',{'archive':verify(ar),'raw_rows_uploaded':0,'prospective_started':False,'independent_validation':False})
+                  ar.close()
+          finally:
+              bs.logout();c.close()
+          PY
+          python -u integration.py
+      - name: Upload aggregate receipts only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h520-integration-qa
+          path: qa/
+          if-no-files-found: warn
