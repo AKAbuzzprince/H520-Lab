@@ -1,0 +1,17 @@
+name: H520-FEED-GATE synthetic integrity tests
+on:
+  push:
+    paths:
+      - 'scripts/h520_feed_gate.py'
+      - '.github/workflows/h520-feed-gate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run deterministic synthetic integrity tests
+        run: python3 scripts/h520_feed_gate.py --self-test
