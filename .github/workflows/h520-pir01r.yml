@@ -1,0 +1,153 @@
+name: H520-PIR01R exact cross-sectional preconditioning
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-pir01r.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cross:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-pir01
+          run-id: 48598249114
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Precondition original design without changing estimand
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p pir01r
+          cat > pir01r/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('PIR01R_PROTOCOL',{'scope':'exact diagonal preconditioning on full original within-date Gram diagonal; original controls, events, endpoints, pooled SD estimand, thresholds, bootstrap seed, samples and Bonferroni8 unchanged. Scale all bootstrap/period/deletion Gram matrices by same full-design diagonal; unscale coefficients. If condition gate remains failed, no inference, no control deletion. Original time tests not rerun. This addresses numerical scale, not structural non-identification.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0]);assert len(A)==12558 and not A.duplicated(['date','code']).any() and int(A.F60.sum())==1624
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(A.date)<=set(ix)
+          block_names=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in block_names if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          controls=['E_up_eff','E_down_eff','E_turn','L_turn','E_ret','L_ret','E_up_n','E_down_n','L_up_n','L_down_n','E_market','L_market','ln_atr','ln_turn20','ln_amount20','room60','g5','limit60']
+          scores=['down_improve','up_improve']
+          for col in ('atr','turn20','amount20'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          cols=scores+controls
+          A['known']=np.isfinite(A[cols].to_numpy(float)).all(axis=1)
+          assert (A.loc[A.known,['E_up_n','E_down_n','L_up_n','L_down_n']]>=3).all().all()
+          mu=A.loc[A.known,cols].mean();sd=A.loc[A.known,cols].std(ddof=0).replace(0,1)
+          emit('PIR01R_SCALE',{'events':int(A.known.sum()),'score_sd':{k:float(sd[k]) for k in scores},'score_mean':{k:float(mu[k]) for k in scores},'score_corr':float(A.loc[A.known,scores].corr().iloc[0,1]),'unknown_by_feature':{k:int((~np.isfinite(A[k])).sum()) for k in cols}})
+          rng=np.random.default_rng(520731)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          B=np.array([block_names.index(b) for b in block_id])
+          def build(p,y,axis):
+              k=len(cols)+(axis=='TIME')
+              G=np.zeros((N,k,k));H=np.zeros((N,k));cnt=np.zeros(N,int)
+              Xday=np.zeros((N,k));Yday=np.zeros(N)
+              eligible=0
+              for date,orig in p.groupby('date'):
+                  g=orig[orig.known];j=ix[date]
+                  if axis=='CROSS':
+                      if len(g)<2:continue
+                      if not np.isfinite(g[y]).all():continue
+                      X=((g[cols]-mu[cols])/sd[cols]).to_numpy(float);v=g[y].to_numpy(float)
+                      X=X-X.mean(axis=0);v=v-v.mean()
+                      G[j]=X.T@X/len(g);H[j]=X.T@v/len(g)
+                  else:
+                      if len(g)!=len(orig) or not len(g) or not np.isfinite(g[y]).all():continue
+                      Xday[j]=np.r_[((g[cols]-mu[cols])/sd[cols]).mean().to_numpy(float),np.log1p(len(g))]
+                      Yday[j]=g[y].mean()
+                  cnt[j]=len(g)
+              return G,H,cnt,Xday,Yday
+          def moments(des,w,axis):
+              G,H,cnt,X,Y=des
+              if axis=='CROSS':return np.einsum('i,ijk->jk',w,G),np.einsum('i,ij->j',w,H)
+              k=X.shape[1];gram=np.zeros((k,k));rhs=np.zeros(k)
+              for z in range(len(block_names)):
+                  ii=(B==z)&(cnt>0)&(w>0);ww=w[ii]
+                  if not len(ww):continue
+                  xx=X[ii];yy=Y[ii];xx=xx-np.average(xx,axis=0,weights=ww);yy=yy-np.average(yy,weights=ww)
+                  gram+=xx.T@(xx*ww[:,None]);rhs+=xx.T@(yy*ww)
+              return gram,rhs
+          def fit(des,w,axis,minimum=100):
+              if ((des[2]>0)&(w>0)).sum()<minimum:return None
+              gram,rhs=moments(des,w,axis);k=len(rhs)
+              # Exact diagonal preconditioning, preserves estimand and control span.
+              # In same-date market LOO controls, within-date variance can be tiny.
+              full_gram,_=moments(des,np.ones(N),axis)
+              diag=np.diag(full_gram)
+              if not np.isfinite(diag).all() or (diag<=0).any():return None
+              scale=1/np.sqrt(diag)
+              G=gram*scale[:,None]*scale[None,:];h=rhs*scale
+              if np.linalg.matrix_rank(G)!=k or np.linalg.cond(G)>1e9:return None
+              z=np.linalg.solve(G,h)*scale
+              if not np.isfinite(z).all():return None
+              return z
+          result=[]
+          for pool,p in [('F60',A[A.F60==1]),('COOLED',A[A.cooled==1])]:
+              emit('PIR01R_COVERAGE',{'pool':pool,'events':len(p),'days':int(p.date.nunique()),'known_events':int(p.known.sum()),'full_feature_days':int(p.groupby('date').known.all().sum()),'mean_scores':{k:mean(p.loc[p.known,k]) for k in scores}})
+              for axis in ('CROSS',):
+                  for y in ('net','iexc'):
+                      des=build(p,y,axis);cnt=des[2];ones=np.ones(N);gram,rhs=moments(des,ones,axis)
+                      cond=float(np.linalg.cond(gram))
+                      diag=np.diag(gram)
+                      scaled=None
+                      if np.isfinite(diag).all() and (diag>0).all():
+                          scale=1/np.sqrt(diag);G=gram*scale[:,None]*scale[None,:]
+                          scaled=float(np.linalg.cond(G))
+                      emit('PIR01R_PRECONDITION',{'pool':pool,'axis':axis,'endpoint':y,'raw_condition':cond if np.isfinite(cond) else None,'scaled_condition':scaled if scaled is not None and np.isfinite(scaled) else None,'within_variance':dict(zip(cols+(['ln_count'] if axis=='TIME' else []),diag.tolist()))})
+                      emit('PIR01R_RANK',{'pool':pool,'axis':axis,'endpoint':y,'days':int((cnt>0).sum()),'rank':int(np.linalg.matrix_rank(gram)),'columns':len(rhs),'condition':cond if np.isfinite(cond) else None})
+                      v=fit(des,ones,axis);bs=[]
+                      if pool=='F60' and v is not None:
+                          for w in draws:
+                              z=fit(des,w,axis)
+                              if z is not None:bs.append(z[:2])
+                      periods={b:fit(des,(B==i).astype(float),axis,20) for i,b in enumerate(block_names)}
+                      loo={b:fit(des,(B!=i).astype(float),axis) for i,b in enumerate(block_names)}
+                      # Approximate positive influence from centered design; exact re-fit after deletion.
+                      infl=None
+                      if v is not None:
+                          G,H,cnt,X,Y=des
+                          if axis=='CROSS':grad=H-np.einsum('ijk,k->ij',G,v)
+                          else:
+                              grad=np.zeros_like(X)
+                              for i in range(len(block_names)):
+                                  idx=(B==i)&(cnt>0)
+                                  if not idx.any():continue
+                                  xx=X[idx]-X[idx].mean(axis=0);yy=Y[idx]-Y[idx].mean()
+                                  grad[idx]=xx*(yy-xx@v)[:,None]
+                          scale=1/np.sqrt(np.diag(gram));infl=np.linalg.solve(gram*scale[:,None]*scale[None,:],grad.T*scale[:,None])*scale[:,None]
+                      for i,score in enumerate(scores):
+                          stress=None;removed=[]
+                          if infl is not None:
+                              idx=np.flatnonzero((cnt>0)&(infl[i]>0));top=idx[np.argsort(infl[i,idx])[-2:]]
+                              w=ones.copy();w[top]=0;z=fit(des,w,axis)
+                              stress=float(z[i]) if z is not None else None;removed=[dates[j] for j in top]
+                          row={'pool':pool,'axis':axis,'endpoint':y,'score':score,'days':int((cnt>0).sum()),'events':int(cnt.sum()),'effect_per_sd':float(v[i]) if v is not None else None,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(np.asarray(bs)[:,i],[.025/8,1-.025/8]).tolist() if len(bs)>=2500 else None,'periods':{b:float(z[i]) if z is not None else None for b,z in periods.items()},'leave_block_out':{b:float(z[i]) if z is not None else None for b,z in loo.items()},'remove_top_two_influence':stress,'removed_dates':removed}
+                          result.append(row);emit('PIR01R_PRIMARY' if pool=='F60' else 'PIR01R_SECONDARY',row)
+          pd.json_normalize(result).to_csv('pir01r/effects.csv',index=False)
+          emit('PIR01R_COMPLETE',{'primary_tests':4,'family_correction':8,'status':'cross-axis numerical preconditioning only; original time-axis results unchanged; no promotion'})
+
+
+          PY
+          python -m py_compile pir01r/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u pir01r/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-pir01r
+          path: pir01r/
