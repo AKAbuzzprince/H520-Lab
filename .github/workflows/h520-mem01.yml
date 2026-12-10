@@ -1,0 +1,180 @@
+name: H520-MEM01 market memory and tail asymmetry
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-mem01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p mem01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)
+          hit=clean&(cl>=upper-1e-8)
+          # Prior windows end at t-1. Require complete valid observations.
+          mm=np.full((len(dates),8),np.nan)
+          for k in np.flatnonzero(mask):
+              for j,n in enumerate((20,60,120)):
+                  if k>=n and clean[k-n:k].all():
+                      mm[k,j]=hit[k-n:k].sum()
+              if k>=60 and clean[k-60:k].all():
+                  h=hit[k-60:k]
+                  inds0=np.flatnonzero(h)
+                  mm[k,3]=60-inds0[-1] if len(inds0) else 61
+                  run0=best=0
+                  for yes in h:
+                      run0=run0+1 if yes else 0
+                      best=max(best,run0)
+                  mm[k,4]=best
+                  # Count separately completed >=2-day runs within window.
+                  mm[k,5]=int(np.sum(h[1:]&h[:-1]&np.r_[True,~h[:-2]]))
+                  mm[k,6]=float(np.max(amt[k-60:k])/1e8)
+                  mm[k,7]=float(np.mean(amt[k-60:k])/1e8)
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('mem01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('mem01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          C=original_select(q,False,ordinaryfull&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573 and len(C)==5832
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          names=['limit20','limit60','limit120','days_since','max_streak60','multi_runs60','peak_amount60','mean_amount60']
+          pools={'F60':Fids,'B02':B,'ORDINARY':C}
+          ee=np.unique(np.concatenate(list(pools.values())))
+          outcomes={int(e):panel_value(int(e),50,last) for e in ee}
+          # Relative room and ATR strata computed before observing outcomes, on full B02 by date.
+          room_low={};atr_high={}
+          for k,ids in origin.items():
+              ids=np.asarray(ids,int)
+              for col,target,hi in [(A[:,43],room_low,False),(volatility,atr_high,True)]:
+                  valid=ids[np.isfinite(col[ids])]
+                  if len(valid)<2:continue
+                  median=np.median(col[valid])
+                  for e in valid:target[int(e)]=bool(col[e]>=median if hi else col[e]<median)
+          emit('MEM_PROTOCOL',{'scope':'same development data; no strategy optimization','pools':{k:len(v) for k,v in pools.items()},'definition':'prior 20/60/120 trading sessions excluding signal day, strict complete normal no-bridge daily close price-limit proxy; days_since=61 means no prior60 hit, longest consecutive streak within prior60','primary_contrasts':['any vs zero','2+ vs 0-1','streak2+ vs isolated hits among prior60 hit','recent 1-20 vs 21-60 among prior60 hit'],'matching':'same date nearest low contrast control with replacement; scaled covariates log cap/.5, log amount20/.7, ATR/.025, turnover/3, ROOM60/.15, g5/2, g20/10; fixed distance<=1 sensitivity; match before observing endpoint; no replacement for blocked pair','interaction':'B02 original daily median low ROOM60 and high ATR, separately and jointly; contrast >=2 vs 0-1; both tails and net; no fitted cutoffs','label':'next open to signal+5 close; 50bps per side; no STOP8 or capital selection; explicit attrition','inference':'date weighted 20-session block bootstrap, Bonferroni 12 contrasts within 3 pools; interaction and year checks descriptive; no independent data'})
+          def stats0(df):
+              v=df.dropna(subset=['net'])
+              return {'events':len(df),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None}
+          tables={}
+          for pool,ids in pools.items():
+              rows=[]
+              for e in ids:
+                  status,v=outcomes[int(e)]
+                  k=int(I[e]);r={'e':int(e),'k':k,'year':int(dates[k].year),'date':str(dates[k].date()),'code':codes[int(S[e])],'industry':industry[e],'status':status,'net':v,'cap':A[e,8],'amount20':A[e,3],'atr':volatility[e],'turn20':A[e,2],'room60':A[e,43],'g5':A[e,6],'g20':A[e,7],'room_low':room_low.get(int(e)),'atr_high':atr_high.get(int(e))}
+                  r.update(dict(zip(names,m[e])))
+                  rows.append(r)
+              df=pd.DataFrame(rows);tables[pool]=df
+              df.to_csv(f'mem01/{pool}_events.csv',index=False)
+              emit('MEM_POOL',{'pool':pool,**stats0(df),'missing60':int(df.limit60.isna().sum()),'missing120':int(df.limit120.isna().sum())})
+              for period in ('FULL',2025,2026):
+                  v=df if period=='FULL' else df[df.year==period]
+                  for col,bins in [('limit60',[(0,0),(1,1),(2,3),(4,60)]),('days_since',[(1,10),(11,20),(21,40),(41,60),(61,61)]),('max_streak60',[(0,0),(1,1),(2,2),(3,60)]),('limit20',[(0,0),(1,1),(2,20)]),('limit120',[(0,0),(1,3),(4,120)])]:
+                      for lo,hi in bins:
+                          x=v[v[col].between(lo,hi)]
+                          emit('MEM_BIN',{'pool':pool,'period':str(period),'feature':col,'lo':lo,'hi':hi,**stats0(x)})
+          contrasts={'ANY':lambda d:(d.limit60>=1,d.limit60==0),'COUNT2':lambda d:(d.limit60>=2,d.limit60.between(0,1)),'STREAK2':lambda d:(d.max_streak60>=2,(d.limit60>=1)&(d.max_streak60==1)),'RECENT20':lambda d:(d.days_since.between(1,20),d.days_since.between(21,60))}
+          def cov(e):
+              x=A[e]
+              if not np.isfinite([x[8],x[3],volatility[e],x[2],x[43],x[6],x[7]]).all() or x[8]<=0 or x[3]<=0:return None
+              return np.array([np.log(x[8])/.5,np.log(x[3])/.7,volatility[e]/.025,x[2]/3,x[43]/.15,x[6]/2,x[7]/10])
+          cv={int(e):cov(int(e)) for e in ee}
+          matches=[]
+          for pool,d in tables.items():
+              for contrast,fn in contrasts.items():
+                  h,l=fn(d)
+                  byday={int(k):g.e.tolist() for k,g in d[l].groupby('k')}
+                  for e in d[h].e:
+                      e=int(e);x=cv[e];k=int(I[e])
+                      if x is None:continue
+                      choices=[(float(np.linalg.norm(x-cv[f])),codes[int(S[f])],f) for f in byday.get(k,[]) if cv[f] is not None and S[e]!=S[f]]
+                      if not choices:continue
+                      dist,_,f=min(choices)
+                      st1,r1=outcomes[e];st2,r2=outcomes[f]
+                      matches.append({'pool':pool,'contrast':contrast,'e':e,'control':f,'k':k,'year':int(dates[k].year),'dist':dist,'net1':r1,'net2':r2,'status1':st1,'status2':st2,'same_industry':bool(industry[e] is not None and industry[e]==industry[f])})
+          md=pd.DataFrame(matches);md.to_csv('mem01/matches.csv',index=False)
+          def diff(w,bonf=12):
+              ok=w.dropna(subset=['net1','net2'])
+              return {'matched':len(w),'valid':len(ok),'unique_controls':int(ok.control.nunique()),'median_distance':float(w.dist.median()) if len(w) else None,'net':stat(ok.k.tolist(),(ok.net1-ok.net2).tolist(),bonf),'tail10':stat(ok.k.tolist(),((ok.net1>=.1).astype(float)-(ok.net2>=.1).astype(float)).tolist(),bonf),'loss8':stat(ok.k.tolist(),((ok.net1<=-.08).astype(float)-(ok.net2<=-.08).astype(float)).tolist(),bonf)}
+          for pool in pools:
+              for contrast in contrasts:
+                  v=md[(md.pool==pool)&(md.contrast==contrast)]
+                  for period in ('FULL',2025,2026):
+                      w=v if period=='FULL' else v[v.year==period]
+                      for sub,u in [('ALL',w),('CLOSE',w[w.dist<=1])]:
+                          emit('MEM_MATCH',{'pool':pool,'contrast':contrast,'period':str(period),'subset':sub,**diff(u)})
+          # Test interaction in same B02 risk set, not post-selection account returns.
+          d=tables['B02'];d=d[d.room_low.notna()&d.atr_high.notna()&d.limit60.notna()]
+          for period in ('FULL',2025,2026):
+              v=d if period=='FULL' else d[d.year==period]
+              for rlo in (True,False):
+                  for ahi in (True,False):
+                      sub=v[(v.room_low==rlo)&(v.atr_high==ahi)]
+                      h=sub[sub.limit60>=2];l=sub[sub.limit60<=1]
+                      paired=[]
+                      for k,g in sub.groupby('k'):
+                          x=g[g.limit60>=2].dropna(subset=['net']);y=g[g.limit60<=1].dropna(subset=['net'])
+                          if len(x) and len(y):paired.append((int(k),float(x.net.mean()-y.net.mean()),float((x.net>=.1).mean()-(y.net>=.1).mean()),float((x.net<=-.08).mean()-(y.net<=-.08).mean())))
+                      emit('MEM_INTERACTION',{'period':str(period),'room_low':rlo,'atr_high':ahi,'high_memory':stats0(h),'low_memory':stats0(l),'paired_dates':len(paired),'same_date':{n:stat([x[0] for x in paired],[x[j] for x in paired],4) for j,n in enumerate(('net','tail10','loss8'),1)}})
+          # Descriptive trade forensics; baseline identity checked against RD36.
+          z=run31(F,'FIXED',first,last,50)
+          assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+          lookup={(codes[int(S[e])],int(I[e])):e for e in Fids}
+          trows=[]
+          for t in z['trades']:
+              e=lookup[(t['code'],int(t['entry'])-1)]
+              trows.append({**t,**dict(zip(names,m[e]))})
+          td=pd.DataFrame(trows).sort_values('ret',ascending=False)
+          td.to_csv('mem01/baseline_trades.csv',index=False)
+          for group,v in [('TOP10',td.head(10)),('BOTTOM10',td.tail(10)),('ALL',td)]:
+              emit('MEM_BASE_TAIL',{'group':group,'n':len(v),'memory60_median':float(v.limit60.median()),'recency_median':float(v.days_since.median()),'streak_median':float(v.max_streak60.median()),'count2':int((v.limit60>=2).sum()),'streak2':int((v.max_streak60>=2).sum())})
+          emit('MEM_COMPLETE',{'pools':{k:len(v) for k,v in pools.items()},'matches':len(md),'baseline_closed':len(td),'status':'development only; no strategy changes'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'mem01','exec')
+          Path('mem01/experiment.py').write_text(final)
+          print('MEM_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run market memory analysis
+        run: python -u mem01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-mem01
+          path: mem01/
