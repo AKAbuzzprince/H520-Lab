@@ -1,0 +1,277 @@
+name: H520-OVERSHOOT01 relative downside overshoot and repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-overshoot01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas
+      - name: Reproduce historical panels and test overshoot
+        run: |
+          mkdir -p overshoot01
+          cat > overshoot01/experiment.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json,math
+          from collections import Counter,defaultdict
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          out=open('overshoot01/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n):return np.r_[np.full(n,np.nan),x[:-n]]
+          def stat(days,values,bonf=1):
+              if not len(values):return {'n':0,'mean':None,'ci95':None,'ci_adjusted':None}
+              d=pd.Series(values,index=days).groupby(level=0).mean()
+              x=d.reindex(np.arange(int(d.index.min()),int(d.index.max())+1)).to_numpy(float);N=len(x)
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  y=x[ii];y=y[np.isfinite(y)]
+                  if len(y):draw.append(float(y.mean()))
+              return {'n':len(d),'mean':float(d.mean()),'ci95':np.quantile(draw,[.025,.975]).tolist(),'ci_adjusted':np.quantile(draw,[.025/bonf,1-.025/bonf]).tolist()}
+          def engine(warm,start,end,label):
+              dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+              assert dates.is_unique and len(dates)>60
+              c.execute("DROP TABLE IF EXISTS scope")
+              c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,start])
+              master=c.execute("SELECT * FROM scope").df()
+              assert len(master)>0
+              b=c.execute("""WITH selected AS (
+                SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+                WHERE trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+              ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+              SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+              FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+              ORDER BY b.baostock_code,b.trade_date""",[warm,end]).df()
+              assert not b.duplicated(['baostock_code','trade_date']).any()
+              assert not (b.factor_date>b.trade_date).any()
+              emit('REPL_COVERAGE',{'label':label,'warm':warm,'start':start,'end':end,'listed_codes':int(master.baostock_code.nunique()),'with_rows':int(b.baostock_code.nunique()),'rows':len(b),'dates':len(dates),'year_rows':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}})
+              # Point-in-time industry snapshots strictly before session; exclude own stock.
+              c.register('peerbars',b[['security_id','baostock_code','trade_date','close','preclose','factor','tradestatus','isST']])
+              peer=c.execute("""WITH d AS (
+                SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+                WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE
+              ), x AS (
+                SELECT z.*,d.k,ind.industry,z.close*z.factor AS ac
+                FROM peerbars z JOIN d ON z.trade_date=d.calendar_date
+                ASOF LEFT JOIN industry ind ON ind.security_id=z.security_id AND ind.snap_date<z.trade_date
+              ), y AS (
+                SELECT *,CASE WHEN k-lag(k) OVER w=1 AND tradestatus=1 AND lag(tradestatus) OVER w=1
+                  AND isST=0 AND ac>0 AND lag(ac) OVER w>0 AND preclose>0
+                  AND abs(preclose*factor/lag(ac) OVER w-1)<=.005
+                  THEN ln(ac/lag(ac) OVER w) END AS r
+                FROM x WINDOW w AS(PARTITION BY security_id ORDER BY k)
+              ), z AS (
+                SELECT *,sum(r) OVER(PARTITION BY k,industry) AS isum,count(r) OVER(PARTITION BY k,industry) AS inum,
+                  sum(r) OVER(PARTITION BY k) AS msum,count(r) OVER(PARTITION BY k) AS mnum FROM y
+              ) SELECT baostock_code,trade_date,industry,
+                CASE WHEN industry IS NOT NULL AND inum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)>=5
+                  THEN (isum-coalesce(r,0))/(inum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)) END AS ir,
+                CASE WHEN mnum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)>=100
+                  THEN (msum-coalesce(r,0))/(mnum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)) END AS mr
+                FROM z ORDER BY baostock_code,trade_date""",[warm,end]).df()
+              c.unregister('peerbars')
+              assert not peer.duplicated(['baostock_code','trade_date']).any()
+              pg=peer.groupby('baostock_code',sort=False)
+              emit('OVER_PEER_QA',{'period':label,'rows':len(peer),'industry_known':int(peer.industry.notna().sum()),'industry_return':int(peer.ir.notna().sum()),'market_return':int(peer.mr.notna().sum()),'benchmark':'leave-one-out equal-weight log return; historical industry snapshot strictly earlier; source publication timing unverified'})
+              rows=[];audit=Counter()
+              window=(dates>=pd.Timestamp(start))&(np.arange(len(dates))>=60)&(np.arange(len(dates))<len(dates)-1)
+              for code,raw in b.groupby('baostock_code',sort=False):
+                  g=raw.set_index('trade_date').reindex(dates)
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                  ao=op*fac;ac=cl*fac
+                  tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+                  normal=tradable&(st==0)
+                  prev=lag(ac,1);bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+                  for x in (ac,ao,vol,amt,turn):x[~tradable]=np.nan
+                  ma5,ma20=roll(ac,5),roll(ac,20);t=roll(turn,20);a=roll(amt,20)/1e8
+                  vr=roll(vol,5)/roll(vol,20);g5=100*(ac/lag(ac,5)-1)
+                  g20=100*(ac/lag(ac,20)-1)
+                  upper=np.floor(pre*1.10*100+.50000001)/100
+                  slimit=np.where((st==1)&(dates<pd.Timestamp('2026-07-06')),.05,.10)
+                  slow=np.minimum(np.floor(pre*(1-slimit)*100+.50000001)/100,pre-.01)
+                  known=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)&np.isin(st,[0,1])
+                  buy=known&(st==0)&(op<upper-1e-8)
+                  sell=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0)&np.isfinite(pre)&(pre>0)&np.isin(st,[0,1])
+                  rr0=np.log(ac/lag(ac,1))
+                  pp=pg.get_group(code).set_index('trade_date').reindex(dates)
+                  ri=rr0-pp.ir.to_numpy(float);rm=rr0-pp.mr.to_numpy(float)
+                  valid=tradable&(lag(tradable.astype(float),1)==1)&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+                  h60=lag(pd.Series(np.where(valid,hi*fac,np.nan)).rolling(60,min_periods=60).max().to_numpy(),1)
+                  room=h60/ac-1
+                  tr=np.maximum(hi*fac-lo*fac,np.maximum(np.abs(hi*fac-lag(ac,1)),np.abs(lo*fac-lag(ac,1))))
+                  atr=roll(np.where(tradable,tr,np.nan),14)/ac
+                  base=window&normal&(roll(tradable.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)&(g5>0)&(g5<3)&(ac>ma5)&(t>=4)&(a>=0)&(vr>=.8)&(g20<100000)
+                  clean=normal&~bridge&np.isfinite(ac/lag(ac,1)-1)&np.isfinite(turn)&(turn>0)
+                  hit=clean&(cl>=upper-1e-8)
+                  touchclean=normal&~bridge&np.isfinite(hi)&np.isfinite(cl)&np.isfinite(upper)&(upper>0)
+                  touched=touchclean&(np.abs(hi-upper)<=1e-8)
+                  audit['normal_days']+=int(normal.sum());audit['bridge_days']+=int(bridge.sum())
+                  for group,mask in [('B02',base&(ma5<ma20)),('ORDINARY',base&(ma5>=ma20))]:
+                      last=-10000
+                      for k in np.flatnonzero(mask):
+                          if k-last<20:continue
+                          last=k
+                          a0=k+1;e0=k+5;st0='ok';net=np.nan
+                          if e0>=len(dates):st0='boundary'
+                          elif not buy[a0]:st0='entry_block'
+                          elif op[a0]>math.floor(cl[k]*1.10*100+.50000001)/100+1e-8:st0='cap_block'
+                          elif not sell[e0] or cl[e0]<=slow[e0]+1e-8 or not np.isfinite(ac[e0]):st0='exit_block'
+                          elif bridge[a0:e0+1].any() or not np.isfinite(ac[a0:e0+1]).all():st0='invalid_path'
+                          else:net=float(ac[e0]/(op[a0]*fac[a0])*.995/1.005-1)
+                          count=age=comp=rec=np.nan;shape='UNCLASSIFIED'
+                          if k>=60 and clean[k-60:k+1].all():
+                              hits=np.flatnonzero(hit[k-60:k])+k-60;count=len(hits);age=k-hits[-1] if len(hits) else 61
+                              if 15<=age<=60:
+                                  j=int(hits[-1]);E=np.mean(turn[j+1:j+6]);M=np.mean(turn[j+6:k-4]);L=np.mean(turn[k-4:k+1])
+                                  assert k-j-10==len(turn[j+6:k-4])
+                                  comp=M/E;rec=L/M
+                                  shape=('U' if rec>=1 else 'DOWN') if comp<1 else ('UP' if rec>=1 else 'INVERTED_U')
+                          ta=retention=trough=pressure=seal=cap=np.nan
+                          # RECENT01 parity: identify touch independently of the support feature quality gate.
+                          if k>=20 and touchclean[k-20:k].all():
+                              hits20=np.flatnonzero(touched[k-20:k])+k-20
+                              ta=k-int(hits20[-1]) if len(hits20) else 21
+                              if len(hits20):
+                                  j=int(hits20[-1]);anchor=hi[j]*fac[j]
+                                  seal=float(abs(cl[j]-upper[j])<=1e-8)
+                                  if touchclean[j:k+1].all() and np.isfinite(anchor) and anchor>0:
+                                      retention=ac[k]/anchor-1
+                                      trough=min(0.,float(np.min(lo[j+1:k+1]*fac[j+1:k+1]/anchor-1)))
+                                  rr=rr0[j+1:k+1];tt=turn[j+1:k+1]
+                                  if np.isfinite(turn[j]) and turn[j]>0 and clean[j+1:k+1].all() and np.isfinite(rr).all() and np.isfinite(tt).all():
+                                      pressure=float(np.sum(tt[rr<0])/(len(tt)*turn[j]))
+                                  if np.isfinite(turn[k]) and turn[k]>0:
+                                      cap=cl[k]*vol[k]*100/turn[k]/1e8
+                          ef={}
+                          # Disjoint pre-adjustment 15 sessions [t-19,t-5] and repair [t-4,t].
+                          # Prior turnover baseline [t-39,t-20], never includes shock or repair.
+                          if k>=40 and clean[k-39:k+1].all():
+                              preturn=float(np.mean(turn[k-39:k-19]))
+                              if preturn>0:
+                                  for tag,res in [('ind',ri),('mkt',rm)]:
+                                      pre=res[k-19:k-4];repair=res[k-4:k+1]
+                                      assert len(pre)==15 and len(repair)==5
+                                      if not np.isfinite(pre).all() or not np.isfinite(repair).all():continue
+                                      down=pre<0;dt=turn[k-19:k-4]
+                                      # No down-day conditional intensity if no residual down days.
+                                      if not down.any():continue
+                                      ef.update({tag+'_shock':float(-pre.sum()),tag+'_repair':float(repair.sum()),tag+'_pressure':float(np.mean(dt[down])/preturn),tag+'_negative_days':int(down.sum()),tag+'_gross_down':float(-pre[down].sum())})
+                          if np.isfinite(turn[k]) and turn[k]>0:cap=cl[k]*vol[k]*100/turn[k]/1e8
+                          rows.append({'group':group,'code':code,'k':int(k),'date':str(dates[k].date()),'year':int(dates[k].year),'turn20':t[k],'atr':atr[k],'room60':room[k],'amount20':a[k],'net':net,'status':st0,'limit60':count,'age':age,'compression':comp,'recovery':rec,'shape':shape,'ta':ta,'retention':retention,'trough':trough,'pressure':pressure,'seal':seal,'cap':cap,'g5':g5[k],'g20':g20[k],**ef})
+              d=pd.DataFrame(rows);B=d[d.group=='B02'].copy();C=d[d.group=='ORDINARY'].copy()
+              f=[]
+              for k,g in B.groupby('k'):
+                  h=g[g.turn20>=g.turn20.median()];h=h[np.isfinite(h.room60)]
+                  if len(h)>=2:f.extend(h[h.room60<h.room60.median()].index.tolist())
+              F=d.loc[f].copy()
+              emit('REPL_ENGINE',{'label':label,'B02':len(B),'F60':len(F),'ORDINARY':len(C),'F_dates':int(F.k.nunique()),'audit':dict(audit)})
+              return {'B02':B,'F60':F,'ORDINARY':C}
+          def stats(d):
+              v=d.dropna(subset=['net'])
+              return {'events':len(d),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None,'status':d.status.value_counts().to_dict()}
+          emit('OVER_PROTOCOL',{'primary':'industry-relative price shock during t-19 through t-5 (negative cumulative log relative return), repair during t-4 through t, and residual down-day turnover relative to earlier20 sessions t-39 through t-20; leave-one-out industry and mainboard benchmarks; mainboard secondary; no future features','hypotheses':'larger shock predicts reversal; larger shock combined with lower down-day turnover or stronger repair predicts better returns; test main effects plus two interactions, not optimize cutoffs; conditional on frozen H520 signals','controls':'equal-day-weight date FE; ATR, turnover20, log amount20, ROOM60, log implied cap; do NOT control g5/g20 in primary because shock+repair nearly determines cumulative relative return and market benchmark near constant by date; industry-only secondary sensitivity adds raw returns; descriptive median splits not deployable rules','inference':'20-session circular block bootstrap 2000 draws; primary 5 terms x 3 pools x 3 outcomes Bonferroni45; secondary and year splits exploratory; sample 2023-24 earlier and 2025-26 dev, no untouched holdout; no fundamental or causal liquidity claim','outcome':'next open to signal+5 close 50bps per side; endpoint proxy not STOP8 account; report missing and blocked'})
+          dev=engine('2024-09-01','2025-01-01','2026-09-24','DEV_PARITY')
+          expected={'B02':(2651,2588,-.00252279661245922,160,618),'F60':(573,559,.0005721849466396269,32,102),'ORDINARY':(5832,5685,-.00671289547469517,394,480)}
+          for p,d in dev.items():
+              n,v,avg,u,dn=expected[p]
+              w=d[d.age.between(21,40)&d.net.notna()]
+              actual=(len(d),int(d.net.notna().sum()),float(d.net.mean()),int((w['shape']=='U').sum()),int((w['shape']=='DOWN').sum()))
+              emit('REPL_PARITY',{'pool':p,'expected':[n,v,avg,u,dn],'actual':actual})
+              assert actual[0]==n and actual[1]==v and abs(actual[2]-avg)<1e-10 and actual[3:]==(u,dn),(p,actual,expected[p])
+          emit('REPL_PARITY_PASS',{'status':'all three event counts, valid counts, mean returns and U/DOWN counts reproduced'})
+          for p,d in dev.items():
+              expected_touch={'B02':(396,1109),'F60':(111,314),'ORDINARY':(1449,3690)}[p]
+              actual=(int(d.ta.between(1,5).sum()),int(d.ta.between(1,20).sum()))
+              emit('SUPPORT_TOUCH_PARITY',{'pool':p,'expected':expected_touch,'actual':actual,'feature_missing':{z:int(d.loc[d.ta.between(1,20),z].isna().sum()) for z in ('retention','trough','pressure','cap')}})
+              assert actual==expected_touch,(p,actual)
+          ext=engine('2022-09-01','2023-01-01','2024-12-31','EARLIER')
+          for p,d in ext.items():
+              exp={'B02':(1550,1495),'F60':(286,276),'ORDINARY':(3981,3888)}[p]
+              assert (len(d),int(d.net.notna().sum()))==exp
+          emit('SUPPORT_PARITY',{'dev_and_earlier':True,'touch5_20':True})
+          cal=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2023-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          dateidx={str(d.date()):i for i,d in enumerate(cal)}
+          def fit(d,tag,extra=False,bonf=45):
+              cols=[tag+'_shock',tag+'_repair',tag+'_pressure','atr','turn20','amount20','room60','cap']
+              if extra:cols+=['g5','g20']
+              v=d[d.net.notna()&np.isfinite(d[cols]).all(axis=1)&(d.amount20>0)&(d.cap>0)].copy()
+              if not len(v):return {'status':'empty'}
+              # Fixed interpretable scales: 10pp shock, 3pp repair, pressure reduction 0.5.
+              sh=v[tag+'_shock'].to_numpy(float)/.1
+              re=v[tag+'_repair'].to_numpy(float)/.03
+              pr=(1-v[tag+'_pressure'].to_numpy(float))/.5
+              x=[sh,re,pr,sh*re,sh*pr,v.atr/.025,v.turn20/3,np.log(v.amount20)/.7,v.room60/.15,np.log(v.cap)/.5]
+              names=['shock','repair','low_pressure','shock_x_repair','shock_x_low_pressure']
+              if extra:x += [v.g5/2,v.g20/10]
+              X=np.column_stack(x);ret=v.net.to_numpy(float);Y=np.column_stack([ret,ret>=.1,ret<=-.08]).astype(float)
+              days=v.k.to_numpy(int);N=int(days.max()-days.min()+1);p=X.shape[1]
+              xx=np.zeros((N,p,p));xy=np.zeros((N,p,3));nn=np.zeros(N,int)
+              for k in np.unique(days):
+                  a=days==k;n=int(a.sum())
+                  if n<2:continue
+                  q=X[a];y=Y[a];q=q-q.mean(axis=0);y=y-y.mean(axis=0)
+                  xx[k-days.min()]=q.T@q/n;xy[k-days.min()]=q.T@y/n;nn[k-days.min()]=n
+              aa=xx.sum(axis=0);bb=xy.sum(axis=0);rank=int(np.linalg.matrix_rank(aa))
+              info={'n':len(v),'dates':int((nn>0).sum()),'within_rows':int(nn.sum()),'rank':rank,'p':p,'condition':float(np.linalg.cond(aa)) if rank==p else None}
+              if rank<p:return {**info,'status':'rank deficient'}
+              beta=np.linalg.solve(aa,bb)[:5]
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  a=xx[ii].sum(axis=0);b=xy[ii].sum(axis=0)
+                  if np.linalg.matrix_rank(a)==p:draw.append(np.linalg.solve(a,b)[:5])
+              q=np.asarray(draw);ef={}
+              for i,n in enumerate(names):
+                  ef[n]={y:{'effect':float(beta[i,j]),'ci95':np.quantile(q[:,i,j],[.025,.975]).tolist() if len(q)>=1000 else None,'ci_adjusted':np.quantile(q[:,i,j],[.025/bonf,1-.025/bonf]).tolist() if len(q)>=1000 else None} for j,y in enumerate(('net','tail10','loss8'))}
+              return {**info,'status':'ok','bootstrap_valid':len(draw),'effects':ef}
+          combined={}
+          for pool in dev:
+              d=pd.concat([ext[pool],dev[pool]],ignore_index=True);d['k']=d.date.map(dateidx).astype(int);combined[pool]=d
+              d.to_csv(f'overshoot01/{pool}_events.csv',index=False)
+              for period in ('FULL','EARLIER','DEV',2023,2024,2025,2026):
+                  w=d if period=='FULL' else d[d.year<=2024] if period=='EARLIER' else d[d.year>=2025] if period=='DEV' else d[d.year==period]
+                  for tag in ('ind','mkt'):
+                      cols=[tag+'_shock',tag+'_repair',tag+'_pressure']
+                      v=w[np.isfinite(w[cols]).all(axis=1)]
+                      emit('OVER_SCOPE',{'pool':pool,'period':str(period),'benchmark':tag,'eligible':len(w),'missing':len(w)-len(v),**stats(v)})
+                      if not len(v):continue
+                      # Descriptive natural thresholds, fixed prior to outcomes.
+                      shock=v[cols[0]]>0;repair=v[cols[1]]>0;low=v[cols[2]]<=1
+                      for a0 in (False,True):
+                          for b0 in (False,True):
+                              for c0 in (False,True):
+                                  z=v[(shock==a0)&(repair==b0)&(low==c0)]
+                                  emit('OVER_CELL',{'pool':pool,'period':str(period),'benchmark':tag,'shock':a0,'repair':b0,'low_pressure':c0,**stats(z)})
+                      if period not in ('FULL','EARLIER','DEV'):continue
+                      emit('OVER_MODEL',{'pool':pool,'period':str(period),'benchmark':tag,'extra_returns':False,**fit(v,tag,bonf=45)})
+                      if tag=='ind':emit('OVER_MODEL',{'pool':pool,'period':str(period),'benchmark':tag,'extra_returns':True,**fit(v,tag,extra=True,bonf=45)})
+                      # Within-date contrast: among actual relative declines, both repair and low pressure vs neither.
+                      pairs=[]
+                      for k,g in v[shock].groupby('k'):
+                          x=g[(g[cols[1]]>0)&(g[cols[2]]<=1)].net.dropna()
+                          y=g[(g[cols[1]]<=0)&(g[cols[2]]>1)].net.dropna()
+                          if len(x) and len(y):pairs.append((int(k),float(x.mean()-y.mean()),float((x>=.1).mean()-(y>=.1).mean()),float((x<=-.08).mean()-(y<=-.08).mean())))
+                      emit('OVER_PAIR',{'pool':pool,'period':str(period),'benchmark':tag,'dates':len(pairs),'effects':{n:stat([x[0] for x in pairs],[x[i] for x in pairs],18) for i,n in enumerate(('net','tail10','loss8'),1)}})
+          emit('OVER_COMPLETE',{'status':'mechanism attribution only; no rule promotion','pools':{p:len(d) for p,d in combined.items()}})
+          out.close();c.close()
+          PY
+          python -m py_compile overshoot01/experiment.py
+          python -u overshoot01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-overshoot01
+          path: overshoot01/
