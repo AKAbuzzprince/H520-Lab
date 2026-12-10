@@ -28,31 +28,9 @@ jobs:
           marker='for si,code in enumerate(codes):'
           assert code.count(marker)==1
           code=code.replace(marker,'mechanism={}\n'+marker)
-          marker='for i in np.flatnonzero(mask):'
-          assert code.count(marker)==1
-          code=code.replace(marker,textwrap.indent(textwrap.dedent('''
-          # Prior 60 sessions exclude signal day; correction excludes latest 5 sessions.
-          ret1=ac/lag(ac,1)-1
-          clean=normal&~bridge&np.isfinite(ret1)
-          lim=np.where(clean,(cl>=upper-1e-8).astype(float),np.nan)
-          near=np.where(clean,(ret1>=.07).astype(float),np.nan)
-          av60=lag(rolling(amt,60),1)/1e8
-          vv=np.where(clean,vol,np.nan)
-          downvol=rolling(np.where(clean,np.where(ret1<0,vv,0),np.nan),15)
-          upvol=rolling(np.where(clean,np.where(ret1>0,vv,0),np.nan),15)
-          dn=rolling(np.where(clean,(ret1<0).astype(float),np.nan),15)
-          un=rolling(np.where(clean,(ret1>0).astype(float),np.nan),15)
-          downavg=np.divide(downvol,dn,out=np.full(len(dates),np.nan),where=dn>0)
-          upavg=np.divide(upvol,un,out=np.full(len(dates),np.nan),where=un>0)
-          draw=lag(ac,5)/lag(ac,20)-1
-          relative=draw-(lag(im_c,5)/lag(im_c,20)-1)
-          correction_ok=lag(rolling(clean.astype(float),15),5)==1
-          with np.errstate(divide='ignore',invalid='ignore'):
-              mechanism[si]=np.column_stack([lag(60*rolling(lim,60),1),lag(60*rolling(near,60),1),av60,np.where(correction_ok,draw,np.nan),np.where(correction_ok,relative,np.nan),lag(downavg/upavg,5),lag(rolling(vv,15),5)/lag(rolling(vv,60),20),ac/lag(ac,5)/(im_c/lag(im_c,5))-1])
-          '''),'    ')+ '    '+marker if False else marker)
-          # Explicit indentation at loop scope.
-          marker='    for i in np.flatnonzero(mask):'
-          assert code.count(marker)==1
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
           add=textwrap.dedent('''
           ret1=ac/lag(ac,1)-1
           clean=normal&~bridge&np.isfinite(ret1)
@@ -72,7 +50,7 @@ jobs:
           with np.errstate(divide='ignore',invalid='ignore'):
               mechanism[si]=np.column_stack([lag(60*rolling(lim,60),1),lag(60*rolling(near,60),1),av60,np.where(correction_ok,draw,np.nan),np.where(correction_ok,relative,np.nan),lag(downavg/upavg,5),lag(rolling(vv,15),5)/lag(rolling(vv,60),20),ac/lag(ac,5)/(im_c/lag(im_c,5))-1])
           ''').strip('\n')
-          code=code.replace(marker,textwrap.indent(add,'    ')+'\n'+marker)
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
           code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('mech01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('mech01/results.jsonl','w')")
           extra=r'''
           origin=defaultdict(list)
