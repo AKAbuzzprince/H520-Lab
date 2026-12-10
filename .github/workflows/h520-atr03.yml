@@ -1,0 +1,125 @@
+name: H520-ATR03 historical interaction stability
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-atr03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  stability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi01
+          run-id: 48604067115
+          github-token: ${{ github.token }}
+          path: event_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: calendar_input
+      - name: Historical stability of fixed interactions
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p atr03
+          cat > atr03/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('atr03/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('event_input','events.csv.gz')
+          M=read('calendar_input','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624 and not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(A.date)<=set(M.date)
+          A=A[A.cooled==1].copy()
+          # Recover the exact 20-day cumulative return identity from the stored prior15 log and g5 percent.
+          A['g20']=100*np.expm1(A.prior15+np.log1p(A.g5/100))
+          assert A.g5.between(0,3,inclusive='neither').all()
+          A['lowroom']=-A.room60
+          emit('ATR03_PROTOCOL',{'scope':'artifact-only 2017-2026-09-24; historical clean61 cooled B02, previously explored; no independent holdout','primary':'2017-2024 (exclude 2025-26 discovery period), same fixed ATR02 percentile-rank interaction contrasts, date-equal within-date regression with all eligible cohort outcomes complete and n>=4; ATR, -ROOM60, turnover, amount, g5, reconstructed g20 main effects plus ATR*lowroom and ATR*turn. Volume ratio omitted because not persisted in source artifact; all events passed >=.8. This is a reduced-spec robustness check, not exact ATR02 replication. 6 comparisons: net, tail>=10%, loss<=-8% x 2 interactions. 50bps per side, next open to fifth close, no stop. Effect .25*interaction coefficient. Minimum100 qualifying dates, rank and conditioning gates, 5000 circular60 block bootstrap on pre-2025 calendar, Bonferroni6.','secondary':'2025-26 same reduced model, five fixed periods and leave-one-pre2025-block-out; full historical descriptive. Industry log excess secondary descriptive on separately complete dates, no multiplicity claim. No new filter or account replay. Clean61 subset differs from original ATR02 full B02.'})
+          names=['ATR','LOWROOM','TURN','AMOUNT','G5','G20','ATR_LOWROOM','ATR_TURN']
+          cols=['atr','lowroom','turn20','amount20','g5','g20']
+          endp=['net','tail10','loss8']
+          N=len(M);P=len(names)
+          ix={d:k for k,d in enumerate(M.date)}
+          B=M.block.to_numpy()
+          dev=B!='2025-26'
+          assert dev.sum()==1943 and (~dev).sum()==421
+          def ranks(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          assert np.allclose(ranks([1,2,2,4]),[-.375,0,0,.375])
+          def sufficient(industry=False):
+              G=np.zeros((N,P,P));H=np.zeros((N,P,1 if industry else 3));known=np.zeros(N,bool);qa=Counter();rows=[]
+              for date,g in A.groupby('date',sort=True):
+                  qa['signal_dates']+=1;qa['signal_events']+=len(g)
+                  if len(g)<4:qa['small_dates']+=1;continue
+                  raw=g[cols].to_numpy(float)
+                  if not np.isfinite(raw).all():qa['feature_missing']+=1;continue
+                  if any(np.unique(raw[:,j]).size<2 for j in range(3)):qa['constant_moderator']+=1;continue
+                  y=g['iexc' if industry else 'net'].to_numpy(float)
+                  if not np.isfinite(y).all():qa['outcome_missing']+=1;continue
+                  x=np.column_stack([ranks(raw[:,j]) for j in range(raw.shape[1])])
+                  X=np.column_stack([x,x[:,0]*x[:,1],x[:,0]*x[:,2]])
+                  Y=y[:,None] if industry else np.column_stack([y,y>=.10,y<=-.08])
+                  X=X-X.mean(axis=0);Y=Y-Y.mean(axis=0)
+                  k=ix[date];G[k]=X.T@X/len(g);H[k]=X.T@Y/len(g);known[k]=True
+                  qa['complete_dates']+=1;qa['complete_events']+=len(g)
+                  rows.append({'date':date,'n':len(g),'block':str(g.block.iloc[0])})
+              return G,H,known,qa,rows
+          def fit(G,H,known,w,minimum=100):
+              if int(((w>0)&known).sum())<minimum:return None
+              g=np.einsum('i,ijk->jk',w,G);h=np.einsum('i,ijk->jk',w,H)
+              scale=np.sqrt(np.diag(g))
+              if not (scale>0).all():return None
+              gn=g/scale[:,None]/scale[None,:]
+              if np.linalg.matrix_rank(gn)!=P or np.linalg.cond(gn)>1e9:return None
+              return np.linalg.solve(gn,h/scale[:,None])/scale[:,None]
+          G,H,K,qa,rows=sufficient()
+          assert K.sum()==qa['complete_dates']
+          emit('ATR03_QA',{'reference_events':12558,'cooled':len(A),'counts':dict(qa),'primary_dates':int((K&dev).sum()),'period_dates':{b:int((K&(B==b)).sum()) for b in sorted(set(B))}})
+          labels=sorted(set(B));w=dev.astype(float)
+          v=fit(G,H,K,w)
+          rng=np.random.default_rng(520803);bs=[]
+          ii0=np.flatnonzero(dev);n=len(ii0)
+          assert np.array_equal(ii0,np.arange(n))
+          if v is not None:
+              for _ in range(5000):
+                  ix0=(rng.integers(0,n,size=(int(np.ceil(n/60)),1))+np.arange(60)).ravel()[:n]%n
+                  z=fit(G,H,K,np.bincount(ix0,minlength=N))
+                  if z is not None:bs.append(z[-2:]*.25)
+          periods={b:fit(G,H,K,(B==b).astype(float),50) for b in labels}
+          full=fit(G,H,K,np.ones(N));loo={b:fit(G,H,K,(dev&(B!=b)).astype(float)) for b in labels if b!='2025-26'}
+          for i,name in enumerate(names[-2:]):
+              for j,y in enumerate(endp):
+                  def effect(z):return None if z is None else float(.25*z[i+P-2,j])
+                  ci=np.quantile(np.asarray(bs)[:,i,j],[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None
+                  emit('ATR03_EFFECT',{'interaction':name,'endpoint':y,'primary_dates':int((K&dev).sum()),'effect_2017_24':effect(v),'adjusted_ci':ci,'bootstrap_valid':len(bs),'periods':{b:effect(z) for b,z in periods.items()},'leave_block_out':{b:effect(z) for b,z in loo.items()},'full_descriptive':effect(full),'status':'PRIMARY' if ci is not None else 'NO_INFERENCE'})
+          Gi,Hi,Ki,qai,_=sufficient(True)
+          zi=fit(Gi,Hi,Ki,w)
+          emit('ATR03_INDUSTRY',{'qa':dict(qai),'primary_dates':int((Ki&dev).sum()),'effects':{name:None if zi is None else float(.25*zi[i+P-2,0]) for i,name in enumerate(names[-2:])},'status':'DESCRIPTIVE_ONLY'})
+          pd.DataFrame(rows).to_csv('atr03/support.csv',index=False)
+          np.savez_compressed('atr03/sufficient_statistics.npz',G=G,H=H,known=K,dates=M.date.to_numpy(dtype='U10'),block=B.astype('U10'),names=np.array(names),outcomes=np.array(endp))
+          emit('ATR03_COMPLETE',{'status':'historical robustness only; no strategy change','primary_dates':int((K&dev).sum()),'bootstrap_valid':len(bs)})
+          out.close()
+          PY
+          python -m py_compile atr03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u atr03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-atr03
+          path: atr03/
