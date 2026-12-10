@@ -1,0 +1,106 @@
+name: H520-START04 post-limit U candidate quality
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start01
+          run-id: 48565879356
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Frozen U candidate pool quality and tail attribution
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p start04
+          cat > start04/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('START04_PROTOCOL',{'scope':'frozen B02 and F60, original 20-session B02 cooldown. U=last close-limit hit age21..40 and CORE12 U turnover shape; DOWN=same age and DOWN shape. No new cutoff or ranking. Compare candidate pool quality, not an account replay; history repeatedly explored.','primary':'six equal-date estimands: B02_U net vs zero; B02_U industry log excess vs zero; B02_U vs F60 same-day net and industry log excess (overlap retained, report overlap, comparison of pool expectations not independent samples); B02_U vs B02_DOWN same-day clipped net [-8%,10%] and industry log excess. Full relevant cohort endpoint availability required for each contrast, select groups before future endpoint check. 5000 circular60-session full-calendar bootstrap, Bonferroni6, min100 dates; per-block and leave-block-out. Gross industry peer benchmark from CORE12, actual snapshot publication time unverified.','secondary':'event and date counts, net, win, launch/fail, top two positive date contributions set to zero (not remove dates), tail decomposition U-DOWN, F60 membership inside U. Compare opportunity coverage and missing paths. Distinguish observed absolute returns from deployable returns; no automatic strategy promotion.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0]);assert len(B)==8865 and B['flag'].sum()==1624 and not B.duplicated(['date','code']).any()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for b,(n,m) in expected.items():assert (int((B.block==b).sum()),int(((B.block==b)&(B['flag']==1)).sum()))==(n,m)
+          B['U']=B.age.between(21,40)&(B['shape']=='U')
+          B['DOWN']=B.age.between(21,40)&(B['shape']=='DOWN')
+          B['F']=B['flag']==1
+          assert not (B.U&B.DOWN).any()
+          assert int((B.U&B.F&B.path_net.notna()).sum())==80
+          assert int((B.DOWN&B.F&B.path_net.notna()).sum())==319
+          B['center']=B.net.clip(-.08,.10)
+          B['upper']=(B.net-.10).clip(lower=0)
+          B['lower']=(B.net+.08).clip(upper=0)
+          assert np.allclose(B.net,B.center+B.upper+B.lower,equal_nan=True)
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(B.date)<=set(ix)
+          pools={'U':B.U,'DOWN':B.DOWN,'F60':B.F,'U_AND_F60':B.U&B.F,'U_NOT_F60':B.U&~B.F}
+          for block in ['ALL',*blocks]:
+              for label,mask in pools.items():
+                  g=B[mask & ((B.block==block) if block!='ALL' else True)]
+                  def date_mean(y):
+                      z=g.groupby('date')[y].agg(['size','count','mean'])
+                      return mean(z.loc[z['size']==z['count'],'mean'])
+                  emit('START04_POOL',{'pool':label,'block':block,'events':len(g),'dates':int(g.date.nunique()),'valid_net':int(g.net.notna().sum()),'known_paths':int(g.path_net.notna().sum()),'event_net':mean(g.net),'date_net':date_mean('net'),'date_iexc':date_mean('iexc'),'date_launch':date_mean('LAUNCH'),'date_fail':date_mean('FAIL'),'win':mean((g.loc[g.net.notna(),'net']>0).astype(float))})
+          rows=[]
+          for date,g in B.groupby('date'):
+              u=g[g.U];d=g[g.DOWN];f=g[g.F]
+              row={'date':date,'block':g.block.iloc[0],'n_U':len(u),'n_DOWN':len(d),'n_F60':len(f),'overlap_U_F60':int((g.U&g.F).sum())}
+              for y in ('net','iexc','center','upper','lower','LAUNCH','FAIL'):
+                  for label,w in [('U',u),('DOWN',d),('F60',f)]:
+                      row[label+'_'+y]=float(w[y].mean()) if len(w) and np.isfinite(w[y]).all() else np.nan
+                  for label in ('DOWN','F60'):
+                      row['U_vs_'+label+'_'+y]=row['U_'+y]-row[label+'_'+y]
+              rows.append(row)
+          d=pd.DataFrame(rows);assert not d.duplicated('date').any()
+          d.to_csv('start04/day_results.csv',index=False)
+          rng=np.random.default_rng(520713);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          primary=['U_net','U_iexc','U_vs_F60_net','U_vs_F60_iexc','U_vs_DOWN_center','U_vs_DOWN_iexc']
+          results=[]
+          for col in primary:
+              w=d.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+              if len(w)>=100:
+                  for j in draws:
+                      z=v[j];z=z[np.isfinite(z)]
+                      if len(z)>=100:bs.append(float(z.mean()))
+              periods={b:{'days':int((w.block==b).sum()),'effect':mean(w.loc[w.block==b,col])} for b in blocks}
+              loo={b:mean(w.loc[w.block!=b,col]) for b in blocks}
+              stress=w[col].copy();stress.loc[stress[stress>0].nlargest(2).index]=0
+              row={'metric':col,'days':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo,'zero_best_two':mean(stress)}
+              results.append(row);emit('START04_PRIMARY',row)
+          for block in ['ALL',*blocks]:
+              w=d if block=='ALL' else d[d.block==block]
+              z=w.dropna(subset=['U_vs_DOWN_net','U_vs_DOWN_center','U_vs_DOWN_upper','U_vs_DOWN_lower'])
+              if len(z):assert np.allclose(z.U_vs_DOWN_net,z.U_vs_DOWN_center+z.U_vs_DOWN_upper+z.U_vs_DOWN_lower)
+              k=w[(w.n_U>0)&(w.n_F60>0)]
+              emit('START04_ATTRIBUTION',{'block':block,'paired_U_DOWN_days':len(z),'net':mean(z.U_vs_DOWN_net),'center':mean(z.U_vs_DOWN_center),'upper':mean(z.U_vs_DOWN_upper),'lower':mean(z.U_vs_DOWN_lower),'paired_U_F60_days':len(k),'U_events_on_paired_days':int(k.n_U.sum()),'F60_events_on_paired_days':int(k.n_F60.sum()),'overlap_events':int(k.overlap_U_F60.sum())})
+          pd.DataFrame(results).to_csv('start04/effects.csv',index=False)
+          emit('START04_COMPLETE',{'B02':len(B),'U':int(B.U.sum()),'DOWN':int(B.DOWN.sum()),'F60':int(B.F.sum()),'primary_tests':6,'status':'historical candidate quality diagnostic; no promotion'})
+          PY
+          python -m py_compile start04/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start04
+          path: start04/
