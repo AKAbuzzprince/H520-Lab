@@ -1,0 +1,215 @@
+name: H520-XS07 market reference rank
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs07.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ranking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-xs04
+          run-id: 48557505323
+          github-token: ${{ github.token }}
+          path: paths
+      - name: Restore pinned historical data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+      - name: Full market reference rank comparison
+        run: |
+          python -m pip install --disable-pip-version-check pandas numpy duckdb==2.0.1
+          mkdir -p xs07
+          cat > xs07/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json,duckdb
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if len(v) else None
+          emit('XS07_PROTOCOL',{'scope':'historical diagnostic; identical XS05 frozen candidates, time splits, ridge penalty and existing features. Test only the reference set for intra15. No new trading filter, no threshold search.','market_rank':'all historical mainboard names alive on each date, require 20 contiguous normal daily returns and adjustment bridge as XS04. Compute average-tie rank of intra15 on full eligible market before joining candidate rows. Candidate rank stretches small pools to full 0..1; market rank preserves relative distance. Both centered on candidate-day mean for within-date model. No use of future outcomes in ranks.','models':'NET9, NET10 exact XS05; MARKET10 replaces only intra15 candidate rank with full market rank centered within candidate day. Same fixed ridge .01, fit only on prior dates ending at least60 sessions before test block. Feature scale differs by design and changes effective regularization; not pure proof of information advantage.','primary':'B02 MARKET10 vs NET10 paired net, industry log excess and pairwise concordance for each; plus MARKET10 vs uniform net and industry excess. Complete outcomes on same comparison days; F60 descriptive secondary. 5000 circular60-session bootstrap Bonferroni6. Exact baseline parity. No promotion or untouched holdout.'})
+          paths=list(Path('input').rglob('events.csv'));assert len(paths)==1
+          e=pd.read_csv(paths[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for b,(n,m) in expected.items():assert (int((B.block==b).sum()),int((F.block==b).sum()))==(n,m)
+          assert not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          assert len(B)==8865 and B['flag'].sum()==1624
+          pp=list(Path('calendar').rglob('market_states.csv'));assert len(pp)==1
+          cal=pd.read_csv(pp[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(B.date)<=set(ix)
+          pp=list(Path('paths').rglob('events.csv.gz'));assert len(pp)==1
+          q=pd.read_csv(pp[0],usecols=['date','code','intra15'])
+          assert len(q)==8865 and not q.duplicated(['date','code']).any() and np.isfinite(q.intra15).all()
+          B=B.merge(q,on=['date','code'],how='left',validate='one_to_one',sort=False)
+          assert len(B)==8865 and np.isfinite(B.intra15).all()
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          c.execute('SET threads=2');c.execute("SET memory_limit='3GB'")
+          c.register('wanted_events',B[['date','code']])
+          query="""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+            WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'
+          ), scope AS (
+            SELECT s.security_id,s.baostock_code,s.list_date,s.delist_date FROM security_master s
+            WHERE regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}') AND s.list_date<=DATE '2026-09-24' AND (s.delist_date IS NULL OR s.delist_date>=DATE '2016-09-01')
+          ), b AS (
+            SELECT b.security_id,s.baostock_code code,b.trade_date,d.k,b.open op,b.close cl,b.preclose,b.amount,b.tradestatus,b.isST
+            FROM bars b JOIN scope s USING(security_id) JOIN d ON d.calendar_date=b.trade_date
+            WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+          ), x AS (
+            SELECT b.*,coalesce(f.back_factor,1.) fac,cl*coalesce(f.back_factor,1.) ac,op*coalesce(f.back_factor,1.) ao
+            FROM b ASOF LEFT JOIN adj_factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+          ), lagged AS (
+            SELECT *,lag(k) OVER w pk,lag(ac) OVER w pc,lag(tradestatus) OVER w ps,lag(isST) OVER w pst
+            FROM x WINDOW w AS(PARTITION BY security_id ORDER BY k)
+          ), valid AS (
+            SELECT *,k-pk=1 AND tradestatus=1 AND ps=1 AND isST=0 AND pst=0 AND amount>0
+             AND ac>0 AND ao>0 AND pc>0 AND preclose>0 AND abs(preclose*fac/pc-1)<=.005 ok
+            FROM lagged
+          ), ret AS (
+            SELECT security_id,code,trade_date,k,
+             CASE WHEN ok THEN ln(ac/pc) END cc,
+             CASE WHEN ok THEN ln(ac/ao) END intra,
+             CASE WHEN ok THEN ln(ao/pc) END overnight
+            FROM valid
+          ), paths AS (
+            SELECT code,trade_date,count(cc) OVER w20 n20,
+              sum(cc) OVER w5 path5,sum(intra) OVER w5 intra5,sum(overnight) OVER w5 overnight5,
+              sum(cc) OVER w15 path15,sum(intra) OVER w15 intra15,sum(overnight) OVER w15 overnight15
+            FROM ret
+            WINDOW w20 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+                   w5 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+                   w15 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 19 PRECEDING AND 5 PRECEDING)
+          )
+          , ranked AS (
+            SELECT code,trade_date,intra15,count(*) OVER(PARTITION BY trade_date) n_market,
+              (rank() OVER(PARTITION BY trade_date ORDER BY intra15)-1+(count(*) OVER(PARTITION BY trade_date,intra15)-1)/2.0) / nullif(count(*) OVER(PARTITION BY trade_date)-1,0) market_rank
+            FROM paths WHERE n20=20 AND trade_date>=DATE '2017-01-01'
+          ) SELECT r.* FROM ranked r JOIN wanted_events w ON r.code=w.code AND r.trade_date=CAST(w.date AS DATE)
+          """
+          q=c.execute(query).df();c.close()
+          q['date']=pd.to_datetime(q.trade_date).dt.strftime('%Y-%m-%d')
+          assert len(q)==8865 and not q.duplicated(['date','code']).any()
+          B=B.merge(q[['date','code','intra15','market_rank','n_market']].rename(columns={'intra15':'market_intra15'}),on=['date','code'],validate='one_to_one',sort=False)
+          assert len(B)==8865 and np.isfinite(B.market_rank).all()
+          assert np.allclose(B.intra15,B.market_intra15,atol=1e-10,rtol=0)
+          assert B.market_rank.between(0,1).all() and B.n_market.min()>=100
+          emit('XS07_MARKET_QA',{'events':len(B),'market_n_min':int(B.n_market.min()),'market_n_median':float(B.n_market.median()),'market_n_max':int(B.n_market.max()),'max_path_error':float(np.max(np.abs(B.intra15-B.market_intra15)))})
+          B['room_pref']=-B.room60
+          raw=['turn20','room_pref','atr','gap','convergence','prior15','vr','limit60','amount20','intra15']
+          assert set(raw+['net','iexc'])<=set(B.columns)
+          rank=['r_'+n for n in raw]
+          B[rank+['r_market_intra15']]=np.nan
+          group={}
+          G=np.zeros((N,11,11));H=np.zeros((N,11));train=np.zeros(N,bool)
+          cov=[]
+          for date,g in B.groupby('date',sort=True):
+              j=ix[date]
+              ok=len(g)>=2 and np.isfinite(g[raw].to_numpy(float)).all()
+              netok=bool(np.isfinite(g.net).all())
+              cov.append({'date':date,'block':g.block.iloc[0],'n':len(g),'feature_ok':bool(ok),'net_complete':netok})
+              if not ok:continue
+              X=(g[raw].rank(method='average').to_numpy(float)-1)/(len(g)-1)-.5
+              assert np.allclose(X.mean(axis=0),0)
+              B.loc[g.index,rank]=X
+              B.loc[g.index,'r_market_intra15']=g.market_rank-g.market_rank.mean()
+              group[date]=g.index.to_numpy()
+              if netok:
+                  y=g.net.to_numpy(float);y=y-y.mean()
+                  m=g.market_rank.to_numpy(float);m=m-m.mean()
+                  Z=np.column_stack((X,m))
+                  G[j]=Z.T@Z/len(g);H[j]=Z.T@y/len(g);train[j]=True
+          coverage=pd.DataFrame(cov);coverage.to_csv('xs07/coverage.csv',index=False)
+          emit('XS07_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'feature_complete_days':len(group),'training_eligible_days':int(train.sum()),'excluded_days':int((~coverage.feature_ok).sum())})
+          assert len(group)==1193 and int(train.sum())==1106
+          def fit(mask,cols):
+              n=int(mask.sum());cols=np.array(cols)
+              gram=G[mask].sum(axis=0)[np.ix_(cols,cols)]/n
+              rhs=H[mask].sum(axis=0)[cols]/n
+              return np.linalg.solve(gram+.01*np.eye(len(cols)),rhs)
+          rows=[];weights=[]
+          def order(g,score):
+              return g.sort_values([score,'turn20','amount20','code'],ascending=[False,False,False,True],kind='mergesort')
+          def concordance(score,y):
+              a,b=np.triu_indices(len(y),1);sy=np.sign(y[a]-y[b]);ok=sy!=0
+              if not ok.any():return np.nan
+              ss=np.sign(score[a]-score[b]);return float((1+sy[ok]*ss[ok]).mean()/2)
+          for block in blocks[1:]:
+              first=next(i for i,t in enumerate(dates) if t[:4]==block[:4]);cutoff=first-60
+              mask=train&(np.arange(N)<cutoff);n=int(mask.sum())
+              assert n=={'2019-20':114,'2021-22':341,'2023-24':563,'2025-26':805}[block]
+              b9=fit(mask,range(9));b10=fit(mask,range(10));bm=fit(mask,[*range(9),10])
+              for model,beta in [('NET9',b9),('NET10',b10),('MARKET10',bm)]:
+                  row={'block':block,'model':model,'train_days':n,'weights':dict(zip(raw[:9]+(['market_rank'] if model=='MARKET10' else ['intra15'] if model=='NET10' else []),beta.tolist()))}
+                  weights.append(row);emit('XS07_WEIGHTS',row)
+              for date,ids in group.items():
+                  g=B.loc[ids].copy()
+                  if g.block.iloc[0]!=block:continue
+                  g['NET9']=g[rank[:9]].to_numpy(float)@b9
+                  g['NET10']=g[rank].to_numpy(float)@b10
+                  g['MARKET10']=g[rank[:9]+['r_market_intra15']].to_numpy(float)@bm
+                  for label,w in [('B02',g),('F60',g[g['flag']==1])]:
+                      if len(w)<2:continue
+                      models=('NET9','NET10','MARKET10','ATR')
+                      orders={m:order(w,'atr' if m=='ATR' else m) for m in models}
+                      row={'block':block,'date':date,'pool':label,'n':len(w),'rank_range':float(w.market_rank.max()-w.market_rank.min()),'changed':bool(orders['NET10'].iloc[0].code!=orders['MARKET10'].iloc[0].code)}
+                      for endpoint in ('net','iexc'):
+                          y=w[endpoint].to_numpy(float);complete=bool(np.isfinite(y).all());row[endpoint+'_complete']=complete
+                          for m,o in orders.items():
+                              row[m+'_'+endpoint]=float(o.iloc[0][endpoint]) if complete else np.nan
+                              row[m+'_'+endpoint+'_auc']=concordance(w['atr' if m=='ATR' else m].to_numpy(float),y) if complete else np.nan
+                          row['UNIFORM_'+endpoint]=float(y.mean()) if complete else np.nan
+                          row['market_vs_net10_'+endpoint]=row['MARKET10_'+endpoint]-row['NET10_'+endpoint]
+                          row['market_vs_net10_'+endpoint+'_auc']=row['MARKET10_'+endpoint+'_auc']-row['NET10_'+endpoint+'_auc']
+                          row['market_vs_uniform_'+endpoint]=row['MARKET10_'+endpoint]-row['UNIFORM_'+endpoint]
+                      rows.append(row)
+          d=pd.DataFrame(rows);assert len(d)==1265 and not d.duplicated(['pool','date']).any()
+          for label,n,m1,m2 in [('B02',972,-.008993351842489233,-.005749349984196458),('F60',207,-.006025582039218953,-.0069208788078696645)]:
+              g=d[d.pool==label];assert int(g.net_complete.sum())==n
+              assert abs(g.NET9_net.mean()-m1)<1e-10 and abs(g.NET10_net.mean()-m2)<1e-10
+          emit('XS07_PARITY',{'rows':len(d),'B02_days':972,'F60_days':207,'NET9_NET10':'exact XS05 parity'})
+          d.to_csv('xs07/day_returns.csv',index=False);pd.DataFrame(weights).to_csv('xs07/weights.csv',index=False)
+          B.to_csv('xs07/events.csv.gz',index=False,compression='gzip')
+          rng=np.random.default_rng(520707);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          primary=[x for y in ('net','iexc') for x in ('market_vs_net10_'+y,'market_vs_net10_'+y+'_auc','market_vs_uniform_'+y)]
+          for label,g in d.groupby('pool'):
+              for block in ['ALL',*blocks[1:]]:
+                  w=g if block=='ALL' else g[g.block==block]
+                  emit('XS07_PERFORMANCE',{'pool':label,'block':block,'days':len(w),'net_days':int(w.net_complete.sum()),'changed':mean(w.changed),'rank_range':mean(w.rank_range),'returns':{m+'_'+y:mean(w[m+'_'+y].dropna()) for m in ('NET9','NET10','MARKET10','ATR','UNIFORM') for y in ('net','iexc')},'auc':{m+'_'+y:mean(w[m+'_'+y+'_auc'].dropna()) for m in ('NET9','NET10','MARKET10','ATR') for y in ('net','iexc')}})
+              for col in primary:
+                  w=g.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+                  if label=='B02' and len(w)>=100:
+                      for j in draws:
+                          z=v[j];z=z[np.isfinite(z)]
+                          if len(z)>=100:bs.append(float(z.mean()))
+                  periods={b:{'n':int((w.block==b).sum()),'effect':mean(w.loc[w.block==b,col])} for b in blocks[1:]}
+                  emit('XS07_PRIMARY' if label=='B02' else 'XS07_SECONDARY',{'pool':label,'metric':col,'days':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods})
+          emit('XS07_COMPLETE',{'rows':len(d),'primary_tests':len(primary),'status':'historical reference-set diagnostic only; no promotion'})
+          PY
+          python -m py_compile xs07/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs07/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs07
+          path: xs07/
