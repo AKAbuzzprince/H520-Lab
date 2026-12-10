@@ -1,0 +1,145 @@
+name: H520-START01 frozen signal launch path
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: First passage and frozen signal characteristics
+        run: |
+          mkdir -p start01
+          cat > start01/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              v=np.asarray(v,float);v=v[np.isfinite(v)]
+              return float(v.mean()) if len(v) else None
+          emit('START01_PROTOCOL',{'scope':'frozen 8865 B02 / 1624 F60 historical mainboard signals, no ranking or model optimization, same next-open entry and costs. Path through signal+5, truncated original block boundary. Price-path diagnostic, not executable profit or stop backtest.','definition':'first touch net-price-equivalent +10% or -8% relative to adjusted entry open, 50bps each side; inspect daily adjusted open then high/low in chronological session order. If opening already crosses one barrier its first touch is known for that day; if both intraday barriers crossed and open inside, ambiguous. First-day touches observable but cannot sell that day under T+1. No-touch, entry blocked, incomplete path separate. Include complete OHLC paths even if final sell blocked; exclude corporate action bridge violations. Match CORE12 valid net endpoints exactly.','primary':'F60 minus rejected B02 same date, complete paths for every B02 candidate on compared date, both groups nonempty, launch-first probability and failure-first probability, 5000 circular60-session bootstrap Bonferroni2. Ambiguous kept in denominator, bounds separately. Raw frequencies and fixed historical blocks.','secondary':'F60 launch-first versus failure-first profiles on three previously used observable features: limit60 (attention), low_lift (repair of lows), allcompress (turnover compression). Report original units and within-full-B02 daily ranks, distributions by block, descriptive only, missingness explicit. No new parameters, no promotion. History already studied.'})
+          p=list(Path('input').rglob('events.csv'));assert len(p)==1
+          e=pd.read_csv(p[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          assert len(B)==8865 and len(F)==1624 and B['flag'].sum()==1624 and not B.duplicated(['date','code']).any()
+          assert set(zip(F.code,F.date))==set(zip(B.loc[B['flag']==1,'code'],B.loc[B['flag']==1,'date']))
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2')
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df()
+          dates=pd.to_datetime(cal.iloc[:,0]).dt.strftime('%Y-%m-%d').tolist();N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(B.date)<=set(ix)
+          B['event_id']=np.arange(len(B));B['end_date']=B.block.map({'2017-18':'2018-12-31','2019-20':'2020-12-31','2021-22':'2022-12-31','2023-24':'2024-12-31','2025-26':'2026-09-24'})
+          c.register('wanted',B[['event_id','code','date','end_date']])
+          q=c.execute("""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+            WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'
+          ), w AS (
+            SELECT w.event_id,w.code,d2.calendar_date trade_date,d2.k-d.k offset_day
+            FROM wanted w JOIN d ON d.calendar_date=CAST(w.date AS DATE)
+            JOIN d d2 ON d2.k BETWEEN d.k AND d.k+5 AND d2.calendar_date<=CAST(w.end_date AS DATE)
+          ), raw AS (
+            SELECT w.*,b.security_id,b.open op,b.close cl,b.high hi,b.low lo,b.preclose,b.tradestatus,b.isST
+            FROM w JOIN security_master s ON w.code=s.baostock_code AND w.trade_date>=s.list_date AND (s.delist_date IS NULL OR w.trade_date<=s.delist_date)
+            LEFT JOIN bars b ON b.security_id=s.security_id AND b.trade_date=w.trade_date
+          )
+          SELECT raw.*,coalesce(f.back_factor,1.0) fac FROM raw ASOF LEFT JOIN adj_factors f
+            ON raw.security_id=f.security_id AND raw.trade_date>=f.ex_date
+          ORDER BY event_id,offset_day
+          """).df();c.close()
+          assert not q.duplicated(['event_id','offset_day']).any()
+          cost=.995/1.005
+          rows=[]
+          for event_id,b in B.set_index('event_id').iterrows():
+              rows.append({'event_id':event_id,'path':'MISSING','first_day':np.nan,'path_net':np.nan,'mfe_net':np.nan,'mae_net':np.nan})
+          groups=q.groupby('event_id',sort=False)
+          for event_id,g in groups:
+              b=B.iloc[int(event_id)];row=rows[int(event_id)]
+              if b.status in ('entry_block','cap_block'):row['path']='ENTRY_BLOCK';continue
+              if len(g)!=6 or not np.array_equal(g.offset_day.to_numpy(),np.arange(6)):continue
+              op,cl,hi,lo,pre,fac,st,normal=[g[x].to_numpy(float) for x in ('op','cl','hi','lo','preclose','fac','isST','tradestatus')]
+              if not np.isfinite(np.r_[op,cl,hi,lo,pre,fac,st,normal]).all():continue
+              if np.any(np.r_[op,cl,hi,lo,pre,fac]<=0) or np.any(normal!=1) or np.any(hi<np.maximum(op,cl)) or np.any(lo>np.minimum(op,cl)):continue
+              if np.any(np.abs(pre[1:]*fac[1:]/(cl[:-1]*fac[:-1])-1)>.005):continue
+              upper=np.floor(pre[1]*1.10*100+.50000001)/100
+              cap=np.floor(cl[0]*1.10*100+.50000001)/100
+              if st[1]!=0 or op[1]>=upper-1e-8 or op[1]>cap+1e-8:row['path']='ENTRY_BLOCK';continue
+              entry=op[1]*fac[1]
+              po=op[1:]*fac[1:]/entry*cost-1
+              ph=hi[1:]*fac[1:]/entry*cost-1
+              pl=lo[1:]*fac[1:]/entry*cost-1
+              row.update(path='NO_TOUCH',path_net=float(cl[-1]*fac[-1]/entry*cost-1),mfe_net=float(ph.max()),mae_net=float(pl.min()))
+              for j in range(5):
+                  if po[j]>=.10:kind='LAUNCH'
+                  elif po[j]<=-.08:kind='FAIL'
+                  elif ph[j]>=.10 and pl[j]<=-.08:kind='AMBIG'
+                  elif ph[j]>=.10:kind='LAUNCH'
+                  elif pl[j]<=-.08:kind='FAIL'
+                  else:continue
+                  row.update(path=kind,first_day=j+1);break
+          B=B.merge(pd.DataFrame(rows),on='event_id',validate='one_to_one')
+          parity=B[B.net.notna()&B.path_net.notna()]
+          assert len(parity)>=.95*B.net.notna().sum()
+          err=float(np.max(np.abs(parity.net-parity.path_net)));assert err<1e-10
+          emit('START01_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'path_counts':B.path.value_counts().to_dict(),'valid_endpoint_parity':len(parity),'frozen_valid':int(B.net.notna().sum()),'max_net_error':err,'unmatched_frozen_valid':int((B.net.notna()&B.path_net.isna()).sum())})
+          valid=B.path.isin(['LAUNCH','FAIL','AMBIG','NO_TOUCH'])
+          for k in ['LAUNCH','FAIL','AMBIG','NO_TOUCH']:
+              B[k]=np.where(valid,(B.path==k).astype(float),np.nan)
+          features=['limit60','low_lift','allcompress']
+          for col in features:
+              B['r_'+col]=B.groupby('date')[col].rank(pct=True,method='average')
+          B.to_csv('start01/events.csv.gz',index=False,compression='gzip')
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          for block in ['ALL',*blocks]:
+              g=B if block=='ALL' else B[B.block==block]
+              for pool,w in [('B02',g),('F60',g[g['flag']==1]),('REJECT',g[g['flag']==0])]:
+                  z=w[w.path_net.notna()]
+                  emit('START01_PATH',{'block':block,'pool':pool,'events':len(w),'known_paths':len(z),'counts':w.path.value_counts().to_dict(),'launch':mean(z.LAUNCH),'failure':mean(z.FAIL),'ambiguous':mean(z.AMBIG),'launch_day1':int(((z.path=='LAUNCH')&(z.first_day==1)).sum()),'failure_day1':int(((z.path=='FAIL')&(z.first_day==1)).sum()),'launch_net':mean(z.loc[z.path=='LAUNCH','net']),'failure_net':mean(z.loc[z.path=='FAIL','net']),'launch_mfe':mean(z.loc[z.path=='LAUNCH','mfe_net'])})
+              for kind in ('LAUNCH','FAIL','NO_TOUCH'):
+                  z=g[(g['flag']==1)&(g.path==kind)]
+                  emit('START01_PROFILE',{'block':block,'path':kind,'events':len(z),'features':{col:{'n':int(z[col].notna().sum()),'mean':mean(z[col]),'median':float(z[col].median()) if z[col].notna().any() else None,'mean_daily_rank':mean(z['r_'+col])} for col in features}})
+          daily=[]
+          for date,g in B.groupby('date'):
+              # Hold composition fixed; no substitution after forward path eligibility.
+              if g['flag'].nunique()!=2 or not g.path_net.notna().all():continue
+              a=g[g['flag']==1];b=g[g['flag']==0]
+              row={'date':date,'block':g.block.iloc[0]}
+              for k in ('LAUNCH','FAIL','AMBIG'):
+                  row[k]=float(a[k].mean()-b[k].mean())
+              row['launch_lower']=row['LAUNCH']-float(b.AMBIG.mean())
+              row['launch_upper']=row['LAUNCH']+float(a.AMBIG.mean())
+              daily.append(row)
+          d=pd.DataFrame(daily);assert len(d)>0
+          d.to_csv('start01/day_contrasts.csv',index=False)
+          rng=np.random.default_rng(520710);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          for col in ('LAUNCH','FAIL'):
+              v=np.full(N,np.nan);v[[ix[t] for t in d.date]]=d[col];bs=[]
+              if len(d)>=100:
+                  for j in draws:
+                      z=v[j];z=z[np.isfinite(z)]
+                      if len(z)>=100:bs.append(float(z.mean()))
+              emit('START01_PRIMARY',{'metric':col,'days':len(d),'effect':mean(d[col]),'ci_adjusted':np.quantile(bs,[.025/2,1-.025/2]).tolist() if len(bs)>=2500 else None,'bootstrap_valid':len(bs),'periods':{b:{'days':int((d.block==b).sum()),'effect':mean(d.loc[d.block==b,col])} for b in blocks}})
+          emit('START01_BOUNDS',{'days':len(d),'launch_difference_worst':mean(d.launch_lower),'launch_difference_best':mean(d.launch_upper)})
+          emit('START01_COMPLETE',{'events':len(B),'primary_tests':2,'status':'historical launch-path diagnostic only; no promotion'})
+          PY
+          python -m py_compile start01/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start01
+          path: start01/
