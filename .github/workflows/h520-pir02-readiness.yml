@@ -1,0 +1,17 @@
+name: H520-PIR02 synthetic readiness
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-pir02-readiness.yml'
+      - 'scripts/h520_pir01_kernel.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Frozen feature arithmetic and embargo tests (no market data)
+        run: python -B scripts/h520_pir01_kernel.py
