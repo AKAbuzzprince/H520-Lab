@@ -1,0 +1,113 @@
+name: H520-LIQ01 frozen F60 liquidity ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-liq01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  liquidity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p liq01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'liq_day20={}\n'+marker)
+          marker='avol=rolling(vol,20); v5=rolling(vol,5)'
+          assert code.count(marker)==1
+          code=code.replace(marker,marker+'\n    liq_day20[si]=np.divide(vol,avol,out=np.full_like(vol,np.nan),where=np.isfinite(avol)&(avol>0))')
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('liq01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('liq01/results.jsonl','w')")
+          extra=r'''
+          # Independent post-F gate; never re-cool or recompute medians.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          frozen={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          frozen={k:v for k,v in frozen.items() if v}
+          assert len(frozen)==311 and sum(map(len,frozen.values()))==573
+          day20=np.array([liq_day20[int(si)][int(k)] for si,k in zip(S,I)],float)
+          features={'AMOUNT20':A[:,3],'DAYVOL20':day20,'VOL5_20':A[:,5]}
+          arms_liq={'BASE':None}
+          for name,levels in [('AMOUNT20',(1,2,3,5)),('DAYVOL20',(.5,.8,1.,1.2)),('VOL5_20',(1.,1.2,1.5))]:
+              for v in levels:
+                  arms_liq[f'{name}_GE_{v:g}']=(name,v)
+          for arm,spec in arms_liq.items():
+              if spec is None:continue
+              name,v=spec
+              conditional[arm]=conditional[F]
+              def gate(ids,name=name,v=v):
+                  ids=f60(ids)
+                  x=features[name][ids]
+                  return ids[np.isfinite(x)&(x>=v)]
+              audit_rules[arm]=gate
+          emit('LIQ_PROTOCOL',{'scope':'2025-01-02 to 2026-09-24 same development snapshot, no holdout','primary':'fixed notional 20000, 50bps per side, 1 seat, next open, signal+5 close, STOP8','sensitivity':'20bps; yearly account resets; no intraday data','stage':'post original F60; same cooled B02 universe and medians; preserve within-F ATR ranking; no post-open substitution','features':'20-day mean amount in CNY 1e8; signal-day volume / mean volume20 including signal day; mean volume5 / mean volume20 including signal day','arms':arms_liq,'original_events':573,'original_dates':311,'missing':'reject only in non-baseline gates','qualification':'exploratory only, no selection or promotion'})
+          def replay_liq(rank,beg,end,bps):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              try:return run('520',q,'LIQ01',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          summaries=[]
+          for period,beg,end in periods:
+              local=defaultdict(list)
+              for e in original_select(q,False,gg&(I>=beg)&(I<end)):
+                  local[int(I[e])].append(int(e))
+              for bps in (50,20):
+                  base=None
+                  for arm,spec in arms_liq.items():
+                      rank=F if spec is None else arm
+                      pools={k:conditional_pool(ids,rank) for k,ids in local.items()}
+                      base_pools={k:conditional_pool(ids,F) for k,ids in local.items()}
+                      assert all(set(pools[k])<=set(base_pools[k]) for k in pools)
+                      z=replay_liq(rank,beg,end,bps)
+                      if arm=='BASE':
+                          base=z
+                          if period=='FULL' and bps==50:assert abs(z['return']-1.5232678550344922)<1e-8
+                      trades=z['trades']; ret=np.array([t['ret'] for t in trades],float)
+                      d={'period':period,'bps':bps,'arm':arm,'return':z['return'],'mdd':z['mdd'],'delta_return':z['return']-base['return'],'delta_mdd':z['mdd']-base['mdd'],'buys':z['buys'],'sells':z['sells'],'orders':z['counters'].get('orders',0),'entry_block':z['counters'].get('entry_block',0),'exposure':z['avg_exposure'],'mean_trade':float(ret.mean()) if len(ret) else None,'median_trade':float(np.median(ret)) if len(ret) else None,'win':float((ret>0).mean()) if len(ret) else None,'tail10':int((ret>=.1).sum()),'loss8':int((ret<=-.08).sum()),'events':sum(map(len,pools.values())),'dates':sum(bool(v) for v in pools.values()),'base_events':sum(map(len,base_pools.values())),'base_dates':sum(bool(v) for v in base_pools.values()),'ledger_hash':z['ledger_hash']}
+                      if spec:
+                          name,v=spec
+                          ee=np.array([e for ids in base_pools.values() for e in ids],int)
+                          d['missing_feature']=int((~np.isfinite(features[name][ee])).sum())
+                      emit('LIQ_RESULT',d);summaries.append(d)
+                      if period=='FULL' and bps==50:
+                          pd.DataFrame(trades).to_csv(f'liq01/{arm}_trades.csv',index=False)
+          pd.DataFrame(summaries).to_csv('liq01/summary.csv',index=False)
+          emit('LIQ_COMPLETE',{'runs':len(summaries),'status':'development only, no changes to F60 or daily app','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'liq01','exec')
+          Path('liq01/experiment.py').write_text(final)
+          print('LIQ_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run liquidity ablation
+        run: python -u liq01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-liq01
+          path: liq01/
