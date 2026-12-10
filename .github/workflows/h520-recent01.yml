@@ -1,0 +1,175 @@
+name: H520-RECENT01 five and twenty day binary limit touch
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-recent01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p recent01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          clean=normal&~bridge&np.isfinite(hi)&np.isfinite(cl)&np.isfinite(upper)&(upper>0)
+          # Raw price exact rounded limit; exclude days trading ABOVE the proxy ceiling.
+          # With a complete prior60 normal window, IPO/no-limit days are rare but still a proxy limitation.
+          touched=clean&(np.abs(hi-upper)<=1e-8)
+          sealed=touched&(np.abs(cl-upper)<=1e-8)
+          broken=touched&~sealed
+          mm=np.full((len(dates),12),np.nan)
+          for k in np.flatnonzero(mask):
+              for col,w in enumerate((5,20,60)):
+                  if k<w or not clean[k-w:k].all():continue
+                  sl=slice(k-w,k)
+                  mm[k,col*4:col*4+4]=[touched[sl].any(),sealed[sl].any(),broken[sl].any(),np.sum(clean[sl]&(hi[sl]>upper[sl]+1e-8))]
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('recent01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('recent01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          C=original_select(q,False,ordinaryfull&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573 and len(C)==5832
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          # Nested windows: past 5 and 20, exclude signal day, 60 only prior comparator.
+          t5=m[:,0]==1;t20=m[:,4]==1;t60=m[:,8]==1
+          k5=np.isfinite(m[:,0]);k20=np.isfinite(m[:,4]);k60=np.isfinite(m[:,8])
+          assert not np.any(t5&k20&~t20) and not np.any(t20&k60&~t60)
+          older=k20&t20&~t5
+          none=k20&~t20
+          variants={'F60':(True,None,None),'F60_T5_PRIORITY':(True,None,t5),'F60_T20_PRIORITY':(True,None,t20),'F60_T60_PRIORITY':(True,None,t60),'F60_6_20_PRIORITY':(True,None,older),'F60_T5_FILTER':(True,t5,None),'F60_T20_FILTER':(True,t20,None),'B02_ATR':(False,None,None),'B02_T5_FILTER':(False,t5,None),'B02_T20_FILTER':(False,t20,None)}
+          base_conditional_pool=conditional_pool
+          base_sort_key=sort_key
+          for name in variants:
+              if name!=F:conditional[name]=('H',None,name)
+          def conditional_pool(candidates,r):
+              if r not in variants or r==F:return base_conditional_pool(candidates,r)
+              is_f,gate,priority=variants[r]
+              ids=base_conditional_pool(candidates,F) if is_f else list(candidates)
+              return [int(e) for e in ids if gate is None or gate[e]]
+          def sort_key(e,r):
+              if r not in variants or r==F:return base_sort_key(e,r)
+              _,_,p=variants[r]
+              return (-(int(p[e]) if p is not None else 0),-volatility[e],-A[e,2],-A[e,3],codes[int(S[e])])
+          emit('RECENT_PROTOCOL',{'primary':'binary raw daily high equals rounded mainboard limit in prior5 or prior20 trading sessions; excludes signal close; no count, seal, U requirement','recency':'disjoint recent 1-5 vs older-only 6-20 vs none20, known complete history; missing separate; within5 can have older hits','benchmark':'60 day priority from RECENT01, exact account parity required; no optimization of windows or weights','pools':'frozen F60 and B02 plus ordinary comparison','outcomes':'net next-open to signal+5 close 50bps each side, no STOP8 in event panel; account uses original STOP8, time exit and fixed nominal sizing','inference':'same-date contrasts, 20 session bootstrap, Bonferroni 5 comparisons x 3 pools per endpoint; ranking four alternatives correction; annual descriptive; no untouched holdout','limitations':'daily high proxy, no actual washout or signed order flow; 5-day gain already restricted <3%, short term touch may select sharp reversals mechanically; missing does not equal no touch'})
+          pools={'F60':Fids,'B02':B,'ORDINARY':C}
+          ee=np.unique(np.concatenate(list(pools.values())))
+          outcomes={int(e):panel_value(int(e),50,last) for e in ee}
+          def summary(v):
+              z=v.dropna(subset=['net'])
+              return {'events':len(v),'valid':len(z),'dates':int(z.k.nunique()),'net':float(z.net.mean()) if len(z) else None,'median':float(z.net.median()) if len(z) else None,'tail10':float((z.net>=.1).mean()) if len(z) else None,'loss8':float((z.net<=-.08).mean()) if len(z) else None,'status':v.status.value_counts().to_dict()}
+          for pool,ids in pools.items():
+              rows=[]
+              for e in ids:
+                  st0,net=outcomes[int(e)];k=int(I[e])
+                  row={'e':int(e),'k':k,'date':str(dates[k].date()),'year':int(dates[k].year),'code':codes[int(S[e])],'status':st0,'net':net,'atr':volatility[e],'turn20':A[e,2],'amount20':A[e,3],'g5':A[e,6],'room60':A[e,43]}
+                  for col,w in enumerate((5,20,60)):
+                      x,y,z,above=m[e,col*4:col*4+4]
+                      row[f'touch{w}']=x;row[f'seal{w}']=y;row[f'above{w}']=above
+                  row['recency']='MISSING' if not k20[e] else '1_5' if t5[e] else '6_20' if t20[e] else 'NONE20'
+                  rows.append(row)
+              df=pd.DataFrame(rows);df.to_csv(f'recent01/{pool}_events.csv',index=False)
+              for period in ('FULL',2025,2026):
+                  v=df if period=='FULL' else df[df.year==period]
+                  masks={'T5':v.touch5==1,'NO5':v.touch5==0,'T20':v.touch20==1,'NO20':v.touch20==0,'RECENT':v.recency=='1_5','OLDER':v.recency=='6_20','NONE':v.recency=='NONE20','MISSING':v.recency=='MISSING'}
+                  for label,mask in masks.items():
+                      u=v[mask]
+                      emit('RECENT_CELL',{'pool':pool,'period':str(period),'group':label,**summary(u),'median_atr':float(u.atr.median()) if len(u) else None,'median_g5':float(u.g5.median()) if len(u) else None})
+                  for label,high,low in [('T5_NO5','T5','NO5'),('T20_NO20','T20','NO20'),('RECENT_OLDER','RECENT','OLDER'),('RECENT_NONE','RECENT','NONE'),('OLDER_NONE','OLDER','NONE')]:
+                      pairs=[]
+                      for k,g in v.groupby('k'):
+                          x=g.loc[masks[high].loc[g.index]].dropna(subset=['net']);y=g.loc[masks[low].loc[g.index]].dropna(subset=['net'])
+                          if len(x) and len(y):pairs.append((int(k),float(x.net.mean()-y.net.mean()),float((x.net>=.1).mean()-(y.net>=.1).mean()),float((x.net<=-.08).mean()-(y.net<=-.08).mean())))
+                      emit('RECENT_PAIR',{'pool':pool,'period':str(period),'contrast':label,'dates':len(pairs),'effects':{n:stat([x[0] for x in pairs],[x[j] for x in pairs],15) for j,n in enumerate(('net','tail10','loss8'),1)}})
+          for name,(is_f,gate,priority) in variants.items():
+              parent=Fids if is_f else B
+              chosen=parent if gate is None else parent[gate[parent]]
+              from_pool=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,name)],int)
+              assert set(chosen)==set(from_pool)
+              emit('RECENT_POOL',{'arm':name,'events':len(chosen),'dates':int(len(np.unique(I[chosen]))),'parent_events':len(parent)})
+          pairs=[]
+          for k,ids in sorted(origin.items()):
+              base=base_conditional_pool(ids,F)
+              if not base:continue
+              old=sorted(base,key=lambda e:base_sort_key(e,'HIGH_ATR'))[0]
+              for name in ('F60_T5_PRIORITY','F60_T20_PRIORITY','F60_T60_PRIORITY','F60_6_20_PRIORITY'):
+                  new=sorted(base,key=lambda e:sort_key(e,name))[0]
+                  st0,r0=outcomes[int(old)];st1,r1=outcomes[int(new)]
+                  pairs.append({'arm':name,'k':int(k),'year':int(dates[k].year),'n':len(base),'changed':old!=new,'old':int(old),'new':int(new),'old_net':r0,'new_net':r1,'old_status':st0,'new_status':st1})
+          pd0=pd.DataFrame(pairs);pd0.to_csv('recent01/rank_pairs.csv',index=False)
+          for name,g in pd0.groupby('arm'):
+              for period in ('FULL',2025,2026):
+                  w=g if period=='FULL' else g[g.year==period]
+                  for label,v in [('ALL',w),('CHANGED',w[w.changed])]:
+                      z=v.dropna(subset=['old_net','new_net'])
+                      emit('RECENT_RANK',{'arm':name,'period':str(period),'sample':label,'dates':len(v),'changed':int(v.changed.sum()),'valid':len(z),'net':stat(z.k.tolist(),(z.new_net-z.old_net).tolist(),4)})
+          cases=[('FULL',first,last,50,'FIXED'),('FULL',first,last,20,'FIXED'),('2025',first,split-1,50,'FIXED'),('2026',split,last,50,'FIXED'),('FULL',first,last,50,'COMPOUND')]
+          results=[]
+          for period,beg,end,bps,mode in cases:
+              for name in variants:
+                  z=run31(name,mode,beg,end,bps)
+                  if period=='FULL' and bps==50 and mode=='FIXED' and name==F:
+                      assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+                      emit('RECENT_PARITY',{'hash':z['ledger_hash'],'closed':len(z['trades']),'return':z['return']})
+                  if period=='FULL' and bps==50 and mode=='FIXED' and name=='F60_T60_PRIORITY':
+                      assert abs(z['return']-1.6015401050344917)<1e-10 and len(z['trades'])==76
+                      emit('RECENT_TOUCH60_PARITY',{'return':z['return'],'closed':len(z['trades'])})
+                  tr=z['trades'];rr=np.array([x['ret'] for x in tr],float);pnl=np.array([x['pnl'] for x in tr],float)
+                  pos=pnl[pnl>0].sum()
+                  tailpnl=float(pnl[rr>=.1].sum())
+                  v={'arm':name,'period':period,'mode':mode,'bps':bps,**{k:z[k] for k in ('return','mdd','cagr252','sharpe0','final','buys','sells','open_positions','avg_exposure','avg_hold','trade_win','trade_payoff','fees','without_top_two_pnl_return','lagged_exposure_index_return','blocked_only_stress_return','ledger_hash','top_two','counters','annual')},'mean_trade':float(rr.mean()) if len(rr) else None,'median_trade':float(np.median(rr)) if len(rr) else None,'tail10':float((rr>=.1).mean()) if len(rr) else None,'loss8':float((rr<=-.08).mean()) if len(rr) else None,'tail10_count':int((rr>=.1).sum()),'tail10_positive_pnl_share':float(tailpnl/pos) if pos>0 else None,'calmar':float(z['cagr252']/abs(z['mdd'])) if z['mdd']<0 else None}
+                  emit('RECENT_RESULT',v)
+                  results.append({k:val for k,val in v.items() if k not in ('counters','annual','top_two')})
+                  stem=f'{period}_{mode}_{bps}_{name}'
+                  pd.DataFrame(tr).to_csv(f'recent01/{stem}_trades.csv',index=False)
+                  pd.DataFrame({'date':[str(dates[k].date()) for k in range(beg,end+1)],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'recent01/{stem}_nav.csv',index=False)
+                  with open(f'recent01/{stem}_ledger.json','w') as f:json.dump({'ledger':z['ledger'],'terminal':z['terminal'],'budget_log':z['budget_log']},f,default=str)
+          pd.DataFrame(results).to_csv('recent01/summary.csv',index=False)
+          emit('RECENT_COMPLETE',{'accounts':len(results),'status':'development account comparison only; no promotion','baseline':F})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'recent01','exec')
+          Path('recent01/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run recent limit-touch analysis and account comparison
+        run: python -u recent01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-recent01
+          path: recent01/
