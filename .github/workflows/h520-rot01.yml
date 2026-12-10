@@ -1,0 +1,148 @@
+name: H520-ROT01 F60 competition rotation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rot01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rotation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated replay from pinned RD36
+        run: |
+          mkdir -p rot01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          def once(old,new):
+              global code
+              assert code.count(old)==1,(old,code.count(old))
+              code=code.replace(old,new)
+          once('for si,code in enumerate(codes):','holding_amount20={}\nfor si,code in enumerate(codes):')
+          once('t=rolling(turn,20); a=rolling(amt,20)/1e8','t=rolling(turn,20); a=rolling(amt,20)/1e8\n    holding_amount20[si]=a.copy()')
+          once('cash=initial; positions={}; orders=[]; equity=initial; release_at=-1','cash=initial; positions={}; orders=[]; equity=initial; release_at=-1\n    rot_queue=None; rot_orders={}')
+          once("assert si in", "assert si in") if False else None
+          once("si=int(S[e]); i=int(I[e]); assert i+(mix_delays[seat_for[e]]+1 if mixed else (delay+1 if confirmation is None else 2))==k","si=int(S[e]); i=int(I[e]); is_rotation=e in rot_orders\n            if is_rotation:\n                assert rot_orders.pop(e)==k and k==i+2\n            else:assert i+(mix_delays[seat_for[e]]+1 if mixed else (delay+1 if confirmation is None else 2))==k")
+          once("'entry':k,'signal':i,'qty':q","'entry':k,'signal':(k-1 if is_rotation else i),'qty':q")
+          once("counters['buys']+=1","counters['buys']+=1\n            if is_rotation:counters['rotation_buys']+=1")
+          left=code.index('        # Current close only. Sale never funds orders at the same opening.')
+          right=code.index('        limit_slots=slots if slot_schedule',left)
+          code=code[:left]+textwrap.indent(textwrap.dedent('''
+          # Rotation decision at close; sell next open, then reserve the frozen candidate
+          # at next close, buying no earlier than the following open.
+          if rotation_spec is not None and rot_queue is None and len(positions)==1:
+              si,pos=next(iter(positions.items()))
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              day=k-pos['entry']+1
+              if 1<=day<=4 and not pos['pending'] and normal[k] and not bridge[k] and k+2<=end:
+                  estimated_cash=cash+pos['mark']-fee(pos['mark'],'sell',min_comm)
+                  viable=[]
+                  for e in candidates:
+                      sj=int(S[e])
+                      if sj==si:continue
+                      cap=math.floor(paths[sj][3][k]*1.10*100+.50000001)/100
+                      if quantity(min(estimated_cash,initial),cap,min_comm)>0:viable.append(e)
+                  if viable:
+                      counters['rotation_opportunity']+=1
+                      e=viable[0]
+                      va=holding_atr[si][k];vr=holding_room[si][k]
+                      na=volatility[e];nr=A[e,43]
+                      old_amount=holding_amount20[si][k];new_amount=A[e,3]
+                      weak=bool(np.isfinite(ma5[k]) and ac[k]<ma5[k])
+                      dom=bool(np.isfinite([va,vr,na,nr]).all() and na>va and nr<vr)
+                      recognized=bool(np.isfinite([old_amount,new_amount]).all() and new_amount>old_amount)
+                      mode,replace=rotation_spec
+                      hit={'ANY':True,'DOM':dom,'WEAK':weak,'WEAK_AMOUNT':weak and recognized}[mode]
+                      rotation_log.append({'k':int(k),'old':codes[si],'new':codes[int(S[e])],'day':int(day),'weak':weak,'dom':dom,'amount_up':recognized,'trigger':bool(hit)})
+                      if hit:
+                          pos['pending']='rotation'
+                          counters['rotation_triggers']+=1
+                          if replace:rot_queue=(int(e),k)
+          if rot_queue is not None:
+              e,trigger=rot_queue
+              if k>trigger:
+                  rot_queue=None
+                  if k==trigger+1 and not positions and k+1<=end:
+                      sj=int(S[e]);ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[sj]
+                      # No new B02/cooldown on the delayed entry; require normal close-known data.
+                      if normal[k] and not bridge[k] and np.isfinite(cl[k]):
+                          cap=math.floor(cl[k]*1.10*100+.50000001)/100
+                          budget=min(cash,initial)
+                          qrot=quantity(budget,cap,min_comm)
+                          if qrot>0:
+                              reserve=qrot*cap+fee(qrot*cap,'buy',min_comm)
+                              orders.append((e,qrot,cap,reserve));rot_orders[e]=k+1
+                              counters['rotation_orders']+=1;counters['orders']+=1
+                          else:counters['rotation_reject_cash']+=1
+                      else:counters['rotation_reject_data']+=1
+                  else:counters['rotation_reject_sale']+=1
+          ''').strip('\n')+'\n','        ')+code[right:]
+          once('free=max(0,limit_slots-len(positions));available=cash; order_budgets=[]','free=max(0,limit_slots-len(positions));available=cash-sum(o[3] for o in orders); order_budgets=[]')
+          # Clear a scheduled order marker even if entry is blocked, via pop at open.
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('rot01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('rot01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          f_pools={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(bool(v) for v in f_pools.values())==311 and sum(map(len,f_pools.values()))==573
+          rotation_spec=None
+          variants={'R0':None}
+          for mode in ('ANY','DOM','WEAK','WEAK_AMOUNT'):
+              for replacement in (False,True):
+                  variants[mode+('_REPLACE' if replacement else '_EXIT')]=(mode,replacement)
+          emit('ROT01_PROTOCOL',{'scope':'same development snapshot only; no promotion','variants':variants,'days':'holding days 1-4, close decisions','execution':'sell next open; EXIT waits for fresh F signal; REPLACE reserves original F candidate next close using actual cash, buys following open, holds 5 sessions from actual entry. If old sale blocked, delayed replacement canceled; no same-open funding. New candidate must have valid normal next-close data; no post-open replacement.','recognition':'20-day average turnover value only, not actual popularity; comparison requires old close below MA5','DOM':'new relative ATR strictly higher and ROOM60 strictly lower','costs':[20,50],'periods':['FULL','2025','2026'],'fixed_notional':20000,'limitations':'conservative delayed rotation; no intraday or independent data; yearly reset uses original boundary cooldown'})
+          rows=[]
+          for period,beg,end in periods:
+              for bps in (50,20):
+                  base=None
+                  for arm,spec in variants.items():
+                      rotation_spec=spec
+                      initial=20000.;cost_floor=bps/10000
+                      budget_policy=lambda k,eq,cap:cap
+                      z=run('520',q,'ROT01',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+                      if arm=='R0':
+                          base=z
+                          if period=='FULL' and bps==50:assert abs(z['return']-1.5232678550344922)<1e-8
+                      cc=z['counters']; ret=np.asarray([t['ret'] for t in z['trades']])
+                      d={'period':period,'bps':bps,'arm':arm,'return':z['return'],'mdd':z['mdd'],'delta_return':z['return']-base['return'],'delta_mdd':z['mdd']-base['mdd'],'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'fees':z['fees'],'opportunities':cc.get('rotation_opportunity',0),'triggers':cc.get('rotation_triggers',0),'rotation_orders':cc.get('rotation_orders',0),'rotation_buys':cc.get('rotation_buys',0),'rotation_sales':sum(t['reason']=='rotation' for t in z['trades']),'tail10':int((ret>=.1).sum()),'loss8':int((ret<=-.08).sum()),'ledger_hash':z['ledger_hash']}
+                      emit('ROT01_RESULT',d);rows.append(d)
+                      if period=='FULL' and bps==50:
+                          pd.DataFrame(z['trades']).to_csv(f'rot01/{arm}_trades.csv',index=False)
+                          pd.DataFrame(z['rotation_log']).to_csv(f'rot01/{arm}_decisions.csv',index=False)
+                          pd.DataFrame(z['ledger']).to_csv(f'rot01/{arm}_ledger.csv',index=False)
+          pd.DataFrame(rows).to_csv('rot01/summary.csv',index=False)
+          emit('ROT01_COMPLETE',{'runs':len(rows),'status':'development only; no production strategy change'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'rot01','exec')
+          Path('rot01/experiment.py').write_text(final)
+          print('ROT01_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run rotation replay
+        run: python -u rot01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rot01
+          path: rot01/
