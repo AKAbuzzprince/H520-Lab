@@ -1,0 +1,151 @@
+name: H520-RSI05 constrained account comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rsi05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi04
+          run-id: 48607647112
+          github-token: ${{ github.token }}
+          path: rsi04_reference
+      - name: Prepare isolated account replay
+        run: |
+          mkdir -p rsi05
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          def replace_once(old,new):
+              global code
+              assert code.count(old)==1,old
+              code=code.replace(old,new)
+          replace_once('for si,code in enumerate(codes):', '''rsi_by_si={}
+          def rsi60_exact(ac):
+              delta=np.diff(ac)
+              gain=np.maximum(delta,0);loss=np.maximum(-delta,0)
+              z=np.full((6,len(ac)),np.nan)
+              if len(delta)<60:return z
+              G=np.lib.stride_tricks.sliding_window_view(gain,60)
+              L=np.lib.stride_tricks.sliding_window_view(loss,60)
+              a=np.ascontiguousarray(G[:,:14]).mean(axis=1)
+              b=np.ascontiguousarray(L[:,:14]).mean(axis=1)
+              for j in range(14,60):
+                  a=(13*a+G[:,j])/14;b=(13*b+L[:,j])/14
+                  if j>=54:
+                      den=a+b
+                      v=np.divide(100*a,den,out=np.full_like(a,50.),where=den>0)
+                      v[~np.isfinite(den)]=np.nan
+                      z[59-j,60:]=v
+              return z
+          for si,code in enumerate(codes):''')
+          replace_once('    for i in np.flatnonzero(mask):', '''    # Extend feature rows only; original masks and original account engine untouched.
+              rsi_a=np.zeros(len(dates),bool);rsi_b=rsi_a.copy()
+              if mainboard[si]:
+                  z=rsi60_exact(ac)
+                  clean=normal&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+                  rsi_elig=window&(rolling(clean.astype(float),61)==1)&np.isfinite(z).all(axis=0)
+                  liquid=(t>=4)&(vr520>=.8)
+                  rsi_a=rsi_elig&liquid&(z[1]<30)&(z[0]>=30)
+                  rsi_b=rsi_elig&liquid&(np.min(z[1:],axis=0)<30)&(z[0]>z[1])
+              rsi_by_si[si]=(rsi_a,rsi_b)
+              mask|=rsi_a|rsi_b
+              for i in np.flatnonzero(mask):'''.replace('\n  ','\n'))
+          replace_once("os.makedirs('rd36',exist_ok=True)","os.makedirs('rsi05',exist_ok=True)")
+          replace_once("open('rd36/results.jsonl','w')","open('rsi05/results.jsonl','w')")
+          extra=r'''
+          # RSI05: retain original F60 and match RSI04 standalone active candidate calendars.
+          from pathlib import Path
+          rsi_masks={name:np.asarray([rsi_by_si[int(si)][j][int(k)] for si,k in zip(S,I)],bool)
+                     for j,name in enumerate(('A_ACTIVE','B_ACTIVE'))}
+          assert all(np.isfinite(volatility[m]).all() for m in rsi_masks.values())
+          p=list(Path('rsi04_reference').rglob('daily.csv'));assert len(p)==1
+          daily=pd.read_csv(p[0])
+          for name,m in rsi_masks.items():
+              sel=cooldown(m&(I>=first)&(I<last))
+              expected=daily[(daily.arm==name)&(daily.date>='2025-01-01')]
+              actual=pd.Series(I[sel]).value_counts().sort_index()
+              got={str(dates[int(k)].date()):int(n) for k,n in actual.items()}
+              ref=dict(zip(expected.date,expected.events.astype(int)))
+              assert got==ref,(name,len(sel),sum(ref.values()),[(k,got.get(k),ref.get(k)) for k in sorted(set(got)|set(ref)) if got.get(k)!=ref.get(k)][:15])
+              emit('RSI05_POOL_QA',{'arm':name,'events':len(sel),'dates':len(got),'daily_count_exact':True})
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          fp={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(map(len,fp.values()))==573 and sum(bool(x) for x in fp.values())==311
+          specs={'B02_TURN':(None,'turn'),'B02_ATR':(None,'HIGH_ATR'),'F60':(None,F),
+                 'A_ATR':('A_ACTIVE','HIGH_ATR'),'B_ATR':('B_ACTIVE','HIGH_ATR'),
+                 'A_FSTYLE':('A_ACTIVE',F),'B_FSTYLE':('B_ACTIVE',F)}
+          emit('RSI05_PROTOCOL',{'scope':'2025-01-02 to 2026-09-24 development only; original pinned RD36 engine and RSI04 candidate definitions','arms':specs,'selection':'RSI independent cooldown before any structural gate, no MA condition; F-style top turnover half then ROOM60 strictly below within-half median, require at least 2 valid room observations; same ATR descending, turnover/amount/code ties. No threshold optimization.','execution':'same single-slot 20k account, 100-share lot, close-known rank and size, next-open, STOP8, signal+5 close, no same-open sale funding, no rotation. Fixed notional primary at 50bps side, 20bps sensitivity, compound full-period sensitivity, yearly resets. Minimum commissions and fee floor identical.','limitations':'historical price proxy, no real fills; periods already explored; candidate count parity is daily aggregate, not identity proof against RSI04. No promotion or prospective rule modification.'})
+          def replay05(arm,mode,beg,end,bps):
+              global select,initial,cost_floor,budget_policy
+              src,rank=specs[arm]
+              group=gg if src is None else rsi_masks[src]
+              select=original_select if src is None else (lambda p,strict=False,group=None:cooldown(group))
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('RSI05',q,'RSI05',group,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+                  sel=select(q,False,group&(I>=beg)&(I<end))
+                  byday=defaultdict(list)
+                  for e in sel:byday[int(I[e])].append(int(e))
+                  admitted=[conditional_pool(ids,rank) for ids in byday.values()]
+                  return z,len(sel),sum(map(len,admitted)),sum(bool(x) for x in admitted)
+              finally:
+                  select=original_select;initial=20000.;cost_floor=0.;budget_policy=None
+          rows05=[]
+          for period,beg,end in periods:
+              for mode in (('FIXED','COMPOUND') if period=='FULL' else ('FIXED',)):
+                  for bps in (50,20):
+                      for arm in specs:
+                          z,n,admitted,nd=replay05(arm,mode,beg,end,bps)
+                          if period=='FULL' and arm=='F60':
+                              known={('FIXED',50):1.5232678550344922,('FIXED',20):1.9174369802255526,('COMPOUND',50):2.3077099527422056}
+                              if (mode,bps) in known:assert abs(z['return']-known[(mode,bps)])<1e-8
+                              if mode=='FIXED' and bps==50:assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+                              if mode=='FIXED' and bps==20:assert z['ledger_hash']=='91a4baffe3a45d88cda82f8f184167b6f34725c0243c1d417508b274ba80485f'
+                          ret=np.array([t['ret'] for t in z['trades']],float)
+                          row={'arm':arm,'period':period,'mode':mode,'bps':bps,'signals':n,'admitted':admitted,'admitted_dates':nd,'return':z['return'],'mdd':z['mdd'],'cagr252':z['cagr252'],'calmar':z['cagr252']/abs(z['mdd']) if z['mdd']<0 else None,'buys':z['buys'],'sells':z['sells'],'open_positions':z['open_positions'],'win':z['trade_win'],'payoff':z['trade_payoff'],'mean_trade':float(ret.mean()) if len(ret) else None,'exposure':z['avg_exposure'],'fees':z['fees'],'top2_removed_pnl_return':z['without_top_two_pnl_return'],'tail10':int((ret>=.10).sum()),'loss8':int((ret<=-.08).sum()),'stress_return':z['stress_return'],'index_proxy':z['lagged_exposure_index_return'],'ledger_hash':z['ledger_hash'],'counters':z['counters']}
+                          emit('RSI05_ACCOUNT',row);rows05.append(row)
+          pd.DataFrame(rows05).to_json('rsi05/summary.json',orient='records')
+          emit('RSI05_COMPLETE',{'accounts':len(rows05),'baseline_ledger_parity':True,'status':'development comparator only, no strategy change'})
+          out.close()
+          '''
+          # Indentation of injected loop body must be identical to the parent loop.
+          code+=textwrap.dedent(extra)
+          compile(code,'rsi05_embedded','exec')
+          Path('rsi05/experiment.py').write_text(code)
+          print('RSI05_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay frozen account engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u rsi05/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rsi05
+          path: rsi05/
