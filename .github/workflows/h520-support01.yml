@@ -86,6 +86,8 @@ jobs:
                   base=window&normal&(roll(tradable.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)&(g5>0)&(g5<3)&(ac>ma5)&(t>=4)&(a>=0)&(vr>=.8)&(g20<100000)
                   clean=normal&~bridge&np.isfinite(ac/lag(ac,1)-1)&np.isfinite(turn)&(turn>0)
                   hit=clean&(cl>=upper-1e-8)
+                  touchclean=normal&~bridge&np.isfinite(hi)&np.isfinite(cl)&np.isfinite(upper)&(upper>0)
+                  touched=touchclean&(np.abs(hi-upper)<=1e-8)
                   audit['normal_days']+=int(normal.sum());audit['bridge_days']+=int(bridge.sum())
                   for group,mask in [('B02',base&(ma5<ma20)),('ORDINARY',base&(ma5>=ma20))]:
                       last=-10000
@@ -108,17 +110,21 @@ jobs:
                                   comp=M/E;rec=L/M
                                   shape=('U' if rec>=1 else 'DOWN') if comp<1 else ('UP' if rec>=1 else 'INVERTED_U')
                           ta=retention=trough=pressure=seal=cap=np.nan
-                          if k>=20 and clean[k-20:k+1].all():
-                              hits20=np.flatnonzero(np.abs(hi[k-20:k]-upper[k-20:k])<=1e-8)+k-20
+                          # RECENT01 parity: identify touch independently of the support feature quality gate.
+                          if k>=20 and touchclean[k-20:k].all():
+                              hits20=np.flatnonzero(touched[k-20:k])+k-20
                               ta=k-int(hits20[-1]) if len(hits20) else 21
                               if len(hits20):
                                   j=int(hits20[-1]);anchor=hi[j]*fac[j]
-                                  retention=ac[k]/anchor-1
-                                  trough=min(0.,float(np.min(lo[j+1:k+1]*fac[j+1:k+1]/anchor-1)))
-                                  rr=rr0[j+1:k+1];tt=turn[j+1:k+1]
-                                  pressure=float(np.sum(tt[rr<0])/(len(tt)*turn[j]))
                                   seal=float(abs(cl[j]-upper[j])<=1e-8)
-                                  cap=cl[k]*vol[k]*100/turn[k]/1e8
+                                  if touchclean[j:k+1].all() and np.isfinite(anchor) and anchor>0:
+                                      retention=ac[k]/anchor-1
+                                      trough=min(0.,float(np.min(lo[j+1:k+1]*fac[j+1:k+1]/anchor-1)))
+                                  rr=rr0[j+1:k+1];tt=turn[j+1:k+1]
+                                  if np.isfinite(turn[j]) and turn[j]>0 and clean[j+1:k+1].all() and np.isfinite(rr).all() and np.isfinite(tt).all():
+                                      pressure=float(np.sum(tt[rr<0])/(len(tt)*turn[j]))
+                                  if np.isfinite(turn[k]) and turn[k]>0:
+                                      cap=cl[k]*vol[k]*100/turn[k]/1e8
                           rows.append({'group':group,'code':code,'k':int(k),'date':str(dates[k].date()),'year':int(dates[k].year),'turn20':t[k],'atr':atr[k],'room60':room[k],'amount20':a[k],'net':net,'status':st0,'limit60':count,'age':age,'compression':comp,'recovery':rec,'shape':shape,'ta':ta,'retention':retention,'trough':trough,'pressure':pressure,'seal':seal,'cap':cap,'g5':g5[k],'g20':g20[k]})
               d=pd.DataFrame(rows);B=d[d.group=='B02'].copy();C=d[d.group=='ORDINARY'].copy()
               f=[]
@@ -144,6 +150,7 @@ jobs:
           for p,d in dev.items():
               expected_touch={'B02':(396,1109),'F60':(111,314),'ORDINARY':(1449,3690)}[p]
               actual=(int(d.ta.between(1,5).sum()),int(d.ta.between(1,20).sum()))
+              emit('SUPPORT_TOUCH_PARITY',{'pool':p,'expected':expected_touch,'actual':actual,'feature_missing':{z:int(d.loc[d.ta.between(1,20),z].isna().sum()) for z in ('retention','trough','pressure','cap')}})
               assert actual==expected_touch,(p,actual)
           ext=engine('2022-09-01','2023-01-01','2024-12-31','EARLIER')
           for p,d in ext.items():
