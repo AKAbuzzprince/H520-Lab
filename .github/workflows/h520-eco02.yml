@@ -1,0 +1,222 @@
+name: H520-ECO02 weak-sector rotation transmission
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-eco02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ecology:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: state
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: Measure industry rotation and conditional F60 association
+        run: |
+          mkdir -p eco02
+          cat > eco02/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(tag,obj):print(tag,json.dumps(obj,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          emit('ECO02_PROTOCOL',{'scope':'historical mechanism diagnostic 2017-2026 through Sep24; no new trading rule, no quant-causality claim. Same PIT industry SQL, eligible mainboard and rotation definition as ECO01. Verify reconstructed market-state parity against saved ECO01R daily values.','sector':'prior15 sector log return from t-19 to t-5, weak=bottom quartile of valid cross-section; repair=last5 return rank >= median. At least15 industries and common rank coverage. Next5 close-close industry return and rank (not stock next-open endpoint). Forward top quartile transition and change in mean daily share of market amount (not net inflow). Contrast weak vs other sector within day, high vs low rotation via lagged median; compare both groups on complete forward return/share only, report attrition.','stock':'frozen B02/F60 from CORE12; join known signal-day sector rank, report missing; F60 membership parity. Daily weak-sector enrichment F60 vs rejected B02 all classified, and within weak sector candidates F60-minus-rejected mean net/industry excess complete endpoints; high minus low rotation. Repair subgroups descriptive.','inference':'6 primary: high-low of within-day weak-minus-other future top-quartile rate, next5 return, share change; mean weak enrichment; high-low weak-stock net and industry-excess contrast. 5000 circular60-session blocks, Bonferroni6; min20 valid days per group, no threshold search. Sector transition needs future completeness, not deployable. Rankings sector including stock; no causal or independent validation.'})
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          cal=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2015-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          q="""
+          WITH d AS (
+             SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+             WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2015-01-01' AND DATE '2026-09-24'
+          ), scope AS (
+             SELECT security_id,list_date,delist_date FROM security_master
+             WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2015-01-01')
+             AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          ), b AS (
+             SELECT b.security_id,b.trade_date,d.k,b.close,b.preclose,b.amount,b.tradestatus,b.isST
+             FROM bars b JOIN scope s USING(security_id) JOIN d ON d.calendar_date=b.trade_date
+             WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+          ), x AS (
+             SELECT b.*,coalesce(f.back_factor,1.) fac,b.close*coalesce(f.back_factor,1.) ac
+             FROM b ASOF LEFT JOIN adj_factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+          ), y AS (
+             SELECT x.*,ind.industry FROM x ASOF LEFT JOIN industry ind ON x.security_id=ind.security_id AND x.trade_date>ind.snap_date
+          ), z AS (
+             SELECT *,CASE WHEN k-lag(k) OVER w=1 AND tradestatus=1 AND lag(tradestatus) OVER w=1
+               AND isST=0 AND lag(isST) OVER w=0 AND ac>0 AND lag(ac) OVER w>0 AND preclose>0
+               AND abs(preclose*fac/lag(ac) OVER w-1)<=.005 THEN ln(ac/lag(ac) OVER w) END r
+             FROM y WINDOW w AS(PARTITION BY security_id ORDER BY k)
+          )
+          SELECT trade_date,industry,count(*) FILTER(WHERE tradestatus=1 AND isST=0 AND amount>0) n,
+            count(r) FILTER(WHERE tradestatus=1 AND isST=0 AND amount>0) nr,
+            sum(r) FILTER(WHERE tradestatus=1 AND isST=0 AND amount>0) sr,
+            count(*) FILTER(WHERE r>0 AND tradestatus=1 AND isST=0 AND amount>0) up,
+            sum(amount) FILTER(WHERE tradestatus=1 AND isST=0 AND amount>0) amount
+          FROM z GROUP BY 1,2 ORDER BY 1,2
+          """
+          s=c.execute(q).df();c.close()
+          assert not s.duplicated(['trade_date','industry']).any()
+          daily=s.groupby('trade_date')[['n','nr','sr','up','amount']].sum().reindex(cal)
+          known=s[s.industry.notna()].groupby('trade_date').n.sum().reindex(cal)
+          daily['industry_coverage']=known/daily.n
+          daily['mret']=daily.sr/daily.nr;daily['breadth']=daily.up/daily.nr
+          good=s[s.industry.notna()&(s.nr>=10)&(s.nr>=.8*s.n)].copy()
+          good['ret']=good.sr/good.nr
+          wide=good.pivot(index='trade_date',columns='industry',values='ret').reindex(cal)
+          r5=wide.rolling(5,min_periods=5).sum()
+          prev=r5.shift(5)
+          vals=[]
+          for k in range(len(cal)):
+              a=r5.iloc[k];b=prev.iloc[k];shared=a.notna()&b.notna();union=a.notna()|b.notna();n=int(shared.sum());u=int(union.sum())
+              rot=rep=np.nan
+              if n>=15 and n>=.8*u:
+                  aa=a[shared];bb=b[shared];rho=aa.rank().corr(bb.rank())
+                  if np.isfinite(rho):rot=1-float(rho)
+                  m=max(1,int(np.ceil(n/4)))
+                  topa=set(aa.sort_values(ascending=False,kind='mergesort').index[:m]);topb=set(bb.sort_values(ascending=False,kind='mergesort').index[:m])
+                  rep=1-len(topa&topb)/m
+              vals.append((n,u,rot,rep))
+          daily[['common_sectors','union_sectors','rot_raw','replace_raw']]=pd.DataFrame(vals,index=cal)
+          amounts=s[s.industry.notna()&(s.amount>0)].copy()
+          def hhi(g):
+              v=g.amount.to_numpy(float);n=len(v)
+              if n<15:return pd.Series({'hhi':np.nan,'hhi_norm':np.nan,'top3':np.nan})
+              p=v/v.sum();h=float((p*p).sum())
+              return pd.Series({'hhi':h,'hhi_norm':(h-1/n)/(1-1/n),'top3':float(np.sort(p)[-3:].sum())})
+          hh=pd.DataFrame([{'trade_date':k,**hhi(g).to_dict()} for k,g in amounts.groupby('trade_date')]).set_index('trade_date')
+          daily=daily.join(hh)
+          daily.loc[daily.industry_coverage<.9,['rot_raw','replace_raw','hhi_norm','hhi','top3']]=np.nan
+          daily['rotation']=daily.rot_raw.rolling(20,min_periods=15).mean()
+          daily['replacement']=daily.replace_raw.rolling(20,min_periods=15).mean()
+          daily['concentration']=daily.hhi_norm.rolling(20,min_periods=15).mean()
+          daily['rot_ref']=daily.rotation.shift(1).rolling(252,min_periods=126).median()
+          daily['conc_ref']=daily.concentration.shift(1).rolling(252,min_periods=126).median()
+          daily['rot_high']=np.where(daily.rotation.notna()&daily.rot_ref.notna(),(daily.rotation>daily.rot_ref).astype(float),np.nan)
+          daily['conc_high']=np.where(daily.concentration.notna()&daily.conc_ref.notna(),(daily.concentration>daily.conc_ref).astype(float),np.nan)
+          daily['market20']=daily.mret.rolling(20,min_periods=20).sum()
+          daily['vol20']=daily.mret.rolling(20,min_periods=20).std()
+          daily['amount_rel']=np.log(daily.amount/daily.amount.shift(1).rolling(252,min_periods=126).median())
+          daily['breadth20']=daily.breadth.rolling(20,min_periods=20).mean()
+          daily['date']=daily.index.strftime('%Y-%m-%d')
+          daily['year']=daily.index.year
+          daily.to_csv('eco02/market_states.csv',index=False)
+          def mean(v):return float(v.mean()) if v.notna().any() else None
+          hist=daily[daily.year>=2017]
+          for year,g in hist.groupby('year'):
+              emit('ECO01_YEAR',{'year':int(year),'days':len(g),'rotation_days':int(g.rotation.notna().sum()),**{n:mean(g[n]) for n in ('rotation','replacement','concentration','hhi','top3','industry_coverage','common_sectors','rot_high','conc_high','market20','vol20','amount_rel')}})
+          # Load original ecological indicators and verify exact reconstruction.
+          stp=list(Path('state').rglob('market_states.csv'));assert len(stp)==1
+          old=pd.read_csv(stp[0]);assert old.date.is_unique
+          qa=daily.reset_index(drop=True).merge(old[['date','rotation','concentration','rot_high','conc_high']],on='date',suffixes=('_new','_old'),validate='one_to_one')
+          assert len(qa)==len(daily)==len(old)
+          for n in ('rotation','concentration','rot_high','conc_high'):
+              assert np.allclose(qa[n+'_new'],qa[n+'_old'],equal_nan=True,atol=1e-10,rtol=0),n
+          emit('ECO02_STATE_PARITY',{'days':len(qa)})
+          # Relative ranks use only sector returns available through the signal close.
+          pre15=wide.rolling(15,min_periods=15).sum().shift(5)
+          recent5=wide.rolling(5,min_periods=5).sum()
+          future5=wide.rolling(5,min_periods=5).sum().shift(-5)
+          share=amounts.pivot(index='trade_date',columns='industry',values='amount').reindex(index=cal,columns=wide.columns).div(daily.amount,axis=0)
+          share_delta=share.rolling(5,min_periods=5).mean().shift(-5)-share.rolling(5,min_periods=5).mean()
+          p=pre15.rank(axis=1,pct=True);r=recent5.rank(axis=1,pct=True);f=future5.rank(axis=1,pct=True)
+          p.loc[pre15.notna().sum(axis=1)<15]=np.nan
+          r.loc[recent5.notna().sum(axis=1)<15]=np.nan
+          f.loc[future5.notna().sum(axis=1)<15]=np.nan
+          # Use a signal-known rank and retain only clearly observed outcomes in endpoint diagnostics.
+          def long(x,n):return x.rename_axis(index='trade_date',columns='sector').stack().rename(n)
+          sectors=pd.concat([long(p,'prior_rank'),long(r,'repair_rank'),long(f,'future_rank'),long(future5,'future_ret'),long(share_delta,'share_delta')],axis=1).reset_index()
+          sectors['date']=sectors.trade_date.dt.strftime('%Y-%m-%d');sectors=sectors[sectors.date>='2017-01-01'].copy()
+          sectors['weak']=np.where(sectors.prior_rank.notna(),(sectors.prior_rank<=.25).astype(float),np.nan)
+          sectors['repair']=np.where(sectors.repair_rank.notna(),(sectors.repair_rank>=.5).astype(float),np.nan)
+          sectors['top_future']=np.where(sectors.future_rank.notna(),(sectors.future_rank>.75).astype(float),np.nan)
+          sectors=sectors.merge(daily[['date','rot_high','conc_high']],on='date',validate='many_to_one')
+          assert not sectors.duplicated(['date','sector']).any()
+          sectors.to_csv('eco02/sector_panel.csv.gz',index=False,compression='gzip')
+          drows=[]
+          for date,g in sectors.groupby('date'):
+              known=g[g.weak.notna()]
+              z=known.dropna(subset=['future_rank','future_ret','share_delta'])
+              a=z[z.weak==1];b=z[z.weak==0]
+              if len(z)<15 or len(z)<.8*len(known) or min(len(a),len(b))<3:continue
+              row={'date':date,'weak_n':len(a),'other_n':len(b),'known_n':len(known)}
+              for n in ('top_future','future_ret','share_delta'):
+                  row[n]=float(a[n].mean()-b[n].mean());row['weak_'+n]=float(a[n].mean());row['other_'+n]=float(b[n].mean())
+              drows.append(row)
+          sd=pd.DataFrame(drows).merge(daily[['date','rot_high','conc_high','year']],on='date',validate='one_to_one')
+          sd.to_csv('eco02/sector_day_contrasts.csv',index=False)
+          for (year,h),g in sd.dropna(subset=['rot_high']).groupby(['year','rot_high']):
+              emit('ECO02_SECTOR_YEAR',{'year':int(year),'rot_high':int(h),'days':len(g),**{n:mean(g[n]) for n in ('top_future','weak_top_future','other_top_future','future_ret','share_delta')}})
+          paths=list(Path('prior').rglob('events.csv'));assert len(paths)==1
+          e=pd.read_csv(paths[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          for block,(n,m) in expected.items():assert (int((B.block==block).sum()),int((F.block==block).sum()))==(n,m)
+          assert not B.duplicated(['block','code','date']).any()
+          B=B.merge(F[['block','code','date']].assign(f60check=1),on=['block','code','date'],how='left',validate='one_to_one')
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          B=B.merge(sectors[['date','sector','prior_rank','repair_rank','weak','repair','top_future','future_ret','share_delta','rot_high','conc_high']].rename(columns={'repair':'sector_repair'}),on=['date','sector'],how='left',validate='many_to_one')
+          assert len(B)==8865
+          emit('ECO02_STOCK_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'classified_B02':int(B.weak.notna().sum()),'classified_F60':int(B.loc[B['flag']==1,'weak'].notna().sum()),'repair_classified':int(B.sector_repair.notna().sum())})
+          B.to_csv('eco02/stock_events.csv.gz',index=False,compression='gzip')
+          st=[]
+          for date,g in B.groupby('date'):
+              a=g[g['flag']==1];b=g[g['flag']==0]
+              if min(len(a),len(b))==0:continue
+              row={'date':date}
+              # No outcome filtering for enrichment; require all candidates classified.
+              row['weak_enrich']=float(a.weak.mean()-b.weak.mean()) if g.weak.notna().all() else np.nan
+              for label,w in [('weak',g[g.weak==1]),('other',g[g.weak==0]),('weak_repair',g[(g.weak==1)&(g.sector_repair==1)]),('weak_no_repair',g[(g.weak==1)&(g.sector_repair==0)])]:
+                  on=w[w['flag']==1];off=w[w['flag']==0]
+                  for n in ('net','iexc','mexc'):
+                      row[label+'_'+n]=float(on[n].mean()-off[n].mean()) if len(on) and len(off) and g.weak.notna().all() and on[n].notna().all() and off[n].notna().all() else np.nan
+              st.append(row)
+          stock=pd.DataFrame(st).merge(daily[['date','rot_high','conc_high','year']],on='date',validate='one_to_one')
+          stock.to_csv('eco02/stock_day_contrasts.csv',index=False)
+          for h,g in stock.dropna(subset=['rot_high']).groupby('rot_high'):
+              cols=['weak_enrich','weak_net','weak_iexc','other_net','other_iexc','weak_repair_net','weak_no_repair_net']
+              emit('ECO02_STOCK_STATE',{'rot_high':int(h),'metrics':{n:{'n':int(g[n].notna().sum()),'mean':mean(g[n])} for n in cols}})
+          for h,g in B.dropna(subset=['weak','sector_repair','rot_high']).groupby(['flag','weak','sector_repair','rot_high']):
+              emit('ECO02_STOCK_RAW',{'flag':int(h[0]),'weak':int(h[1]),'repair':int(h[2]),'rot_high':int(h[3]),'events':len(g),'valid':int(g.net.notna().sum()),'net':mean(g.net),'iexc':mean(g.iexc),'day_net':mean(g.groupby('date').net.mean())})
+          dates=hist.date.tolist();ix={t:i for i,t in enumerate(dates)};N=len(dates)
+          rng=np.random.default_rng(52002);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          def test(frame,col,mode):
+              w=frame.dropna(subset=[col]+(['rot_high'] if mode=='HIGH_LOW' else []))
+              v=np.full(N,np.nan);h=np.full(N,np.nan);ii=[ix[t] for t in w.date];v[ii]=w[col];h[ii]=w.rot_high
+              def effect(v,h):
+                  if mode=='MEAN':
+                      z=v[np.isfinite(v)];return float(z.mean()) if len(z)>=20 else None
+                  a=v[(h==1)&np.isfinite(v)];b=v[(h==0)&np.isfinite(v)]
+                  return float(a.mean()-b.mean()) if min(len(a),len(b))>=20 else None
+              point=effect(v,h);bs=[]
+              if point is not None:
+                  for j in draws:
+                      x=effect(v[j],h[j])
+                      if x is not None:bs.append(x)
+              emit('ECO02_PRIMARY',{'metric':col,'test':mode,'n':len(w),'high_n':int((w.rot_high==1).sum()),'low_n':int((w.rot_high==0).sum()),'effect':point,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None})
+          for n in ('top_future','future_ret','share_delta'):test(sd,n,'HIGH_LOW')
+          test(stock,'weak_enrich','MEAN')
+          for n in ('weak_net','weak_iexc'):test(stock,n,'HIGH_LOW')
+          emit('ECO02_COMPLETE',{'sector_rows':len(sectors),'sector_days':len(sd),'stock_events':len(B),'stock_days':len(stock),'status':'historical mechanism diagnostics; no promotion'})
+          PY
+          python -m py_compile eco02/experiment.py
+          python -u eco02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-eco02
+          path: eco02/
