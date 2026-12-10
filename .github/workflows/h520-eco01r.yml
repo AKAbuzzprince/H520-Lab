@@ -1,0 +1,125 @@
+name: H520-ECO01R membership join repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-eco01r.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ecology:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01
+          run-id: 48537175732
+          github-token: ${{ github.token }}
+          path: prior_state
+      - name: Install statistical dependencies
+        run: python -m pip install --disable-pip-version-check pandas numpy
+      - name: Measure industry rotation and conditional F60 association
+        run: |
+          mkdir -p eco01
+          cat > eco01/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(tag,obj):print(tag,json.dumps(obj,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          emit('ECO01_PROTOCOL',{'question':'whether observable industry rotation has increased and whether it conditions F60 incremental returns; no causal attribution to quant funds; no account selection or threshold optimization','industry':'point-in-time snapshot strictly earlier, actual publication timing unverified; stock-day log returns using date-effective factors, equal-weight sector return, 10 valid names and >=80% coverage; historical mainboard stocks including delisted. Industry labels may change; compare rank common sectors >=15 and >=80% of union. Rotation=1-Spearman rank correlation between trailing 5-day log returns today and 5 sessions earlier; alternative top quartile replacement, normalized industry amount HHI. Smooth trailing20 min15. Compare with lagged trailing252 median min126; never future thresholds. Warmup from 2015-01-01.','test':'CORE12 frozen event files; parity all blocks. Primary within-date F60 minus rejected B02 mean net, market/industry log excess; require complete outcomes for both groups on each endpoint. Report raw F60 event-day returns secondary. High vs low rotation using lagged median, high vs low concentration separately and joint 4 cells descriptive. Equal day regression slope of rotation per .1, controls trailing20 market return and vol, normalized HHI, breadth, amount relative to lagged median, year FE. 5000 circular 60-day block bootstrap, Bonferroni6 for 3 endpoints x2 tests (high-low and slope). Temporal association not causal, no holdout; market rotation proxies are not signed flows or quant ownership.'})
+          # Reuse the completed market-state artifact, preserving the original definitions.
+          states=list(Path('prior_state').rglob('market_states.csv'));assert len(states)==1,states
+          daily=pd.read_csv(states[0])
+          assert {'date','year','rotation','replacement','concentration','rot_high','conc_high','market20','vol20','breadth20','amount_rel'}<=set(daily.columns)
+          assert daily.date.is_unique and daily.date.is_monotonic_increasing
+          assert daily.date.iloc[-1]=='2026-09-24' and daily.date.iloc[0]<'2017-01-01'
+          hist=daily[daily.year>=2017].copy()
+          assert len(hist)>2000
+          daily.to_csv('eco01/market_states.csv',index=False)
+          def mean(v):return float(v.mean()) if v.notna().any() else None
+          emit('ECO01_STATE_REUSE',{'source_run':48537175732,'artifact_id':16401229631,'days':len(hist),'first':hist.date.iloc[0],'last':hist.date.iloc[-1]})
+          for year,g in hist.groupby('year'):
+              emit('ECO01_YEAR',{'year':int(year),'days':len(g),'rotation_days':int(g.rotation.notna().sum()),**{n:mean(g[n]) for n in ('rotation','replacement','concentration','hhi','top3','industry_coverage','common_sectors','rot_high','conc_high','market20','vol20','amount_rel')}})
+          paths=list(Path('prior').rglob('events.csv'));assert len(paths)==1,paths
+          e=pd.read_csv(paths[0])
+          assert {'block','pool','code','date','net','iexc','mexc'}<=set(e.columns),e.columns.tolist()
+          assert not e.duplicated(['block','pool','code','date']).any()
+          B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          for block,(n,m) in expected.items():assert (int((B.block==block).sum()),int((F.block==block).sum()))==(n,m)
+          assert 'flag' in B.columns
+          stored=B['flag'].astype(int).to_numpy(copy=True)
+          B=B.merge(F[['block','code','date']].assign(f60_membership_check=1),on=['block','code','date'],how='left',validate='one_to_one',sort=False)
+          rebuilt=B['f60_membership_check'].fillna(0).astype(int)
+          assert np.array_equal(stored,rebuilt.to_numpy()),'CORE12 stored flag disagrees with reconstructed F60 membership'
+          assert int(rebuilt.sum())==len(F)
+          B['flag']=rebuilt
+          B=B.drop(columns='f60_membership_check')
+          emit('ECO01_PARITY',{'B02':len(B),'F60':len(F),'blocks':expected})
+          dayrows=[]
+          for date,g in B.groupby('date'):
+              on=g[g['flag']==1];off=g[g['flag']==0]
+              if not len(on) or not len(off):continue
+              row={'date':date,'on':len(on),'off':len(off)}
+              for n in ('net','mexc','iexc'):
+                  row[n]=float(on[n].mean()-off[n].mean()) if on[n].notna().all() and off[n].notna().all() else np.nan
+              dayrows.append(row)
+          raw_pairs=pd.DataFrame(dayrows)
+          assert set(raw_pairs.date)<=set(daily.date)
+          pair=raw_pairs.merge(daily.reset_index(drop=True),on='date',validate='one_to_one')
+          assert len(pair)==len(raw_pairs)
+          pair.to_csv('eco01/daily_f60_contrasts.csv',index=False)
+          def summarystate(d,tag,period):
+              for (r,h),g in d.dropna(subset=['rot_high','conc_high']).groupby(['rot_high','conc_high']):
+                  emit(tag,{'period':period,'rot_high':int(r),'conc_high':int(h),'dates':len(g),'effects':{n:{'n':int(g[n].notna().sum()),'mean':mean(g[n])} for n in ('net','mexc','iexc')}})
+          summarystate(pair,'ECO01_PAIR_STATE','ALL')
+          for label,g in pair.groupby(pd.cut(pair.year,[2016,2018,2020,2022,2024,2026],labels=list(expected),include_lowest=True),observed=True):summarystate(g,'ECO01_PAIR_STATE',str(label))
+          f=F.merge(daily[['date','rot_high','conc_high']],on='date',validate='many_to_one')
+          fd=f.groupby(['date','rot_high','conc_high'])[['net','mexc','iexc']].mean().reset_index()
+          summarystate(fd,'ECO01_F60_STATE','ALL')
+          dates=hist.date.tolist();ix={k:i for i,k in enumerate(dates)};N=len(dates)
+          # Precompute common circular blocks; no resampling isolated events.
+          rng=np.random.default_rng(52001);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          controls=['concentration','market20','vol20','breadth20','amount_rel']
+          def ci(v):
+              return np.quantile(v,[.025/6,1-.025/6]).tolist() if len(v)>=2500 else None
+          for outcome in ('net','mexc','iexc'):
+              g=pair.dropna(subset=[outcome,'rot_high']).copy()
+              yy=np.full(N,np.nan);hh=np.full(N,np.nan);inds=[ix[t] for t in g.date];yy[inds]=g[outcome];hh[inds]=g.rot_high
+              a=yy[hh==1];b=yy[hh==0];ds=[]
+              for j in draws:
+                  v=yy[j];h=hh[j];p=v[h==1];q=v[h==0]
+                  if len(p)>=10 and len(q)>=10:ds.append(float(p.mean()-q.mean()))
+              emit('ECO01_PRIMARY',{'outcome':outcome,'test':'ROT_HIGH_MINUS_LOW','high_n':len(a),'low_n':len(b),'effect':float(a.mean()-b.mean()) if len(a) and len(b) else None,'ci_adjusted':ci(ds)})
+              g=pair.dropna(subset=[outcome,'rotation',*controls]).copy()
+              x=g[['rotation',*controls]].to_numpy(float);y=g[outcome].to_numpy(float)
+              # Include year FE in every fit; standardize controls for numerical conditioning only.
+              sd=x.std(axis=0);assert np.all(sd>0);x=(x-x.mean(axis=0))/sd
+              yrs=pd.get_dummies(g.year,drop_first=True,dtype=float).to_numpy()
+              X=np.column_stack([np.ones(len(g)),x,yrs]);p=X.shape[1]
+              coef=np.linalg.lstsq(X,y,rcond=None)[0];cond=float(np.linalg.cond(X));bs=[]
+              maprow=np.full(N,-1,int);maprow[[ix[t] for t in g.date]]=np.arange(len(g))
+              if len(g)>=max(100,5*p) and cond<1e6:
+                  for j in draws:
+                      rr=maprow[j];rr=rr[rr>=0]
+                      if len(rr)<5*p:continue
+                      xx=X[rr];zz=y[rr]
+                      if np.linalg.matrix_rank(xx)<p:continue
+                      bs.append(float(np.linalg.lstsq(xx,zz,rcond=None)[0][1]*.1/sd[0]))
+              emit('ECO01_PRIMARY',{'outcome':outcome,'test':'ROT_CONTINUOUS_YEAR_FE','n':len(g),'p':p,'condition':cond,'effect_per_point1':float(coef[1]*.1/sd[0]),'bootstrap_valid':len(bs),'ci_adjusted':ci(bs)})
+          emit('ECO01_COMPLETE',{'state_days':len(hist),'pair_dates':len(pair),'status':'historical association, no causal identification, no promotion'})
+          PY
+          python -m py_compile eco01/experiment.py
+          python -u eco01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-eco01r
+          path: eco01/
