@@ -66,7 +66,7 @@ jobs:
                   rsi_b=rsi_elig&liquid&(np.min(z[1:],axis=0)<30)&(z[0]>z[1])
               rsi_by_si[si]=(rsi_a,rsi_b)
               mask|=rsi_a|rsi_b
-              for i in np.flatnonzero(mask):'''.replace('\n  ','\n'))
+              for i in np.flatnonzero(mask):''')
           replace_once("os.makedirs('rd36',exist_ok=True)","os.makedirs('rsi05',exist_ok=True)")
           replace_once("open('rd36/results.jsonl','w')","open('rsi05/results.jsonl','w')")
           extra=r'''
