@@ -1,0 +1,136 @@
+name: H520-BOOK01 market memory executable account attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-book01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p book01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)&np.isfinite(turn)&(turn>0)
+          hit=clean&(cl>=upper-1e-8)
+          mm=np.full((len(dates),16),np.nan)
+          for k in np.flatnonzero(mask):
+              if k<60 or not clean[k-60:k+1].all():continue
+              hits=np.flatnonzero(hit[k-60:k])+k-60
+              mm[k,0]=len(hits)
+              mm[k,1]=k-hits[-1] if len(hits) else 61
+              if not len(hits):continue
+              j=int(hits[-1]); age=k-j
+              if age<15:continue
+              # Disjoint phases: first 5 days after limit, middle through t-5, final 5 through signal.
+              e=turn[j+1:j+6]; mid=turn[j+6:k-4]; late=turn[k-4:k+1]
+              assert len(e)==5 and len(late)==5 and len(mid)==age-10
+              E,M,L=map(np.mean,(e,mid,late))
+              mm[k,2:5]=[E,M,L]
+              mm[k,5:8]=[M/E,L/M,L/E]
+              mm[k,8]=L/np.mean(turn[j+1:k+1])
+              mm[k,9:12]=[ac[j+5]/ac[j]-1,ac[k-5]/ac[j+5]-1,ac[k]/ac[k-5]-1]
+              # Price decline per unit turnover in middle phase; no sign inference from total volume.
+              rr=ret1[j+6:k-4]; dn=rr<0; up=rr>0
+              if dn.any():mm[k,12]=-np.log1p(rr[dn]).sum()/(mid[dn].sum()/100)
+              if dn.any() and up.any():mm[k,13]=np.mean(mid[dn])/np.mean(mid[up])
+              mm[k,14]=ac[k]/ac[j]-1
+              px=ac[j:k+1];mm[k,15]=np.min(px/np.maximum.accumulate(px)-1)
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('book01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('book01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          age=m[:,1];count=m[:,0];comp=m[:,5];rec=m[:,6]
+          mem=np.isfinite(age)&(age>=21)&(age<=40)
+          ushape=mem&np.isfinite(comp)&np.isfinite(rec)&(comp<1)&(rec>=1)
+          multi=np.isfinite(count)&(count>=2)
+          assert int(ushape[B].sum())>=160 and int(ushape[Fids].sum())>=32
+          variants={'F60':(True,None),'B02_ATR':(False,None),'B02_MEMORY':(False,mem),'B02_U':(False,ushape),'F60_MEMORY':(True,mem),'F60_U':(True,ushape),'B02_U_COUNT2':(False,ushape&multi),'F60_U_COUNT2':(True,ushape&multi)}
+          # F60 gates always evaluate original full daily cooled B02 pool FIRST.
+          # Filter afterwards, with no refill, no re-ranking other than original ATR.
+          base_conditional_pool=conditional_pool
+          for name in variants:
+              if name!=F:conditional[name]=('H',None,'HIGH_ATR')
+          def conditional_pool(candidates,r):
+              if r not in variants or r==F:return base_conditional_pool(candidates,r)
+              is_f,gate=variants[r]
+              ids=base_conditional_pool(candidates,F) if is_f else list(candidates)
+              return [int(e) for e in ids if gate is None or gate[e]]
+          emit('BOOK_PROTOCOL',{'scope':'frozen original engine, development 2025-01-02 to 2026-09-24; no earlier account claim','arms':list(variants),'definitions':'MEMORY=last prior60 limit close aged21-40; U=memory plus M/E<1 and L/M>=1, first5 middle remainder final5; COUNT2=prior60 >=2 hits; missing excludes filtered arm','pool':'B02 original raw conditions and cooldown20 unchanged; F60 original daily turn median and strict low ROOM60 applied before memory filters; all arms ATR descending then turn amount code; no refill; no rotation','account':'20k initial; 1 seat; fixed nominal primary; next-open buy 100-share lot and prior-close reserve; original STOP8 next open and time exit signal+5 close; blocked sell carried; original commission; no same-open funding','tests':'full at 50bps primary; 20bps and yearly independent initial accounts at50bps; compound full50 sensitivity; no tuning; actual historical account not future prediction','attribution':'candidate counts, dates, closed trades, exposure, PnL concentration, top2 stock exclusion diagnostic, lagged exposure index comparator; terminal marks; no significance claim; independent earlier account not yet implemented'})
+          for name,(is_f,gate) in variants.items():
+              parent=Fids if is_f else B
+              chosen=parent if gate is None else parent[gate[parent]]
+              from_pool=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,name)],int)
+              assert set(chosen)==set(from_pool)
+              emit('BOOK_POOL',{'arm':name,'parent_events':len(parent),'events':len(chosen),'dates':int(len(np.unique(I[chosen]))),'parent_dates':int(len(np.unique(I[parent]))),'excluded':len(parent)-len(chosen),'valid_endpoint':sum(panel_value(int(e),50,last)[0]=='ok' for e in chosen)})
+          cases=[('FULL',first,last,50,'FIXED'),('FULL',first,last,20,'FIXED'),('2025',first,split-1,50,'FIXED'),('2026',split,last,50,'FIXED'),('FULL',first,last,50,'COMPOUND')]
+          results=[]
+          for period,beg,end,bps,mode in cases:
+              for name in variants:
+                  z=run31(name,mode,beg,end,bps)
+                  if period=='FULL' and bps==50 and mode=='FIXED' and name==F:
+                      assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+                      emit('BOOK_PARITY',{'hash':z['ledger_hash'],'closed':len(z['trades']),'return':z['return']})
+                  tr=z['trades'];rr=np.array([x['ret'] for x in tr],float);pnl=np.array([x['pnl'] for x in tr],float)
+                  pos=pnl[pnl>0].sum()
+                  tailpnl=float(pnl[rr>=.1].sum())
+                  v={'arm':name,'period':period,'mode':mode,'bps':bps,**{k:z[k] for k in ('return','mdd','cagr252','sharpe0','final','buys','sells','open_positions','avg_exposure','avg_hold','trade_win','trade_payoff','fees','without_top_two_pnl_return','lagged_exposure_index_return','blocked_only_stress_return','ledger_hash','top_two','counters','annual')},'mean_trade':float(rr.mean()) if len(rr) else None,'median_trade':float(np.median(rr)) if len(rr) else None,'tail10':float((rr>=.1).mean()) if len(rr) else None,'loss8':float((rr<=-.08).mean()) if len(rr) else None,'tail10_count':int((rr>=.1).sum()),'tail10_positive_pnl_share':float(tailpnl/pos) if pos>0 else None,'calmar':float(z['cagr252']/abs(z['mdd'])) if z['mdd']<0 else None}
+                  emit('BOOK_RESULT',v)
+                  results.append({k:val for k,val in v.items() if k not in ('counters','annual','top_two')})
+                  stem=f'{period}_{mode}_{bps}_{name}'
+                  pd.DataFrame(tr).to_csv(f'book01/{stem}_trades.csv',index=False)
+                  pd.DataFrame({'date':[str(dates[k].date()) for k in range(beg,end+1)],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'book01/{stem}_nav.csv',index=False)
+                  with open(f'book01/{stem}_ledger.json','w') as f:json.dump({'ledger':z['ledger'],'terminal':z['terminal'],'budget_log':z['budget_log']},f,default=str)
+          pd.DataFrame(results).to_csv('book01/summary.csv',index=False)
+          emit('BOOK_COMPLETE',{'accounts':len(results),'status':'development account comparison only; no promotion','baseline':F})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'book01','exec')
+          Path('book01/experiment.py').write_text(final)
+          print('BOOK_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run frozen account comparison
+        run: python -u book01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-book01
+          path: book01/
