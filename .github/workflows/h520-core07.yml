@@ -269,11 +269,15 @@ jobs:
           v.to_csv('core07/common_events.csv',index=False)
           for period in ('FULL','EARLIER','DEV',2023,2024,2025,2026):
               w=v if period=='FULL' else v[v.year<=2024] if period=='EARLIER' else v[v.year>=2025] if period=='DEV' else v[v.year==period]
+              cell_count=cell_valid=0;cell_sum=0.
               for ss in (0,1):
                   for tt in (0,1):
                       for rr in (0,1):
-                          z=w[(w.S==ss)&(w.T==tt)&(w.R==rr)]
+                          z=w[(w['S']==ss)&(w['T']==tt)&(w['R']==rr)]
+                          cell_count+=len(z);cell_valid+=int(z.net.notna().sum());cell_sum+=float(z.net.sum())
                           emit('CORE07_CELL',{'period':str(period),'S':ss,'T':tt,'R':rr,**describe(z)})
+              assert cell_count==len(w) and cell_valid==int(w.net.notna().sum()) and abs(cell_sum-float(w.net.sum()))<1e-8,(period,cell_count,cell_valid)
+              emit('CORE07_CELL_PARITY',{'period':str(period),'events':cell_count,'valid':cell_valid,'net_sum':cell_sum})
               if period not in ('FULL','EARLIER','DEV'):continue
               for extra in (False,True):emit('CORE07_MODEL',{'period':str(period),'extra_continuous_gates':extra,**fit(w,extra)})
               for band in ((.01,.005,.02) if period=='FULL' else (.01,)):
