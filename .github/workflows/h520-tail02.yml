@@ -1,0 +1,138 @@
+name: H520-TAIL02 breadth and first-day feedback ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-tail02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tail:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build isolated replay from pinned RD36
+        run: |
+          mkdir -p tail02
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib,textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          def once(old,new):
+              global code
+              assert code.count(old)==1,(old,code.count(old))
+              code=code.replace(old,new)
+          once('for si,code in enumerate(codes):','tail_day20={}\nfor si,code in enumerate(codes):')
+          once('avol=rolling(vol,20); v5=rolling(vol,5)','avol=rolling(vol,20); v5=rolling(vol,5)\n    tail_day20[si]=np.divide(vol,avol,out=np.full_like(vol,np.nan),where=np.isfinite(avol)&(avol>0))')
+          # Preserve STOP8 and time exit priority. Decision at D1 close, next-open sale.
+          once("            # All breadth information is only known after close; queue next-open exit.","            if tail_exit is not None and not pos['pending'] and k==pos['entry'] and normal[k] and not bridge[k] and d1_hit(tail_exit,si,k,pos['entry_adj']):\n                pos['pending']='d1_fail';counters['d1_triggers']+=1\n            # All breadth information is only known after close; queue next-open exit.")
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('tail02',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('tail02/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          fpool={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(bool(v) for v in fpool.values())==311 and sum(map(len,fpool.values()))==573
+          market=pd.concat(market_rows,ignore_index=True).groupby('k')[['up','n_r']].sum().reindex(np.arange(len(dates)))
+          breadth=(market.up/market.n_r.replace(0,np.nan)).to_numpy(float)
+          assert np.isfinite(breadth[first:last]).all()
+          def d1_hit(mode,si,k,entry):
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              if not normal[k] or bridge[k] or not np.isfinite([ac[k],entry]).all() or entry<=0:return False
+              neg=ac[k]<entry
+              below=np.isfinite(ma5[k]) and ac[k]<ma5[k]
+              lowvol=np.isfinite(tail_day20[si][k]) and tail_day20[si][k]<1
+              return bool({'NEG':neg,'MA5':below,'LOWVOL':lowvol,'NEG_LOWVOL':neg and lowvol,'MA5_LOWVOL':below and lowvol}[mode])
+          arms={'BASE':(None,None),'B40':(.4,None),'B50':(.5,None),'B60':(.6,None),'B70':(.7,None)}
+          modes=('NEG','MA5','LOWVOL','NEG_LOWVOL','MA5_LOWVOL')
+          arms.update({f'D1_{m}':(None,m) for m in modes})
+          emit('TAIL02_PROTOCOL',{'scope':'same historical development snapshot, no independent alpha','breadth':'share of valid rising stocks in original mainboard research coverage; not full market','gate':'after original F60, no recomputed median or cooldown','d1':'evaluate D1 close after STOP8; sell next feasible open, no same-open financing','arms':arms,'costs':[50,20],'periods':['FULL','2025','2026'],'fixed_notional':20000,'fixed_trade_panel':'replay only original closed trades; same shares and buy cost; first feasible opening before or at original exit, never use future data in trigger; zero difference if no earlier executable exit; no capital recycling','limits':'post-discovery exploratory arms, no promotion; 76 baseline closed trades'})
+          def replay_tail(beg,end,bps,spec):
+              global initial,cost_floor,budget_policy,tail_exit
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              th,tail_exit=spec
+              gate=None if th is None else np.isfinite(breadth)&(breadth>=th)
+              try:return run('520',q,'TAIL02',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,gate,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None;tail_exit=None
+          tail_exit=None
+          def keys(trades):return {(t['code'],int(t['entry'])):t for t in trades}
+          def direct_panel(z,bps,mode):
+              global cost_floor
+              cost_floor=bps/10000
+              ledger={(r[3],int(r[0])):r for r in z['ledger'] if r[2]=='BUY'}
+              rr=[]
+              try:
+                  for t in z['trades']:
+                      i=int(t['entry']);end=int(t['exit']);si=codes.index(t['code'])
+                      ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                      trigger=bool(i<end and d1_hit(mode,si,i,ao[i]))
+                      # If STOP8 already triggers on D1, original exit has priority.
+                      if np.isfinite(ac[i]) and ac[i]/ao[i]-1<=-.08:trigger=False
+                      buy=ledger[(t['code'],i)]
+                      q0=int(buy[4]);entry_cost=float(buy[6]+buy[7])
+                      newpnl=float(t['pnl']);when=None
+                      if trigger:
+                          for k in range(i+1,end+1):
+                              if not open_gate[si][1][k]:continue
+                              # Never replace an original sale at the identical open.
+                              if k==end and t['reason']!='time5':break
+                              v=q0*open_gate[si][2][k]/fac[i]
+                              newpnl=float(v-fee(v,'sell',5.)-entry_cost);when=k;break
+                      rr.append({'code':t['code'],'entry':i,'ret':t['ret'],'original_pnl':t['pnl'],'new_pnl':newpnl,'delta_pnl':newpnl-t['pnl'],'trigger':trigger,'changed':when is not None,'exit':when})
+              finally:cost_floor=0.
+              d=pd.DataFrame(rr)
+              delta=d.delta_pnl
+              high=d.nlargest(10,'ret');low=d.nsmallest(10,'ret')
+              return d,{'triggered':int(d.trigger.sum()),'changed':int(d.changed.sum()),'saved':int((delta>1e-7).sum()),'harmed':int((delta<-1e-7).sum()),'delta_pnl':float(delta.sum()),'delta_return_on_initial':float(delta.sum()/20000),'top10_delta':float(high.delta_pnl.sum()),'bottom10_delta':float(low.delta_pnl.sum()),'top10_changed':int(high.changed.sum()),'bottom10_changed':int(low.changed.sum())}
+          summaries=[]
+          for period,beg,end in periods:
+              for bps in (50,20):
+                  base=None
+                  for arm,spec in arms.items():
+                      z=replay_tail(beg,end,bps,spec)
+                      if arm=='BASE':
+                          base=z
+                          if period=='FULL' and bps==50:
+                              assert abs(z['return']-1.5232678550344922)<1e-8 and z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+                      old=keys(base['trades']);new=keys(z['trades']);top=sorted(old,key=lambda k:old[k]['ret'],reverse=True)[:10];bottom=sorted(old,key=lambda k:old[k]['ret'])[:10]
+                      rets=np.array([t['ret'] for t in z['trades']])
+                      d={'period':period,'bps':bps,'arm':arm,'return':z['return'],'mdd':z['mdd'],'delta_return':z['return']-base['return'],'delta_mdd':z['mdd']-base['mdd'],'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'d1_triggers':z['counters'].get('d1_triggers',0),'tail10':int((rets>=.1).sum()),'loss8':int((rets<=-.08).sum()),'top10_same_entry':sum(k in new for k in top),'top10_still_ge10':sum(k in new and new[k]['ret']>=.1 for k in top),'bottom10_same_entry':sum(k in new for k in bottom),'bottom10_still_le8':sum(k in new and new[k]['ret']<=-.08 for k in bottom),'new_entries':len(set(new)-set(old)),'ledger_hash':z['ledger_hash']}
+                      emit('TAIL02_RESULT',d);summaries.append(d)
+                      if period=='FULL' and bps==50:
+                          pd.DataFrame(z['trades']).to_csv(f'tail02/{arm}_trades.csv',index=False)
+                  for m in modes:
+                      frame,summary=direct_panel(base,bps,m)
+                      emit('TAIL02_DIRECT',{'period':period,'bps':bps,'mode':m,**summary})
+                      if period=='FULL' and bps==50:frame.to_csv(f'tail02/direct_{m}.csv',index=False)
+          pd.DataFrame(summaries).to_csv('tail02/summary.csv',index=False)
+          emit('TAIL02_COMPLETE',{'runs':len(summaries),'direct_panels':30,'status':'exploratory only; no changes to production'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'tail02','exec')
+          Path('tail02/experiment.py').write_text(final)
+          print('TAIL02_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned development data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Replay and attribute
+        run: python -u tail02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-tail02
+          path: tail02/
