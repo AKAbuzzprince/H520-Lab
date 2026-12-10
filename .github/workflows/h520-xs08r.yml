@@ -1,0 +1,120 @@
+name: H520-XS08R absolute candidate quality repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs08r.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-xs07
+          run-id: 48559588479
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Absolute return calibration and rejection
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p xs08
+          cat > xs08/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              v=np.asarray(v,float);v=v[np.isfinite(v)]
+              return float(v.mean()) if len(v) else None
+          emit('XS08_PROTOCOL',{'scope':'historical exploratory quality/rejection test. Frozen CORE12 B02/F60 events, all candidate days including singletons. No macro, regime, emotion, new feature search or account simulation. Reused previously examined history.','model':'ten previously examined absolute features: turn20,-room60,atr,gap,convergence,prior15,vr,limit60,amount20,full-market intra15 rank. Within each chronological split transform via empirical training CDF (midrank ties), never test distribution. Fit ridge .01 with unpenalized intercept, equal weight per training date. Training only earlier dates ending >=60 sessions before first test session. Require all features known; training uses full dates whose eligible net outcomes all known. Score fixed per block. Accept score>0 (five-day expected net after 50bps per side); no optimized threshold.','primary':'B02 three contrasts each net and industry log excess: accepted mean vs zero, accepted minus same-day eligible pool mean (uniform count-matched expectation), accepted minus rejected within mixed dates. Complete relevant endpoint for all eligible candidates on evaluation date. Equal accepted-date weights. 5000 circular60-session bootstrap with Bonferroni6, min100 days. F60 secondary. Report coverage, calibration by fixed score intervals, all eligible-date mean with zero on abstention days as non-investable diagnostic, and train/test intercepts. No inferred profitability from selective coverage. No account or independent holdout.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0])
+          assert len(B)==8865 and B['flag'].sum()==1624 and not B.duplicated(['date','code']).any()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for b,(n,m) in expected.items():assert (int((B.block==b).sum()),int(((B.block==b)&(B['flag']==1)).sum()))==(n,m)
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(B.date)<=set(ix)
+          B['room_pref']=-B.room60
+          raw=['turn20','room_pref','atr','gap','convergence','prior15','vr','limit60','amount20','market_rank']
+          assert set(raw+['net','iexc'])<=set(B.columns)
+          known=np.isfinite(B[raw].to_numpy(float)).all(axis=1)
+          B['feature_ok']=known;B['k']=B.date.map(ix)
+          B['score']=np.nan
+          emit('XS08_QA',{'events':len(B),'feature_known':int(known.sum()),'F60_feature_known':int((known&(B['flag']==1)).sum()),'feature_days':int(B.loc[known,'date'].nunique())})
+          def transform(x,ref):
+              a=np.asarray(x,float);return np.column_stack([(.5*(np.searchsorted(v,a[:,j],side='left')+np.searchsorted(v,a[:,j],side='right')))/len(v)-.5 for j,v in enumerate(ref)])
+          weights=[]
+          for block in blocks[1:]:
+              first=next(i for i,t in enumerate(dates) if t[:4]==block[:4]);cutoff=first-60
+              tr=B[(B.k<cutoff)&B.feature_ok].copy()
+              good=tr.groupby('date').net.transform(lambda z:bool(np.isfinite(z).all()))
+              tr=tr[good].copy();n=int(tr.date.nunique());assert n>=100
+              ref=[np.sort(tr[c].to_numpy(float)) for c in raw]
+              X=transform(tr[raw],ref);y=tr.net.to_numpy(float)
+              w=(1/tr.groupby('date').date.transform('size')).to_numpy(float,copy=True);w/=w.sum()
+              assert w.flags.writeable and np.isclose(w.sum(),1.)
+              xm=w@X;ym=float(w@y);Z=X-xm
+              beta=np.linalg.solve(Z.T@(Z*w[:,None])+.01*np.eye(len(raw)),Z.T@((y-ym)*w))
+              intercept=float(ym-xm@beta)
+              te=B[(B.block==block)&B.feature_ok];pred=transform(te[raw],ref)@beta+intercept
+              assert np.isfinite(pred).all()
+              B.loc[te.index,'score']=pred
+              row={'block':block,'train_days':n,'train_events':len(tr),'train_last':tr.date.max(),'test_first':dates[first],'train_mean':ym,'intercept':intercept,'weights':dict(zip(raw,beta.tolist())),'test_events':len(te),'test_score_mean':mean(pred),'accept_events':int((pred>0).sum())}
+              weights.append(row);emit('XS08_WEIGHTS',row)
+          pd.DataFrame(weights).to_csv('xs08/weights.csv',index=False)
+          B.to_csv('xs08/events.csv.gz',index=False,compression='gzip')
+          rows=[]
+          for label,pool in [('B02',B),('F60',B[B['flag']==1])]:
+              pool=pool[pool.block.isin(blocks[1:])]
+              for date,all0 in pool.groupby('date'):
+                  g=all0[all0.score.notna()];a=g[g.score>0];r=g[g.score<=0]
+                  row={'pool':label,'date':date,'block':all0.block.iloc[0],'all_n':len(all0),'eligible':len(g),'accept':len(a),'reject':len(r)}
+                  for y in ('net','iexc'):
+                      complete=len(g)>0 and bool(np.isfinite(g[y]).all())
+                      row[y+'_complete']=bool(complete)
+                      row['uniform_'+y]=mean(g[y]) if complete else np.nan
+                      row['accepted_'+y]=mean(a[y]) if complete and len(a) else np.nan
+                      row['accept_vs_uniform_'+y]=float(a[y].mean()-g[y].mean()) if complete and len(a) else np.nan
+                      row['accept_vs_reject_'+y]=float(a[y].mean()-r[y].mean()) if complete and len(a) and len(r) else np.nan
+                      row['zero_abstain_'+y]=float(a[y].mean()) if complete and len(a) else 0. if complete else np.nan
+                  rows.append(row)
+              w=pool[pool.score.notna()].copy()
+              w['bin']=pd.cut(w.score,[-np.inf,-.02,-.01,0,.01,.02,np.inf],right=True)
+              for bn,g in w.groupby('bin',observed=True):
+                  emit('XS08_CALIBRATION',{'pool':label,'score_bin':str(bn),'events':len(g),'valid_net':int(np.isfinite(g.net).sum()),'mean_score':mean(g.score),'net':mean(g.net),'iexc':mean(g.iexc),'day_net':mean(g.groupby('date').net.mean())})
+          d=pd.DataFrame(rows);assert not d.duplicated(['pool','date']).any()
+          d.to_csv('xs08/day_metrics.csv',index=False)
+          rng=np.random.default_rng(520708);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          primary=[x+'_'+y for y in ('net','iexc') for x in ('accepted','accept_vs_uniform','accept_vs_reject')]
+          for label,g in d.groupby('pool'):
+              for block in ['ALL',*blocks[1:]]:
+                  w=g if block=='ALL' else g[g.block==block]
+                  emit('XS08_COVERAGE',{'pool':label,'block':block,'signal_days':len(w),'eligible_days':int((w.eligible>0).sum()),'accepted_days':int((w.accept>0).sum()),'mixed_days':int(((w.accept>0)&(w.reject>0)).sum()),'events':int(w.all_n.sum()),'eligible_events':int(w.eligible.sum()),'accepted_events':int(w.accept.sum()),'valid_accepted_net_days':int(w.accepted_net.notna().sum()),'accepted_net':mean(w.accepted_net),'accepted_iexc':mean(w.accepted_iexc),'uniform_net':mean(w.uniform_net),'zero_abstain_net':mean(w.zero_abstain_net)})
+              for col in primary:
+                  w=g.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+                  if label=='B02' and len(w)>=100:
+                      for j in draws:
+                          z=v[j];z=z[np.isfinite(z)]
+                          if len(z)>=100:bs.append(float(z.mean()))
+                  periods={b:{'n':int((w.block==b).sum()),'effect':mean(w.loc[w.block==b,col])} for b in blocks[1:]}
+                  emit('XS08_PRIMARY' if label=='B02' else 'XS08_SECONDARY',{'pool':label,'metric':col,'days':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods})
+          emit('XS08_COMPLETE',{'rows':len(d),'trained_blocks':len(weights),'primary_tests':len(primary),'status':'historical absolute candidate quality diagnostic; no promotion'})
+          PY
+          python -m py_compile xs08/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs08/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs08r
+          path: xs08/
