@@ -1,0 +1,133 @@
+name: H520-START09 disentangle limit history overlap
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start09.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  overlap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start07
+          run-id: 48573703493
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Separate pure nonlimit from mixed history
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p start09
+          cat > start09/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('START09_PROTOCOL',{'scope':'historical overlap diagnostic, identical START07 events and endpoints, no new selection threshold. Three disjoint cohorts: PURE=latest large gain nonlimit and no close-limit hit in preceding60 sessions; MIXED=latest large gain nonlimit but >=1 prior close-limit hit in preceding60; LIMIT=latest large gain is close-limit hit. Pure does not mean never limit up in lifetime.','overlap':'join original last-limit REFERENCE by stock/date. MIXED must have older limit anchor than latest nonlimit move; quantify original limit U and age21..40 agreement and exact candidate overlap. Limit anchor earlier than 60-session history not known.','primary':'pairwise mixed vs pure and limit vs pure difference in U x window21..40 interaction, net and industry log excess, four tests Bonferroni4. Preserve START07 U/DOWN-only within-date model and controls, latest large-move age15..60, full relevant feature-eligible date endpoint coverage, both cohort types and shapes on same date. Fixed controls age, log ATR/turn/amount, ROOM60, prior15, g5, log anchor turnover, anchor close gain, number large moves. No limit count control because history defines groups. Min100 dates and >=20 dates in each of eight cells; 5000 circular60-session bootstrap. Coefficients conditional associations; imperfect gain and cohort overlap.','secondary':'cohort counts, U window event/date performance and launch proxy not computed here, within-window U-DOWN differential, leave-block-out; cooled descriptive. No new cutoff or independent holdout, no strategy promotion.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          raw=pd.read_csv(p[0]);assert raw.anchor.value_counts().to_dict()=={'REFERENCE':6442,'LIMIT':4560,'LARGE_NONLIMIT':2165}
+          ref=raw[raw.anchor=='REFERENCE'][['date','code','age','shape','net','iexc']].rename(columns={'age':'limit_age','shape':'limit_shape','net':'ref_net','iexc':'ref_iexc'})
+          A=raw[raw.anchor!='REFERENCE'].copy()
+          assert not A.duplicated(['date','code']).any() and A.limit60.notna().all()
+          A['cohort']=np.where(A.anchor=='LIMIT','LIMIT',np.where(A.limit60==0,'PURE','MIXED'))
+          A=A.merge(ref,on=['date','code'],how='left',validate='one_to_one')
+          m=A[A.cohort=='MIXED'];p=A[A.cohort=='PURE'];l=A[A.cohort=='LIMIT']
+          assert m.limit_age.notna().all() and (m.limit_age>m.age).all() and p.limit_age.isna().all()
+          assert (l.limit_age==l.age).all() and (l.limit_shape==l['shape']).all()
+          assert np.allclose(m.net,m.ref_net,equal_nan=True,atol=1e-10,rtol=0)
+          assert np.allclose(m.iexc,m.ref_iexc,equal_nan=True,atol=1e-10,rtol=0)
+          assert len(m)+len(p)==2165
+          A['U_window']=(A['shape']=='U')&A.age.between(21,40)
+          A['limit_U_window']=(A.limit_shape=='U')&A.limit_age.between(21,40)
+          emit('START09_OVERLAP',{'pure':len(p),'mixed':len(m),'limit':len(l),'mixed_fraction_nonlimit':len(m)/2165,'mixed_U_window':int(A.loc[A.cohort=='MIXED','U_window'].sum()),'mixed_limit_U_window':int(A.loc[A.cohort=='MIXED','limit_U_window'].sum()),'mixed_both_U_window':int(((A.cohort=='MIXED')&A.U_window&A.limit_U_window).sum()),'mixed_same_shape':mean(m['shape']==m.limit_shape),'mixed_same_window':mean(m.age.between(21,40)==m.limit_age.between(21,40)),'mixed_limit_age_median':float(m.limit_age.median()),'mixed_limit_count_mean':mean(m.limit60)})
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(A.date)<=set(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          def cell(g):
+              z=g.groupby('date').net.agg(['size','count','mean'])
+              h=g.groupby('date').iexc.agg(['size','count','mean'])
+              return {'events':len(g),'dates':int(g.date.nunique()),'valid_net':int(g.net.notna().sum()),'net_event':mean(g.net),'net_day':mean(z.loc[z['size']==z['count'],'mean']),'iexc_day':mean(h.loc[h['size']==h['count'],'mean'])}
+          profiles=[]
+          for mode,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for block in ['ALL',*blocks]:
+                  q=p if block=='ALL' else p[p.block==block]
+                  for cohort,g in q.groupby('cohort'):
+                      for region,w in [('INSIDE',g[g.age.between(21,40)]),('OUTSIDE',g[~g.age.between(21,40)])]:
+                          for shape in ('U','DOWN'):
+                              row={'mode':mode,'block':block,'cohort':cohort,'region':region,'shape':shape,**cell(w[w['shape']==shape])}
+                              profiles.append(row)
+                              if block=='ALL' or (mode=='RAW' and region=='INSIDE' and shape=='U'):emit('START09_PROFILE',row)
+          pd.DataFrame(profiles).to_csv('start09/profiles.csv',index=False)
+          A.to_csv('start09/events.csv.gz',index=False,compression='gzip')
+          A=A[A['shape'].isin(['U','DOWN'])].copy()
+          A['U']=(A['shape']=='U').astype(float);A['W']=A.age.between(21,40).astype(float)
+          for col in ('atr','turn20','amount20','anchor_turn'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          main=['U','W','T','UW','UT','WT','UWT']
+          controls=['age','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','ln_anchor_turn','anchor_return','large60']
+          A=A[np.isfinite(A[controls].to_numpy(float)).all(axis=1)].copy()
+          mu=A[controls].mean();sd=A[controls].std(ddof=0).replace(0,1)
+          K=len(main)+len(controls)
+          def design(p,y,comparison):
+              p=p[p.cohort.isin(['PURE',comparison])].copy()
+              p['T']=(p.cohort==comparison).astype(float)
+              p['UW']=p['U']*p['W'];p['UT']=p['U']*p['T'];p['WT']=p['W']*p['T'];p['UWT']=p['U']*p['W']*p['T']
+              G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int);cell=np.zeros((N,8),bool)
+              for date,g in p.groupby('date'):
+                  if g['T'].nunique()!=2 or g['U'].nunique()!=2 or not np.isfinite(g[y]).all():continue
+                  X=np.column_stack((g[main].to_numpy(float),((g[controls]-mu)/sd).to_numpy(float)))
+                  X=X-X.mean(axis=0);v=g[y].to_numpy(float);v=v-v.mean();j=ix[date]
+                  G[j]=X.T@X/len(g);H[j]=X.T@v/len(g);cnt[j]=len(g)
+                  for u in (0,1):
+                      for w in (0,1):
+                          for t in (0,1):cell[j,4*u+2*w+t]=bool(((g['U']==u)&(g['W']==w)&(g['T']==t)).any())
+              return G,H,cnt,cell
+          def fit(des,w,minimum=100):
+              G,H,cnt,cell=des;active=(cnt>0)&(w>0)
+              if active.sum()<minimum or np.any(cell[active].sum(axis=0)<max(5,minimum//5)):return None
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=K or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          def effects(v):
+              if v is None:return None
+              return {'pure_window_effect':float(v[3]),'comparison_window_effect':float(v[3]+v[6]),'difference':float(v[6]),'pure_inside_U':float(v[0]+v[3]),'comparison_inside_U':float(v[0]+v[3]+v[4]+v[6]),'inside_U_difference':float(v[4]+v[6])}
+          rng=np.random.default_rng(520718)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          result=[]
+          for mode,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for comparison in ('MIXED','LIMIT'):
+                  for y in ('net','iexc'):
+                      des=design(p,y,comparison);v=fit(des,np.ones(N));bs=[]
+                      if mode=='RAW' and v is not None:
+                          for w in draws:
+                              z=fit(des,w)
+                              if z is not None:bs.append(float(z[6]))
+                      periods={};loo={}
+                      for b in blocks:
+                          w=(block_id==b).astype(float);periods[b]=effects(fit(des,w,20));loo[b]=effects(fit(des,1-w))
+                      row={'mode':mode,'comparison':comparison+'_vs_PURE','endpoint':y,'days':int((des[2]>0).sum()),'events':int(des[2].sum()),'cell_days':des[3].sum(axis=0).tolist(),'point':effects(v),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/4,1-.025/4]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo}
+                      result.append(row);emit('START09_PRIMARY' if mode=='RAW' else 'START09_SECONDARY',row)
+          pd.json_normalize(result).to_csv('start09/effects.csv',index=False)
+          emit('START09_COMPLETE',{'primary_tests':4,'status':'historical overlap diagnostic; no promotion'})
+          PY
+          python -m py_compile start09/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start09/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start09
+          path: start09/
