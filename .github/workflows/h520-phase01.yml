@@ -1,0 +1,182 @@
+name: H520-PHASE01 post-limit turnover phase structure
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-phase01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p phase01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)&np.isfinite(turn)&(turn>0)
+          hit=clean&(cl>=upper-1e-8)
+          mm=np.full((len(dates),16),np.nan)
+          for k in np.flatnonzero(mask):
+              if k<60 or not clean[k-60:k+1].all():continue
+              hits=np.flatnonzero(hit[k-60:k])+k-60
+              mm[k,0]=len(hits)
+              mm[k,1]=k-hits[-1] if len(hits) else 61
+              if not len(hits):continue
+              j=int(hits[-1]); age=k-j
+              if age<15:continue
+              # Disjoint phases: first 5 days after limit, middle through t-5, final 5 through signal.
+              e=turn[j+1:j+6]; mid=turn[j+6:k-4]; late=turn[k-4:k+1]
+              assert len(e)==5 and len(late)==5 and len(mid)==age-10
+              E,M,L=map(np.mean,(e,mid,late))
+              mm[k,2:5]=[E,M,L]
+              mm[k,5:8]=[M/E,L/M,L/E]
+              mm[k,8]=L/np.mean(turn[j+1:k+1])
+              mm[k,9:12]=[ac[j+5]/ac[j]-1,ac[k-5]/ac[j+5]-1,ac[k]/ac[k-5]-1]
+              # Price decline per unit turnover in middle phase; no sign inference from total volume.
+              rr=ret1[j+6:k-4]; dn=rr<0; up=rr>0
+              if dn.any():mm[k,12]=-np.log1p(rr[dn]).sum()/(mid[dn].sum()/100)
+              if dn.any() and up.any():mm[k,13]=np.mean(mid[dn])/np.mean(mid[up])
+              mm[k,14]=ac[k]/ac[j]-1
+              px=ac[j:k+1];mm[k,15]=np.min(px/np.maximum.accumulate(px)-1)
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('phase01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('phase01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          C=original_select(q,False,ordinaryfull&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573 and len(C)==5832
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          names=['limit60','age','early_turn','middle_turn','late_turn','compression','recovery','late_early','late_full','early_ret','middle_ret','late_ret','middle_down_eff','middle_down_up_turn','anchor_rel','drawdown']
+          pools={'F60':Fids,'B02':B,'ORDINARY':C}
+          ee=np.unique(np.concatenate(list(pools.values())))
+          outcomes={int(e):panel_value(int(e),50,last) for e in ee}
+          emit('PHASE_PROTOCOL',{'scope':'same development snapshot, no trading changes','anchor':'last prior60 normal close at price limit proxy; through signal close complete valid sessions; require age>=15','phase':'first 5 days after anchor, middle remaining days through t-5, final 5 days through signal; three disjoint windows','primary':'age21-40; all15-60 sensitivity; compression=M/E<1 and recovery=L/M>=1; thresholds natural equality not optimized; four classes; 2025 and 2026 separately','primary_contrast':'U shape vs other shapes; within compressed compare recovery vs no recovery, within uncompressed same recovery contrast; difference of differences descriptive interaction','matching':'same date and age stratum 15-20/21-40/41-60; no outcome selection; control age, historical count, ATR, amount, cap, turnover20, ROOM60; no matching replacement after blocked endpoint; distance<=1 sensitivity','outcome':'next-open to signal+5 close 50bps each side, fixed horizon without STOP8; report gross candidate event not account return; 20-session block bootstrap; Bonferroni 9 for three contrasts x three pools; years and alternate windows descriptive','limitations':'post-discovery reused development data; turnover is not actual accumulation; phase pattern is defined before outcome'})
+          def stats0(df):
+              v=df.dropna(subset=['net'])
+              return {'events':len(df),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None,'status':df.status.value_counts().to_dict()}
+          tables={}
+          for pool,ids in pools.items():
+              rows=[]
+              for e in ids:
+                  st,v=outcomes[int(e)];k=int(I[e])
+                  row={'e':int(e),'k':k,'year':int(dates[k].year),'date':str(dates[k].date()),'code':codes[int(S[e])],'industry':industry[e],'status':st,'net':v,'cap':A[e,8],'amount20':A[e,3],'atr':volatility[e],'turn20':A[e,2],'room60':A[e,43]}
+                  row.update(dict(zip(names,m[e])));rows.append(row)
+              df=pd.DataFrame(rows)
+              df['shape']=np.where(df.compression.notna()&df.recovery.notna(),np.where(df.compression<1,np.where(df.recovery>=1,'U','DOWN'),np.where(df.recovery>=1,'UP','INVERTED_U')),'UNCLASSIFIED')
+              df['age_band']=pd.cut(df.age,[14,20,40,60],labels=False)
+              df.to_csv(f'phase01/{pool}_events.csv',index=False)
+              tables[pool]=df
+              emit('PHASE_POOL',{'pool':pool,**stats0(df),'classifiable':int((df['shape']!='UNCLASSIFIED').sum()),'missing_history':int(df.limit60.isna().sum()),'no_hit':int((df.limit60==0).sum())})
+              for period in ('FULL',2025,2026):
+                  v=df if period=='FULL' else df[df.year==period]
+                  for age in [(15,60),(21,40)]:
+                      w=v[v.age.between(*age)]
+                      for shape in ('U','DOWN','UP','INVERTED_U'):
+                          u=w[w['shape']==shape]
+                          emit('PHASE_CELL',{'pool':pool,'period':str(period),'age':list(age),'shape':shape,**stats0(u),'compression_median':float(u.compression.median()) if len(u) else None,'recovery_median':float(u.recovery.median()) if len(u) else None})
+          def cov(e):
+              x=A[e];z=m[e]
+              if not np.isfinite([x[8],x[3],volatility[e],x[2],x[43],z[0],z[1]]).all() or x[8]<=0 or x[3]<=0:return None
+              return np.array([np.log(x[8])/.5,np.log(x[3])/.7,volatility[e]/.025,x[2]/3,x[43]/.15,z[0]/2,z[1]/10])
+          cv={int(e):cov(int(e)) for e in ee}
+          contrasts={'U_VS_OTHERS':(('U',),('DOWN','UP','INVERTED_U')),'RECOVERY_AFTER_COMPRESSION':(('U',),('DOWN',)),'RECOVERY_WITHOUT_COMPRESSION':(('UP',),('INVERTED_U',))}
+          def effects(pairs,bonf=9):
+              return {n:stat([x[0] for x in pairs],[x[j] for x in pairs],bonf) for j,n in enumerate(('net','tail10','loss8'),1)}
+          matches=[]
+          for pool,df in tables.items():
+              base=df[df['shape']!='UNCLASSIFIED']
+              for period in ('FULL',2025,2026):
+                  v=base if period=='FULL' else base[base.year==period]
+                  for age in [(15,60),(21,40)]:
+                      w=v[v.age.between(*age)]
+                      # Same-date and age-band contrasts; average within group then date.
+                      for name,(high,low) in contrasts.items():
+                          pairs=[]
+                          for (k,band),g in w.groupby(['k','age_band']):
+                              x=g[g['shape'].isin(high)].dropna(subset=['net']);y=g[g['shape'].isin(low)].dropna(subset=['net'])
+                              if len(x) and len(y):pairs.append((int(k),float(x.net.mean()-y.net.mean()),float((x.net>=.1).mean()-(y.net>=.1).mean()),float((x.net<=-.08).mean()-(y.net<=-.08).mean())))
+                          emit('PHASE_DATE',{'pool':pool,'period':str(period),'age':list(age),'contrast':name,'strata':len(pairs),'effects':effects(pairs)})
+                      # Difference-in-differences only dates/age strata where four groups coexist.
+                      pairs=[]
+                      for (k,band),g in w.groupby(['k','age_band']):
+                          cells=[g[g['shape']==p].dropna(subset=['net']).net.to_numpy() for p in ('U','DOWN','UP','INVERTED_U')]
+                          if all(len(x) for x in cells):
+                              def dd(fn):
+                                  a,b,c,d=[float(fn(x).mean()) for x in cells];return a-b-c+d
+                              pairs.append((int(k),dd(lambda x:x),dd(lambda x:x>=.1),dd(lambda x:x<=-.08)))
+                      emit('PHASE_INTERACTION',{'pool':pool,'period':str(period),'age':list(age),'strata':len(pairs),'effects':effects(pairs)})
+              for name,(high,low) in contrasts.items():
+                  by={(int(k),int(band)):g.e.tolist() for (k,band),g in base[base['shape'].isin(low)].groupby(['k','age_band'])}
+                  for row in base[base['shape'].isin(high)].itertuples():
+                      e=int(row.e);x=cv[e];k=int(row.k)
+                      if x is None:continue
+                      choices=[(float(np.linalg.norm(x-cv[f])),codes[int(S[f])],f) for f in by.get((k,int(row.age_band)),[]) if cv[f] is not None and S[e]!=S[f]]
+                      if not choices:continue
+                      dist,_,f=min(choices);s1,r1=outcomes[e];s2,r2=outcomes[f]
+                      matches.append({'pool':pool,'contrast':name,'e':e,'control':f,'k':k,'year':int(row.year),'age':row.age,'distance':dist,'net1':r1,'net2':r2,'status1':s1,'status2':s2})
+          md=pd.DataFrame(matches);md.to_csv('phase01/matches.csv',index=False)
+          for pool in pools:
+              for name in contrasts:
+                  v=md[(md.pool==pool)&(md.contrast==name)]
+                  for period in ('FULL',2025,2026):
+                      w=v if period=='FULL' else v[v.year==period]
+                      for subset,u in [('ALL',w),('CLOSE',w[w.distance<=1]),('AGE21_40',w[w.age.between(21,40)]),('AGE21_40_CLOSE',w[w.age.between(21,40)&(w.distance<=1)])]:
+                          ok=u.dropna(subset=['net1','net2'])
+                          pairs=[(int(row.k),float(row.net1-row.net2),int(row.net1>=.1)-int(row.net2>=.1),int(row.net1<=-.08)-int(row.net2<=-.08)) for row in ok.itertuples()]
+                          emit('PHASE_MATCH',{'pool':pool,'contrast':name,'period':str(period),'subset':subset,'matched':len(u),'valid':len(ok),'unique_controls':int(ok.control.nunique()),'median_distance':float(u.distance.median()) if len(u) else None,'effects':effects(pairs)})
+          # Frozen ledger verification and descriptive extreme outcomes; no new trading arms.
+          z=run31(F,'FIXED',first,last,50)
+          assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+          lookup={(codes[int(S[e])],int(I[e])):e for e in Fids}
+          td=pd.DataFrame([{**t,**dict(zip(names,m[lookup[(t['code'],int(t['entry'])-1)]]))} for t in z['trades']]).sort_values('ret',ascending=False)
+          td['shape']=np.where(td.compression.notna()&td.recovery.notna(),np.where(td.compression<1,np.where(td.recovery>=1,'U','DOWN'),np.where(td.recovery>=1,'UP','INVERTED_U')),'UNCLASSIFIED')
+          td.to_csv('phase01/baseline_trades.csv',index=False)
+          for name,v in [('TOP10',td.head(10)),('BOTTOM10',td.tail(10)),('ALL',td)]:
+              emit('PHASE_TAIL',{'group':name,'n':len(v),'shapes':v['shape'].value_counts().to_dict(),'compression_median':float(v.compression.median()) if v.compression.notna().any() else None,'recovery_median':float(v.recovery.median()) if v.recovery.notna().any() else None})
+          emit('PHASE_COMPLETE',{'pools':{k:len(v) for k,v in pools.items()},'matches':len(md),'baseline_closed':len(td),'status':'exploratory, no production change'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'phase01','exec')
+          Path('phase01/experiment.py').write_text(final)
+          print('PHASE_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run turnover phase analysis
+        run: python -u phase01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-phase01
+          path: phase01/
