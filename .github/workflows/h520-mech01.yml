@@ -1,0 +1,181 @@
+name: H520-MECH01 recognition and correction mechanisms
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-mech01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p mech01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          marker='for i in np.flatnonzero(mask):'
+          assert code.count(marker)==1
+          code=code.replace(marker,textwrap.indent(textwrap.dedent('''
+          # Prior 60 sessions exclude signal day; correction excludes latest 5 sessions.
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)
+          lim=np.where(clean,(cl>=upper-1e-8).astype(float),np.nan)
+          near=np.where(clean,(ret1>=.07).astype(float),np.nan)
+          av60=lag(rolling(amt,60),1)/1e8
+          vv=np.where(clean,vol,np.nan)
+          downvol=rolling(np.where(clean,np.where(ret1<0,vv,0),np.nan),15)
+          upvol=rolling(np.where(clean,np.where(ret1>0,vv,0),np.nan),15)
+          dn=rolling(np.where(clean,(ret1<0).astype(float),np.nan),15)
+          un=rolling(np.where(clean,(ret1>0).astype(float),np.nan),15)
+          downavg=np.divide(downvol,dn,out=np.full(len(dates),np.nan),where=dn>0)
+          upavg=np.divide(upvol,un,out=np.full(len(dates),np.nan),where=un>0)
+          draw=lag(ac,5)/lag(ac,20)-1
+          relative=draw-(lag(im_c,5)/lag(im_c,20)-1)
+          correction_ok=lag(rolling(clean.astype(float),15),5)==1
+          with np.errstate(divide='ignore',invalid='ignore'):
+              mechanism[si]=np.column_stack([lag(60*rolling(lim,60),1),lag(60*rolling(near,60),1),av60,np.where(correction_ok,draw,np.nan),np.where(correction_ok,relative,np.nan),lag(downavg/upavg,5),lag(rolling(vv,15),5)/lag(rolling(vv,60),20),ac/lag(ac,5)/(im_c/lag(im_c,5))-1])
+          '''),'    ')+ '    '+marker if False else marker)
+          # Explicit indentation at loop scope.
+          marker='    for i in np.flatnonzero(mask):'
+          assert code.count(marker)==1
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)
+          lim=np.where(clean,(cl>=upper-1e-8).astype(float),np.nan)
+          near=np.where(clean,(ret1>=.07).astype(float),np.nan)
+          av60=lag(rolling(amt,60),1)/1e8
+          vv=np.where(clean,vol,np.nan)
+          downvol=rolling(np.where(clean,np.where(ret1<0,vv,0),np.nan),15)
+          upvol=rolling(np.where(clean,np.where(ret1>0,vv,0),np.nan),15)
+          dn=rolling(np.where(clean,(ret1<0).astype(float),np.nan),15)
+          un=rolling(np.where(clean,(ret1>0).astype(float),np.nan),15)
+          downavg=np.divide(downvol,dn,out=np.full(len(dates),np.nan),where=dn>0)
+          upavg=np.divide(upvol,un,out=np.full(len(dates),np.nan),where=un>0)
+          draw=lag(ac,5)/lag(ac,20)-1
+          relative=draw-(lag(im_c,5)/lag(im_c,20)-1)
+          correction_ok=lag(rolling(clean.astype(float),15),5)==1
+          with np.errstate(divide='ignore',invalid='ignore'):
+              mechanism[si]=np.column_stack([lag(60*rolling(lim,60),1),lag(60*rolling(near,60),1),av60,np.where(correction_ok,draw,np.nan),np.where(correction_ok,relative,np.nan),lag(downavg/upavg,5),lag(rolling(vv,15),5)/lag(rolling(vv,60),20),ac/lag(ac,5)/(im_c/lag(im_c,5))-1])
+          ''').strip('\n')
+          code=code.replace(marker,textwrap.indent(add,'    ')+'\n'+marker)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('mech01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('mech01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          C=original_select(q,False,ordinaryfull&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573
+          assert not set(B)&set(C)
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          features=dict(zip(('limit60','up7_60','prior_amount60','correction15','correction_relative15','down_up_volume15','correction_volume_vs_prior60','rebound_relative5'),m.T))
+          features.update({'amount20':A[:,3],'turn20':A[:,2],'atr_rel':volatility,'room60':A[:,43],'eff_asym10':A[:,37],'eff_net10':A[:,38],'eff_asym20':A[:,39],'overhead60':A[:,46]})
+          market=pd.concat(market_rows,ignore_index=True).groupby('k')[['up','n_r']].sum()
+          breadth=(market.up/market.n_r.replace(0,np.nan)).reindex(np.arange(len(dates))).to_numpy()
+          features['breadth']=breadth[I]
+          pools={'F60':Fids,'B02':B,'ORDINARY':C}
+          emit('MECH_PROTOCOL',{'scope':'same development snapshot; no strategy modification','pools':{k:len(v) for k,v in pools.items()},'label':'next-open to signal+5 close, 50bps per side, executable endpoint proxy, not actual account or STOP8; excess versus CSI1000 same window','recognition':'prior 60 sessions excluding signal day; limit close proxy, >=7% days, mean amount','correction':'t-20 to t-5; correction volume relative to preceding 60 days ending t-20; down/up average volume on correction days; no future info','comparison':'fixed date within-pool high vs low using pooled period median as descriptive grouping (not tradable cutoff); separate same-date comparisons when both strata present; same-day nearest ordinary controls on log cap, ATR, turnover, prior 5/20 returns; no outcomes used to match; report missing and endpoint attrition','limits':'exploratory reused data, daily proxies not observed capital flow or causal identification; 17 features, multiple tests; 20-session block bootstrap'})
+          ee=np.unique(np.concatenate(list(pools.values())))
+          outcomes={int(e):panel_value(int(e),50,last) for e in ee}
+          def table(ids):
+              rows=[]
+              for e in ids:
+                  status,v=outcomes[int(e)]
+                  k=int(I[e]);ix=im_c[k+5]/im_o[k+1]-1 if k+5<len(dates) else np.nan
+                  r={'e':int(e),'k':k,'date':str(dates[k].date()),'year':int(dates[k].year),'code':codes[int(S[e])],'industry':industry[e],'status':status,'net':v,'excess':v-ix if v is not None else np.nan,'cap':A[e,8],'g5':A[e,6],'g20':A[e,7]}
+                  r.update({name:float(x[e]) for name,x in features.items()})
+                  rows.append(r)
+              return pd.DataFrame(rows)
+          def stats0(df):
+              v=df.dropna(subset=['net'])
+              return {'events':len(df),'valid':len(v),'dates':int(v.k.nunique()),'mean':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'excess':float(v.excess.mean()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None,'status':df.status.value_counts().to_dict()}
+          for pool,ids in pools.items():
+              d=table(ids)
+              d.to_csv(f'mech01/{pool}_events.csv',index=False)
+              emit('MECH_POOL',{'pool':pool,**stats0(d)})
+              for period in ('FULL',2025,2026):
+                  dd=d if period=='FULL' else d[d.year==period]
+                  for name in features:
+                      # Median estimated before filtering outcome availability.
+                      v=dd[np.isfinite(dd[name])].copy()
+                      if not len(v):continue
+                      med=float(v[name].median())
+                      # Discrete recognition counts: positive vs zero when median is zero.
+                      high=v[name]>med if name in ('limit60','up7_60') and med==0 else v[name]>=med
+                      h=v[high];l=v[~high]
+                      pair=[]
+                      for k,g in v.assign(high=high).groupby('k'):
+                          x=g[g.high].dropna(subset=['net']);y=g[~g.high].dropna(subset=['net'])
+                          if len(x) and len(y):pair.append((k,x.net.mean()-y.net.mean(),(x.net>=.1).mean()-(y.net>=.1).mean(),(x.net<=-.08).mean()-(y.net<=-.08).mean()))
+                      ks=[x[0] for x in pair]
+                      effects={lab:stat(ks,[x[j] for x in pair],len(features)) for j,lab in enumerate(('net','tail10','loss8'),1)} if period=='FULL' else {lab:float(np.mean([x[j] for x in pair])) if pair else None for j,lab in enumerate(('net','tail10','loss8'),1)}
+                      emit('MECH_FACTOR',{'pool':pool,'period':str(period),'feature':name,'median':med,'missing':len(dd)-len(v),'high':stats0(h),'low':stats0(l),'paired_dates':len(pair),'same_date_effect':effects})
+          # Exact same date, nearest control in fixed scaled covariates; with replacement.
+          # Choose match before looking at endpoint; no substitute on blocked outcomes.
+          byday=defaultdict(list)
+          for e in C:byday[int(I[e])].append(int(e))
+          matches=[]
+          def cov(e):
+              a=A[e]
+              return np.asarray([np.log(a[8])/.5,volatility[e]/.025,a[2]/3,a[6]/2,a[7]/10]) if np.isfinite(a[8]) and a[8]>0 else np.full(5,np.nan)
+          for pool,ids in [('F60',Fids),('B02',B)]:
+              for e in ids:
+                  x=cov(e)
+                  if not np.isfinite(x).all():continue
+                  candidates=[]
+                  for f in byday[int(I[e])]:
+                      y=cov(f)
+                      if np.isfinite(y).all():candidates.append((float(np.linalg.norm(x-y)),codes[int(S[f])],f))
+                  if not candidates:continue
+                  dist,_,f=min(candidates)
+                  st1,r1=outcomes[int(e)];st2,r2=outcomes[f]
+                  row={'pool':pool,'e':int(e),'control':f,'k':int(I[e]),'year':int(dates[I[e]].year),'distance':dist,'same_industry':bool(industry[e] is not None and industry[e]==industry[f]),'status1':st1,'status2':st2,'net1':r1,'net2':r2}
+                  for name,x in features.items():row[name]=float(x[e]);row['control_'+name]=float(x[f])
+                  matches.append(row)
+          md=pd.DataFrame(matches)
+          md.to_csv('mech01/matched_controls.csv',index=False)
+          for pool in ('F60','B02'):
+              for period in ('FULL',2025,2026):
+                  v=md[md.pool==pool]
+                  if period!='FULL':v=v[v.year==period]
+                  for subset,w in [('ALL',v),('DIST_LE_1',v[v.distance<=1]),('SAME_INDUSTRY',v[v.same_industry])]:
+                      ok=w.dropna(subset=['net1','net2'])
+                      emit('MECH_MATCH',{'pool':pool,'period':str(period),'subset':subset,'matched':len(w),'valid':len(ok),'unique_controls':int(ok.control.nunique()),'distance_median':float(w.distance.median()) if len(w) else None,'net_diff':stat(ok.k.tolist(),(ok.net1-ok.net2).tolist()),'tail10_diff':stat(ok.k.tolist(),((ok.net1>=.1).astype(float)-(ok.net2>=.1).astype(float)).tolist()),'loss8_diff':stat(ok.k.tolist(),((ok.net1<=-.08).astype(float)-(ok.net2<=-.08).astype(float)).tolist())})
+          emit('MECH_COMPLETE',{'features':len(features),'pools':{k:len(v) for k,v in pools.items()},'matched':len(md),'status':'exploratory mechanism evidence only'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'mech01','exec')
+          Path('mech01/experiment.py').write_text(final)
+          print('MECH_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run mechanism analysis
+        run: python -u mech01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-mech01
+          path: mech01/
