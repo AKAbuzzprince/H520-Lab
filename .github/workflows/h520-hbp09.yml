@@ -1,0 +1,140 @@
+name: H520-HBP09 fixed directional composite
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-hbp09.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  joint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp01
+          run-id: 48583389558
+          github-token: ${{ github.token }}
+          path: hbp01
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp02
+          run-id: 48584458562
+          github-token: ${{ github.token }}
+          path: hbp02
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp05
+          run-id: 48586684860
+          github-token: ${{ github.token }}
+          path: hbp05
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp06
+          run-id: 48589334075
+          github-token: ${{ github.token }}
+          path: hbp06
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp07
+          run-id: 48592571787
+          github-token: ${{ github.token }}
+          path: hbp07
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: eco01r
+      - name: Test fixed positive equal-weight directional composite
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p hbp09
+          cat > hbp09/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(x):
+              x=np.asarray(x,float);x=x[np.isfinite(x)]
+              return float(x.mean()) if len(x) else None
+          emit('HBP09_PROTOCOL',{'scope':'final HBP diagnostic: test whether failure of learned HBP08 weights reflects unstable fitting rather than original positive directional hypothesis. Freeze all five original positive score directions, equal-weight their date ranks; no fitting, sign reversal, subsets or threshold search. Same cached common cooled B02 sample and F60, no outcome-dependent exclusion at selection. Test same 2019-26 blocks for comparability.','rule':'baseline top ATR (original turn20,amount20,code tiebreak); challenger top equal-weight five HBP percentile ranks, original ATR tiebreak; this is a pure directional composite diagnostic, not an incremental control-adjusted causal test. Rank features on full feature-known cooled B02 each date, same as HBP08, not F60 alone. No change of holding period, no account replay.','primary':'COOLED and F60 net and industry log excess, four paired tests with Bonferroni4, 5000 circular60-calendar bootstrap. Report changed days, same-pick zeros, missing outcomes, periods, zero best two and leave-block-out. Multicandidate dates only. History repeatedly explored; no independent holdout; even positive result would not authorize strategy promotion. Finish HBP history after this test.'})
+          def load(n):
+              p=list(Path(n).rglob('events.csv.gz'));assert len(p)==1
+              z=pd.read_csv(p[0]);assert len(z)==12558 and not z.duplicated(['date','code']).any()
+              return z
+          A=load('hbp01')
+          A=A[['date','code','block','cooled','F60','net','iexc','atr','turn20','amount20','room60','prior15','g5','limit60','age','ref_shape','contra_nolimit']].copy()
+          for n,score in [('hbp02','breakout'),('hbp05','retained_nolimit'),('hbp06','absorb_nolimit'),('hbp07','joint_fraction')]:
+              z=load(n)[['date','code','net','iexc','cooled','F60',score]]
+              A=A.merge(z,on=['date','code'],validate='one_to_one',suffixes=('','_check'))
+              assert len(A)==12558
+              for c in ('net','iexc','cooled','F60'):
+                  assert np.allclose(A[c],A[c+'_check'],atol=1e-10,rtol=0,equal_nan=True),c
+                  del A[c+'_check']
+          assert int(A.F60.sum())==1624
+          A=A[A.cooled==1].copy()
+          A['U']=((A.ref_shape=='U')&A.age.between(21,40)).astype(float)
+          base=['atr','turn20','amount20','room60','prior15','g5','limit60','U']
+          extra=['contra_nolimit','breakout','retained_nolimit','absorb_nolimit','joint_fraction']
+          cols=base+extra
+          known=np.isfinite(A[cols].to_numpy(float)).all(axis=1)
+          emit('HBP09_QA',{'cooled_total':len(A),'cooled_known':int(known.sum()),'F60_total':int(A.F60.sum()),'F60_known':int(A.loc[known,'F60'].sum()),'unknown_by_feature':{c:int((~np.isfinite(A[c])).sum()) for c in cols}})
+          A=A[known].copy()
+          R=A.groupby('date')[cols].rank(method='average',pct=True)
+          R=R-R.groupby(A.date).transform('mean')
+          for pool,g in [('COOLED',A),('F60',A[A.F60==1])]:
+              emit('HBP09_CORRELATION',{'pool':pool,'events':len(g),'pearson':g[extra].corr().to_dict(),'spearman':g[extra].corr(method='spearman').to_dict(),'date_centered_rank':R.loc[g.index,extra].corr().to_dict()})
+          p=list(Path('eco01r').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(A.date)<=set(ix)
+          A['idx']=A.date.map(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          rows=[]
+          for b in blocks[1:]:
+              T=A[A.block==b].copy()
+              T['PLUS']=R.loc[T.index,extra].mean(axis=1)
+              for pool,z in [('COOLED',T),('F60',T[T.F60==1])]:
+                  for date,g in z.groupby('date'):
+                      if len(g)<2:continue
+                      picks={'BASE':g.sort_values(['atr','turn20','amount20','code'],ascending=[False,False,False,True]).iloc[0],
+                             'PLUS':g.sort_values(['PLUS','atr','turn20','amount20','code'],ascending=[False,False,False,False,True]).iloc[0]}
+                      picks['ATR']=picks['BASE']
+                      row={'pool':pool,'date':date,'block':b,'candidates':len(g),'changed':bool(picks['BASE'].code!=picks['PLUS'].code)}
+                      for m,v in picks.items():
+                          row[m+'_code']=v.code
+                          for y in ('net','iexc'):row[m+'_'+y]=v[y]
+                      rows.append(row)
+          D=pd.DataFrame(rows);assert not D.duplicated(['pool','date']).any()
+          D.to_csv('hbp09/picks.csv',index=False)
+          rng=np.random.default_rng(520725)
+          draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          result=[]
+          for pool,g in D.groupby('pool'):
+              for y in ('net','iexc'):
+                  a='BASE_'+y;b='PLUS_'+y
+                  w=g.dropna(subset=[a,b]).copy();w['delta']=w[b]-w[a]
+                  assert (w.loc[~w.changed,'delta']==0).all()
+                  v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w.delta
+                  bs=[]
+                  if len(w)>=100:
+                      for j in draws:
+                          z=v[j];z=z[np.isfinite(z)]
+                          if len(z)>=100:bs.append(float(z.mean()))
+                  def stats(q):
+                      return {'days':len(q),'changed_days':int(q.changed.sum()),'baseline':mean(q[a]),'augmented':mean(q[b]),'delta':mean(q.delta),'changed_delta':mean(q.loc[q.changed,'delta'])}
+                  stress=w.delta.copy();stress.loc[stress[stress>0].nlargest(2).index]=0
+                  q=w.dropna(subset=['ATR_'+y])
+                  row={'pool':pool,'endpoint':y,'all_test_days':len(g),**stats(w),'baseline_only_known':int((g[a].notna()&g[b].isna()).sum()),'augmented_only_known':int((g[b].notna()&g[a].isna()).sum()),'both_unknown':int((g[a].isna()&g[b].isna()).sum()),'ci_adjusted':np.quantile(bs,[.025/4,1-.025/4]).tolist() if len(bs)>=2500 else None,'bootstrap_valid':len(bs),'zero_best_two':mean(stress),'atr_common':{'days':len(q),'atr':mean(q['ATR_'+y]),'baseline':mean(q[a]),'augmented':mean(q[b])},'periods':{b:stats(w[w.block==b]) for b in blocks[1:]},'leave_block_out':{b:stats(w[w.block!=b]) for b in blocks[1:]}}
+                  result.append(row);emit('HBP09_PRIMARY',row)
+          pd.json_normalize(result).to_csv('hbp09/effects.csv',index=False)
+          emit('HBP09_COMPLETE',{'primary_tests':4,'status':'final historical directional diagnostic, no promotion or further HBP tuning'})
+          PY
+          python -m py_compile hbp09/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u hbp09/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-hbp09
+          path: hbp09/
