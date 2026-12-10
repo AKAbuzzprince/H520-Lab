@@ -8,19 +8,19 @@ from datetime import date, timedelta
 
 def pir01(sessions, bars, signal, *, clean61, certified):
     """Exact calendar prefix t-36..t-6 (31 closes, 30 returns).
-    sessions: 31 consecutive exchange dates supplied by certified calendar.
-    bars: same dates, adjusted_close, turn_pp, market_log_return, clean.
-    signal: signal date; caller also verifies calendar distance to t-6.
+    sessions: 37 consecutive exchange dates t-36..t supplied by certified calendar.
+    bars: first 31 dates only, adjusted_close, turn_pp, market_log_return, clean.
+    signal: last calendar date; no bars from t-5..t accepted.
     Reject missing, duplicate, extra or non-certified inputs; never impute.
     """
     if clean61 is not True or certified is not True:
         raise ValueError("upstream eligibility or provenance not certified")
-    if len(sessions)!=31 or len(bars)!=31:
+    if len(sessions)!=37 or len(bars)!=31:
         raise ValueError("exact 31-session feature prefix required")
     days=[date.fromisoformat(d) for d in sessions]
-    if any(a>=b for a,b in zip(days,days[1:])) or days[-1]>=date.fromisoformat(signal):
+    if any(a>=b for a,b in zip(days,days[1:])) or days[-1]!=date.fromisoformat(signal):
         raise ValueError("bad calendar ordering")
-    if [r["date"] for r in bars]!=list(sessions):
+    if [r["date"] for r in bars]!=list(sessions[:31]):
         raise ValueError("bar-calendar mismatch")
     if not all(r["clean"] is True for r in bars):
         raise ValueError("unclean history")
@@ -62,7 +62,7 @@ def fixture():
         prices.append(prices[-1]*math.exp(ret))
     rows=[dict(date=d,adjusted_close=p,turn_pp=4.,market_log_return=.001,clean=True)
           for d,p in zip(days[:31],prices)]
-    return days[:31],rows,days[36]
+    return days,rows,days[36]
 
 class Tests(unittest.TestCase):
     def calc(self,d,r,s):return pir01(d,r,s,clean61=True,certified=True)
@@ -96,6 +96,8 @@ class Tests(unittest.TestCase):
         with self.assertRaises(ValueError):self.calc(d,r[:-1],s)
         with self.assertRaises(ValueError):self.calc(d,r+[r[-1]],s)
         with self.assertRaises(ValueError):self.calc(d,r[::-1],s)
+        with self.assertRaises(ValueError):self.calc(d[:-1],r,s)
+        with self.assertRaises(ValueError):self.calc(d,r,d[-2])
         with self.assertRaises(ValueError):pir01(d,r,s,clean61=True,certified=False)
         r[5]["turn_pp"]=0
         with self.assertRaises(ValueError):self.calc(d,r,s)
