@@ -1,0 +1,19 @@
+# PIR02 prospective readiness protocol — 2026-12-11 (China)
+Status: SYNTHETIC_READINESS_ONLY / OBSERVATION_NOT_ACTIVATED / ALPHA_NOT_VALIDATED.
+This separate diagnostic does not alter primary H520 B02 prospective freeze, account rules, F60 scanner, or the holdout exclusion. User approved continuing the PIR research; no live orders, paid services or extended horizon are authorized.
+
+## Feasibility gate
+2026-12-10 through 2027-06-30 inclusive contains 145 weekdays before exchange holidays; subtract the mandatory 60 fresh exchange sessions and there are at most 85 signal dates. Original PIR requires >=100 valid dates per axis/endpoint, and CROSS also requires >=2 known F60 candidates per date. Consequently formal replication under the existing cutoff is mathematically impossible. Do not lower the gate, change endpoints, extend the cutoff, or report significance on this interval. If an additional horizon is separately approved, pre-register it before viewing the relevant new outcomes. No change to B02's separate 60-date/40-trade promotion gate.
+
+## Readiness code
+scripts/h520_pir01_kernel.py computes fixed E/L directional price responses from t-36..t-6 bars and a certified t-36..t exchange calendar. It accepts no t-5..t price bars, requires externally certified clean61 and provenance, rejects duplicate/misaligned/extra/missing records, and leaves insufficient up/down days and missing market returns unknown. It is a pure arithmetic kernel, not a feed admission or complete strategy engine. .github/workflows/h520-pir02-readiness.yml runs synthetic-only tests. No data fetch, archive activation or historical rerun in this diagnostic.
+
+## Observation specification (inactive until admission)
+Store all original clean61 cooled B02 events, including rejected/missing features, and preserve F60 as a separately defined shadow cohort, not the original B02 account. F60 membership must be independently reproduced from the exact frozen reference code and the full same-day eligible roster; manual candidate subset medians cannot substitute. Record raw score/control vector, full date cohort, source/identity/factor/industry provenance, feature version/hash, signal timestamp before outcomes, entry/exit status and realized diagnostic endpoints. No missing-value substitution. Use PIR01/PIR01R frozen definitions, controls, both scores, two axes, five-session net and industry log excess, exact endpoint blocking, original calendar-date weighting and 60-session circular block bootstrap seed 520731, 5000 draws, Bonferroni8, original pooled-SD and rank/conditioning gates. Preserve missing endpoints, censoring and blocked fills rather than retroactive event deletion. Do not compute inferential outputs when the original minimum date gate fails; coverage and descriptive counts only while observing. No portfolio allocation or candidate promotion from PIR.
+
+## Current admission blockers
+- Public daily feed workflow is active but its outputs are aggregate QA only. This is not evidence of a retained market archive or valid warmup; this turn did not verify a daily run receipt.
+- scripts/h520_private_archive.py explicitly rejects prospective dates, and scripts/h520_capture_local.py only captures raw same-day data locally without admission; neither proves durable deployed archive.
+- Require independent same-day exchange roster/status, stable security identity, adjustment factor/bridge continuity, industry membership and leave-one-out market benchmark parity, source permissions and a durable private archive, with session-by-session hashes.
+- Do not request Sep25-Dec09 historical prices/returns/corporate-action history, backfill missed sessions as prospective or admit Dec10R historical proxy data. No retroactive activation. Track missed/unknown sessions explicitly. Warmup credit not established.
+- The synthetic workflow and this protocol do not initiate live observation. No new provider queries authorized here.
