@@ -1,0 +1,163 @@
+name: H520-START05 limit age response and measurement control
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  age_response:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start01
+          run-id: 48565879356
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore pinned snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas==3.1.2 numpy==2.5.5
+      - name: Age response without selecting best window
+        run: |
+          mkdir -p start05
+          cat > start05/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(x):
+              v=np.asarray(x,float);v=v[np.isfinite(v)];return float(v.mean()) if len(v) else None
+          emit('START05_PROTOCOL',{'scope':'frozen START01 B02/F60; no new signal or age optimization. Historical exploratory, original 21..40 selected in prior research, not independent confirmation.','age':'last close-limit hit strictly before signal. Age1..60 raw age profile; U/DOWN only age>=15 as three non-overlapping five-day windows require at least15 days. ORIGINAL E=first5 after hit,M=all days between first and last5,L=last5 including signal; FIXED E,L identical, M=central consecutive5 days of original middle (earlier central choice if tie). Same contraction M<E and U=L>=M, DOWN=L<M. Exact original ratio/shape parity. Fixed middle may change economic meaning, not definitive isolation of duration.','curves':'nonoverlapping age bins 1..5,6..10,11..14,15..20,21..25,26..30,31..35,36..40,41..45,46..50,51..55,56..60; every integer age15..60 with centered +/-5-day neighborhood clipped at boundary, raw date-equal U minus DOWN on mixed same dates, plus separate pool means, counts. Overlapping windows descriptive, no best-window selection.','primary':'B02 adjusted interaction: U-DOWN net and industry log excess in 21..40 minus U-DOWN outside (15..20,41..60), ORIGINAL and FIXED, total4 tests. Date-equal regression with block fixed effects, age linear, U and window main effects, log ATR/turn20/amount20, ROOM60, prior15, g5, hit count. Complete endpoint and covariates; >=100 dates and >=20 observations and dates per U x window cell, full rank. 5000 circular60-session bootstrap Bonferroni4. F60 descriptive secondary. Per-block and leave-one-block-out contrasts. No causal or trade claim.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0]);assert len(B)==8865 and int(B['flag'].sum())==1624 and not B.duplicated(['date','code']).any()
+          B['event_id']=np.arange(len(B))
+          A=B[B.age.between(15,60)&B.limit60.ge(1)].copy()
+          assert A.age.mod(1).eq(0).all()
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2');c.execute("SET memory_limit='3GB'")
+          c.register('wanted',A[['event_id','code','date','age']])
+          q=c.execute("""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+            WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'
+          ), w AS (
+            SELECT w.event_id,w.code,w.age,d2.calendar_date trade_date,d2.k-d.k+CAST(w.age AS INTEGER) j
+            FROM wanted w JOIN d ON d.calendar_date=CAST(w.date AS DATE)
+            JOIN d d2 ON d2.k BETWEEN d.k-CAST(w.age AS INTEGER)+1 AND d.k
+          )
+          SELECT w.*,b.turn FROM w
+          JOIN security_master s ON w.code=s.baostock_code AND w.trade_date>=s.list_date AND (s.delist_date IS NULL OR w.trade_date<=s.delist_date)
+          LEFT JOIN bars b ON b.security_id=s.security_id AND b.trade_date=w.trade_date
+          ORDER BY event_id,j
+          """).df()
+          dates=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0]).dt.strftime('%Y-%m-%d').tolist();c.close()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(B.date)<=set(ix)
+          assert not q.duplicated(['event_id','j']).any()
+          rows=[]
+          def shape(e,m,l):
+              return ('U' if l>=m else 'DOWN') if m<e else ('UP' if l>=m else 'INVERTED_U')
+          for i,g in q.groupby('event_id',sort=False):
+              age=int(g.age.iloc[0]);assert np.array_equal(g.j.to_numpy(),np.arange(1,age+1))
+              x=g.turn.to_numpy(float);assert np.isfinite(x).all() and (x>0).all()
+              e=x[:5].mean();m=x[5:-5].mean();l=x[-5:].mean()
+              start=5+(age-15)//2
+              m5=x[start:start+5].mean()
+              assert 5<=start and start+5<=age-5
+              rows.append({'event_id':i,'E':e,'M':m,'L':l,'M_fixed':m5,'compression_check':m/e,'recovery_check':l/m,'ORIGINAL':shape(e,m,l),'FIXED':shape(e,m5,l)})
+          R=pd.DataFrame(rows);assert len(R)==len(A) and not R.duplicated('event_id').any()
+          A=A.merge(R,on='event_id',validate='one_to_one')
+          assert np.allclose(A.compression,A.compression_check,atol=1e-10,rtol=0)
+          assert np.allclose(A.recovery,A.recovery_check,atol=1e-10,rtol=0)
+          assert (A.ORIGINAL==A['shape']).all()
+          assert int((A.age.between(21,40)&(A.ORIGINAL=='U')).sum())==463
+          assert int((A.age.between(21,40)&(A.ORIGINAL=='DOWN')).sum())==1966
+          emit('START05_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'age15_60':len(A),'fixed_same_shape':mean((A.ORIGINAL==A.FIXED).astype(float)),'original_shape_parity':True,'max_compression_error':float(np.max(np.abs(A.compression-A.compression_check))),'max_recovery_error':float(np.max(np.abs(A.recovery-A.recovery_check)))})
+          A.to_csv('start05/events.csv.gz',index=False,compression='gzip')
+          bins=[(1,5),(6,10),(11,14),(15,20),(21,25),(26,30),(31,35),(36,40),(41,45),(46,50),(51,55),(56,60)]
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          endpoints=['net','iexc','LAUNCH','FAIL']
+          def dayvalues(g,y):
+              z=g.groupby('date')[y].agg(['size','count','mean'])
+              return z.loc[z['size']==z['count'],'mean']
+          def paired(g,mode,y):
+              u=dayvalues(g[g[mode]=='U'],y);d=dayvalues(g[g[mode]=='DOWN'],y)
+              return (u-d).dropna()
+          def cell(g):
+              return {'events':len(g),'days':int(g.date.nunique()),'valid_net':int(g.net.notna().sum()),'net':mean(dayvalues(g,'net')),'iexc':mean(dayvalues(g,'iexc')),'launch':mean(dayvalues(g,'LAUNCH')),'fail':mean(dayvalues(g,'FAIL'))}
+          curves=[]
+          for pool,p,p0 in [('B02',A,B),('F60',A[A['flag']==1],B[B['flag']==1])]:
+              for lo,hi in bins:
+                  emit('START05_AGE',{'pool':pool,'lo':lo,'hi':hi,**cell(p0[p0.age.between(lo,hi)])})
+              for mode in ('ORIGINAL','FIXED'):
+                  for kind,intervals in [('BIN',[(lo,hi,None) for lo,hi in bins if lo>=15]),('CURVE',[(max(15,k-5),min(60,k+5),k) for k in range(15,61)])]:
+                      for lo,hi,k in intervals:
+                          g=p[p.age.between(lo,hi)]
+                          row={'pool':pool,'mode':mode,'kind':kind,'lo':lo,'hi':hi,'age':k,'U':cell(g[g[mode]=='U']),'DOWN':cell(g[g[mode]=='DOWN']),'paired':{y:{'days':len(paired(g,mode,y)),'effect':mean(paired(g,mode,y))} for y in endpoints}}
+                          curves.append(row)
+                          if kind=='BIN':emit('START05_BIN',row)
+          pd.json_normalize(curves).to_csv('start05/age_curves.csv',index=False)
+          for col in ('atr','turn20','amount20'):
+              A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          A['window']=A.age.between(21,40).astype(float)
+          controls=['age','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','limit60']
+          rng=np.random.default_rng(520714)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          def fit(G,H,w):
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=len(rhs) or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          results=[]
+          for pool,p in [('B02',A),('F60',A[A['flag']==1])]:
+              for mode in ('ORIGINAL','FIXED'):
+                  for y in ('net','iexc'):
+                      g=p[p[mode].isin(['U','DOWN'])].copy()
+                      g=g[np.isfinite(g[controls+[y]].to_numpy(float)).all(axis=1)].copy()
+                      g['U']=(g[mode]=='U').astype(float)
+                      g['interaction']=g.U*g.window
+                      cells={str((u,w)):{'events':int(((g.U==u)&(g.window==w)).sum()),'days':int(g.loc[(g.U==u)&(g.window==w),'date'].nunique())} for u in (0,1) for w in (0,1)}
+                      mu=g[controls].mean();sd=g[controls].std(ddof=0).replace(0,1)
+                      X=np.column_stack([np.ones(len(g)),g[['U','window','interaction']].to_numpy(float),((g[controls]-mu)/sd).to_numpy(float)])
+                      def design(mask):
+                          sub=g.loc[mask];Z=X[np.flatnonzero(np.asarray(mask))]
+                          present=[b for b in blocks if (sub.block==b).any()]
+                          Z=np.column_stack((Z,*[(sub.block==b).to_numpy(float) for b in present[1:]]))
+                          keep=np.r_[np.ones(4,bool),Z[:,4:].std(axis=0)>1e-12]
+                          Z=Z[:,keep];K=Z.shape[1];G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int)
+                          for date,ids in sub.groupby('date').indices.items():
+                              z=Z[ids];v=sub[y].to_numpy(float)[ids];j=ix[date]
+                              G[j]=z.T@z/len(ids);H[j]=z.T@v/len(ids);cnt[j]=len(ids)
+                          return G,H,cnt
+                      def estimate(mask,minimum):
+                          sub=g.loc[mask]
+                          ok=sub.date.nunique()>=minimum and all(sub.loc[(sub.U==u)&(sub.window==w),'date'].nunique()>=max(5,minimum//5) for u in (0,1) for w in (0,1))
+                          if not ok:return None,None,None,None
+                          G,H,cnt=design(mask);return fit(G,H,np.ones(N)),G,H,cnt
+                      beta,G,H,cnt=estimate(np.ones(len(g),bool),100)
+                      boots=[]
+                      if beta is not None and pool=='B02':
+                          for w in draws:
+                              if np.count_nonzero((cnt>0)&(w>0))<100:continue
+                              z=fit(G,H,w)
+                              if z is not None:boots.append(float(z[3]))
+                      periods={};loo={}
+                      for b in blocks:
+                          z,*_=estimate(g.block==b,20);periods[b]=float(z[3]) if z is not None else None
+                          z,*_=estimate(g.block!=b,100);loo[b]=float(z[3]) if z is not None else None
+                      row={'pool':pool,'mode':mode,'endpoint':y,'events':len(g),'days':int(g.date.nunique()),'cells':cells,'outside_U_effect':float(beta[1]) if beta is not None else None,'inside_U_effect':float(beta[1]+beta[3]) if beta is not None else None,'interaction':float(beta[3]) if beta is not None else None,'bootstrap_valid':len(boots),'ci_adjusted':np.quantile(boots,[.025/4,1-.025/4]).tolist() if len(boots)>=2500 else None,'periods':periods,'leave_block_out':loo}
+                      results.append(row);emit('START05_PRIMARY' if pool=='B02' else 'START05_SECONDARY',row)
+          pd.json_normalize(results).to_csv('start05/interactions.csv',index=False)
+          emit('START05_COMPLETE',{'events':len(A),'primary_tests':4,'curve_rows':len(curves),'status':'historical age-window diagnostic only; no promotion'})
+          PY
+          python -m py_compile start05/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start05/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start05
+          path: start05/
