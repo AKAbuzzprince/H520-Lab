@@ -1,0 +1,150 @@
+name: H520-START10 historical touch versus sealed limit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start10.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  distinction:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start09
+          run-id: 48576429278
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore pinned snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas==3.1.2 numpy==2.5.5
+      - name: Compare historical limit recognition within nonlimit anchors
+        run: |
+          mkdir -p start10
+          cat > start10/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('START10_PROTOCOL',{'scope':'frozen START09 latest large NONLIMIT anchor (2165 stock-date events). Three disjoint prior60-session histories excluding signal date: NEVER_TOUCH=no exact high at rounded 10% upper and no close hit; TOUCH_ONLY=at least one exact high at upper and zero close hits; SEALED=at least one close hit per original definition. Close hit >= rounded upper, touch abs(high-upper)<=1e-8. No optimized cutoff; report high above theoretical upper as quality diagnostic. Reproduce every prior close hit count.','primary':'within-date date-equal OLS on all anchor ages15..60 and all four turnover shapes, only dates with >=2 history types, complete relevant endpoints and finite controls. Two contrasts SEALED minus TOUCH_ONLY and TOUCH_ONLY minus NEVER_TOUCH, net and industry log excess, Bonferroni4. Controls age, age21..40 indicator, U/DOWN/UP/INVERTED_U (DOWN reference), U*window, log ATR, log turn20, log amount20, room60, prior15, g5, log anchor turnover, anchor gain, large60 count. Historical association not causal; all-shape estimate not evidence specific to U. >=100 dates and >=20 dates each group, rank and condition guard, 5000 circular60-session full calendar bootstrap. Same-day comparisons only, no new strategy.','secondary':'U plus age21..40 target subgroup, raw and cooled descriptive date and event means, same-date pair differences, per-block and leave-block-out for full model. Separate the latest nonlimit anchor itself touching upper from older touches in diagnostic counts; no claim of independent information beyond exact price path. Previously explored history, no independent holdout.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0]);A=B[B.anchor=='LARGE_NONLIMIT'].copy().reset_index(drop=True)
+          assert len(A)==2165 and A.cohort.value_counts().to_dict()=={'MIXED':1129,'PURE':1036} and not A.duplicated(['date','code']).any()
+          A['event_id']=np.arange(len(A))
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2');c.execute("SET memory_limit='3GB'")
+          c.register('wanted',A[['event_id','code','date','hit_date']])
+          q=c.execute("""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k
+            FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'
+          ), w AS (
+            SELECT w.event_id,w.code,w.hit_date,d2.calendar_date trade_date,d2.k-d.k j
+            FROM wanted w JOIN d ON d.calendar_date=CAST(w.date AS DATE)
+            JOIN d d2 ON d2.k BETWEEN d.k-60 AND d.k-1
+          )
+          SELECT w.*,b.high,b.close,b.preclose,b.tradestatus,b.isST FROM w
+          JOIN security_master s ON w.code=s.baostock_code AND w.trade_date>=s.list_date AND (s.delist_date IS NULL OR w.trade_date<=s.delist_date)
+          LEFT JOIN bars b ON b.security_id=s.security_id AND b.trade_date=w.trade_date
+          ORDER BY event_id,j
+          """).df()
+          dates=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0]).dt.strftime('%Y-%m-%d').tolist();c.close()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(A.date)<=set(ix)
+          assert not q.duplicated(['event_id','j']).any()
+          rows=[]
+          for i,g in q.groupby('event_id',sort=False):
+              assert np.array_equal(g.j.to_numpy(),np.arange(-60,0))
+              hi,cl,pre,st,isST=[g[k].to_numpy(float) for k in ('high','close','preclose','tradestatus','isST')]
+              assert np.isfinite(np.r_[hi,cl,pre,st,isST]).all() and np.all(np.r_[hi,cl,pre]>0) and np.all(st==1) and np.all(isST==0)
+              upper=np.floor(pre*1.10*100+.50000001)/100
+              sealed=cl>=upper-1e-8;touch=np.abs(hi-upper)<=1e-8
+              anchor=(pd.to_datetime(g.trade_date).dt.strftime('%Y-%m-%d')==g.hit_date).to_numpy(bool)
+              assert anchor.sum()==1 and not sealed[anchor].any()
+              rows.append({'event_id':i,'sealed60':int(sealed.sum()),'touch60':int(touch.sum()),'touch_not_sealed60':int((touch&~sealed).sum()),'anchor_touch':int(touch[anchor].sum()),'other_touch':int((touch&~anchor).sum()),'high_above_upper60':int((hi>upper+1e-8).sum())})
+          R=pd.DataFrame(rows);assert len(R)==len(A)
+          A=A.merge(R,on='event_id',validate='one_to_one')
+          assert (A.sealed60==A.limit60).all()
+          A['history']=np.where(A.sealed60>0,'SEALED',np.where(A.touch60>0,'TOUCH_ONLY','NEVER_TOUCH'))
+          assert int((A.history=='SEALED').sum())==1129
+          emit('START10_QA',{'events':len(A),'sealed_count_parity':True,'history':A.history.value_counts().to_dict(),'high_above_upper_events':int((A.high_above_upper60>0).sum()),'anchor_touch_by_history':A.groupby('history').anchor_touch.sum().to_dict(),'touch_only_anchor_only':int(((A.history=='TOUCH_ONLY')&(A.anchor_touch==1)&(A.other_touch==0)).sum())})
+          A.to_csv('start10/events.csv.gz',index=False,compression='gzip')
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          def daymean(g,y):
+              z=g.groupby('date')[y].agg(['size','count','mean'])
+              return z.loc[z['size']==z['count'],'mean']
+          profiles=[]
+          for mode,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for region,r in [('ALL',p),('U21_40',p[(p['shape']=='U')&p.age.between(21,40)])]:
+                  for block in ['ALL',*blocks]:
+                      g=r if block=='ALL' else r[r.block==block]
+                      for history,h in g.groupby('history'):
+                          row={'mode':mode,'region':region,'block':block,'history':history,'events':len(h),'valid_net':int(h.net.notna().sum()),'dates':int(h.date.nunique()),'net_event':mean(h.net),'net_day':mean(daymean(h,'net')),'iexc_day':mean(daymean(h,'iexc'))}
+                          profiles.append(row)
+                          if block=='ALL' or (mode=='RAW' and region=='U21_40'):emit('START10_PROFILE',row)
+                  for x,y in [('SEALED','TOUCH_ONLY'),('TOUCH_ONLY','NEVER_TOUCH'),('SEALED','NEVER_TOUCH')]:
+                      for endpoint in ('net','iexc'):
+                          v=(daymean(r[r.history==x],endpoint)-daymean(r[r.history==y],endpoint)).dropna()
+                          emit('START10_PAIRED_RAW',{'mode':mode,'region':region,'contrast':x+'_vs_'+y,'endpoint':endpoint,'days':len(v),'effect':mean(v)})
+          pd.DataFrame(profiles).to_csv('start10/profiles.csv',index=False)
+          A['sealed']=(A.history=='SEALED').astype(float);A['touch']=(A.history=='TOUCH_ONLY').astype(float)
+          A['W']=A.age.between(21,40).astype(float)
+          for shape in ('U','UP','INVERTED_U'):A['s_'+shape]=(A['shape']==shape).astype(float)
+          A['UW']=A.s_U*A.W
+          for col in ('atr','turn20','amount20','anchor_turn'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          main=['sealed','touch','W','s_U','s_UP','s_INVERTED_U','UW']
+          controls=['age','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','ln_anchor_turn','anchor_return','large60']
+          A=A[np.isfinite(A[main+controls].to_numpy(float)).all(axis=1)].copy()
+          mu=A[controls].mean();sd=A[controls].std(ddof=0).replace(0,1);K=len(main)+len(controls)
+          histories=['NEVER_TOUCH','TOUCH_ONLY','SEALED']
+          def design(p,y):
+              G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int);cell=np.zeros((N,3),bool)
+              for date,g in p.groupby('date'):
+                  if g.history.nunique()<2 or not np.isfinite(g[y]).all():continue
+                  X=np.column_stack((g[main].to_numpy(float),((g[controls]-mu)/sd).to_numpy(float)))
+                  X=X-X.mean(axis=0);v=g[y].to_numpy(float);v=v-v.mean();j=ix[date]
+                  G[j]=X.T@X/len(g);H[j]=X.T@v/len(g);cnt[j]=len(g)
+                  for i,k in enumerate(histories):cell[j,i]=bool((g.history==k).any())
+              return G,H,cnt,cell
+          def fit(des,w,minimum=100):
+              G,H,cnt,cell=des;active=(cnt>0)&(w>0)
+              if active.sum()<minimum or np.any(cell[active].sum(axis=0)<max(5,minimum//5)):return None
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=K or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          def effects(b):
+              return None if b is None else {'sealed_vs_touch':float(b[0]-b[1]),'touch_vs_never':float(b[1]),'sealed_vs_never':float(b[0])}
+          rng=np.random.default_rng(520719)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          result=[]
+          for mode,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for y in ('net','iexc'):
+                  des=design(p,y);point=effects(fit(des,np.ones(N)));bs=[]
+                  if mode=='RAW' and point is not None:
+                      for w in draws:
+                          z=effects(fit(des,w))
+                          if z is not None:bs.append([z['sealed_vs_touch'],z['touch_vs_never']])
+                  periods={};loo={}
+                  for b in blocks:
+                      w=(block_id==b).astype(float);periods[b]=effects(fit(des,w,20));loo[b]=effects(fit(des,1-w))
+                  intervals={k:np.quantile(np.asarray(bs)[:,i],[.025/4,1-.025/4]).tolist() if len(bs)>=2500 else None for i,k in enumerate(('sealed_vs_touch','touch_vs_never'))}
+                  row={'mode':mode,'endpoint':y,'days':int((des[2]>0).sum()),'events':int(des[2].sum()),'cell_days':dict(zip(histories,des[3].sum(axis=0).tolist())),'point':point,'bootstrap_valid':len(bs),'ci_adjusted':intervals,'periods':periods,'leave_block_out':loo}
+                  result.append(row);emit('START10_PRIMARY' if mode=='RAW' else 'START10_SECONDARY',row)
+          pd.json_normalize(result).to_csv('start10/effects.csv',index=False)
+          emit('START10_COMPLETE',{'events':len(A),'primary_tests':4,'status':'historical touch versus seal diagnostic; no promotion'})
+          PY
+          python -m py_compile start10/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start10/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start10
+          path: start10/
