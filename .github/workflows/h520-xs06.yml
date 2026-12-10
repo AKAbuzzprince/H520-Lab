@@ -1,0 +1,180 @@
+name: H520-XS06 full cross-sectional discrimination
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ranking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-xs04
+          run-id: 48557505323
+          github-token: ${{ github.token }}
+          path: paths
+      - name: Full cross-sectional discrimination
+        run: |
+          python -m pip install --disable-pip-version-check pandas numpy
+          mkdir -p xs06
+          cat > xs06/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if len(v) else None
+          emit('XS06_PROTOCOL',{'scope':'historical exploratory diagnostic of XS05, exact same features, scores, dates, training cadence, candidate universe and complete-outcome rules. No new predictors or parameter tuning.','primary':'B02 six tests: NET10 pairwise concordance minus 0.5, NET10 minus NET9 concordance, NET10 top-minus-bottom return, each for net and industry log excess. Within-date equally weighted, concordance excludes tied realized outcomes and gives half-credit predicted ties. Top/bottom use deterministic order and both distinct when n>=2. 5000 circular60-session bootstrap, Bonferroni6. F60 secondary.','secondary':'rank groups for n>=4 using integer floor(n/4) stocks at each extreme and split middle at floor(n/2), top1 versus uniform, rank concordance by candidate count, changed picks contribution split into clipped center/upper/lower tails. Report period and leave-block-out stability, number of changed dates, remove largest two positive incremental dates as descriptive stress only. No trading rule promotion.'})
+          paths=list(Path('input').rglob('events.csv'));assert len(paths)==1
+          e=pd.read_csv(paths[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for b,(n,m) in expected.items():assert (int((B.block==b).sum()),int((F.block==b).sum()))==(n,m)
+          assert not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          assert len(B)==8865 and B['flag'].sum()==1624
+          pp=list(Path('calendar').rglob('market_states.csv'));assert len(pp)==1
+          cal=pd.read_csv(pp[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(B.date)<=set(ix)
+          pp=list(Path('paths').rglob('events.csv.gz'));assert len(pp)==1
+          q=pd.read_csv(pp[0],usecols=['date','code','intra15'])
+          assert len(q)==8865 and not q.duplicated(['date','code']).any() and np.isfinite(q.intra15).all()
+          B=B.merge(q,on=['date','code'],how='left',validate='one_to_one',sort=False)
+          assert len(B)==8865 and np.isfinite(B.intra15).all()
+          B['room_pref']=-B.room60
+          raw=['turn20','room_pref','atr','gap','convergence','prior15','vr','limit60','amount20','intra15']
+          assert set(raw+['net','iexc'])<=set(B.columns)
+          rank=['r_'+n for n in raw]
+          B[rank]=np.nan
+          group={}
+          G=np.zeros((N,10,10));H=np.zeros((N,10));train=np.zeros(N,bool)
+          cov=[]
+          for date,g in B.groupby('date',sort=True):
+              j=ix[date]
+              ok=len(g)>=2 and np.isfinite(g[raw].to_numpy(float)).all()
+              netok=bool(np.isfinite(g.net).all())
+              cov.append({'date':date,'block':g.block.iloc[0],'n':len(g),'feature_ok':bool(ok),'net_complete':netok})
+              if not ok:continue
+              X=(g[raw].rank(method='average').to_numpy(float)-1)/(len(g)-1)-.5
+              assert np.allclose(X.mean(axis=0),0)
+              B.loc[g.index,rank]=X
+              group[date]=g.index.to_numpy()
+              if netok:
+                  y=g.net.to_numpy(float);y=y-y.mean()
+                  G[j]=X.T@X/len(g);H[j]=X.T@y/len(g);train[j]=True
+          coverage=pd.DataFrame(cov);coverage.to_csv('xs06/coverage.csv',index=False)
+          emit('XS06_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'feature_complete_days':len(group),'training_eligible_days':int(train.sum()),'excluded_days':int((~coverage.feature_ok).sum())})
+          assert len(group)==1193 and int(train.sum())==1106
+          def fit(mask,d):
+              n=int(mask.sum())
+              gram=G[mask,:d,:d].sum(axis=0)/n
+              rhs=H[mask,:d].sum(axis=0)/n
+              return np.linalg.solve(gram+.01*np.eye(d),rhs)
+          B['up']=np.where(np.isfinite(B.net),(B.net>=.10).astype(float),np.nan)
+          B['loss']=np.where(np.isfinite(B.net),(B.net<=-.08).astype(float),np.nan)
+          rows=[];scores_all=[]
+          def order(g,score):
+              return g.sort_values([score,'turn20','amount20','code'],ascending=[False,False,False,True],kind='mergesort')
+          def concordance(score,y):
+              a,b=np.triu_indices(len(y),1)
+              sign_y=np.sign(y[a]-y[b]);ok=sign_y!=0
+              if not ok.any():return np.nan
+              sign_s=np.sign(score[a]-score[b])
+              return float((1+sign_y[ok]*sign_s[ok]).mean()/2)
+          for block in blocks[1:]:
+              first=next(i for i,t in enumerate(dates) if t[:4]==block[:4])
+              cutoff=first-60;mask=train&(np.arange(N)<cutoff);n=int(mask.sum())
+              assert n=={'2019-20':114,'2021-22':341,'2023-24':563,'2025-26':805}[block]
+              b9=fit(mask,9);b10=fit(mask,10)
+              for date,ids in group.items():
+                  g=B.loc[ids].copy()
+                  if g.block.iloc[0]!=block:continue
+                  g['NET9']=g[rank[:9]].to_numpy(float)@b9;g['NET10']=g[rank].to_numpy(float)@b10
+                  scores_all.append(g[['block','date','code','flag','NET9','NET10','net','iexc','atr','intra15']])
+                  for label,w in [('B02',g),('F60',g[g['flag']==1])]:
+                      if len(w)<2:continue
+                      n=len(w);ordered={m:order(w,c) for m,c in [('NET9','NET9'),('NET10','NET10'),('ATR','atr'),('INTRA','intra15')]}
+                      row={'block':block,'date':date,'pool':label,'n':n,'changed':bool(ordered['NET9'].iloc[0].code!=ordered['NET10'].iloc[0].code)}
+                      for endpoint in ('net','iexc'):
+                          complete=bool(np.isfinite(w[endpoint]).all());row[endpoint+'_complete']=complete
+                          y=w[endpoint].to_numpy(float)
+                          for model,o in ordered.items():
+                              col=model+'_'+endpoint
+                              row[col+'_top']=float(o.iloc[0][endpoint]) if complete else np.nan
+                              row[col+'_spread']=float(o.iloc[0][endpoint]-o.iloc[-1][endpoint]) if complete else np.nan
+                              score='atr' if model=='ATR' else 'intra15' if model=='INTRA' else model
+                              row[col+'_auc']=concordance(w[score].to_numpy(float),y) if complete else np.nan
+                              if n>=4 and complete:
+                                  k=n//4;h=n//2
+                                  for k0,v in enumerate((o.iloc[:k],o.iloc[k:h],o.iloc[h:n-k],o.iloc[n-k:]),1):
+                                      assert len(v)>0
+                                      row[col+'_q'+str(k0)]=float(v[endpoint].mean())
+                          row['UNIFORM_'+endpoint]=float(y.mean()) if complete else np.nan
+                          row['NET10_'+endpoint+'_auc0']=row['NET10_'+endpoint+'_auc']-.5
+                          row['NET10_vs_NET9_'+endpoint+'_auc']=row['NET10_'+endpoint+'_auc']-row['NET9_'+endpoint+'_auc']
+                          row['NET10_vs_NET9_'+endpoint+'_top']=row['NET10_'+endpoint+'_top']-row['NET9_'+endpoint+'_top']
+                      if row['net_complete']:
+                          x=float(ordered['NET10'].iloc[0].net);y=float(ordered['NET9'].iloc[0].net)
+                          row['center_delta']=float(np.clip(x,-.08,.10)-np.clip(y,-.08,.10))
+                          row['upper_delta']=max(x-.10,0)-max(y-.10,0)
+                          row['lower_delta']=min(x+.08,0)-min(y+.08,0)
+                          assert abs((x-y)-sum(row[k] for k in ('center_delta','upper_delta','lower_delta')))<1e-12
+                      rows.append(row)
+          d=pd.DataFrame(rows);assert len(d)==1265 and not d.duplicated(['pool','date']).any()
+          for label,n,m1,m2 in [('B02',972,-.008993351842489233,-.005749349984196458),('F60',207,-.006025582039218953,-.0069208788078696645)]:
+              g=d[d.pool==label];assert int(g.net_complete.sum())==n
+              assert abs(g.NET9_net_top.mean()-m1)<1e-10 and abs(g.NET10_net_top.mean()-m2)<1e-10
+          emit('XS06_PARITY',{'prediction_rows':len(d),'B02_days':972,'F60_days':207,'NET9_NET10':'exact XS05 parity'})
+          d.to_csv('xs06/day_metrics.csv',index=False)
+          pd.concat(scores_all).to_csv('xs06/event_scores.csv.gz',index=False,compression='gzip')
+          rng=np.random.default_rng(520706);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          primary=[x for y in ('net','iexc') for x in ('NET10_'+y+'_auc0','NET10_vs_NET9_'+y+'_auc','NET10_'+y+'_spread')]
+          for label,g in d.groupby('pool'):
+              for col in primary:
+                  w=g.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+                  if label=='B02' and len(w)>=100:
+                      for j in draws:
+                          z=v[j];z=z[np.isfinite(z)]
+                          if len(z)>=100:bs.append(float(z.mean()))
+                  periods={b:{'n':int((w.block==b).sum()),'effect':mean(w.loc[w.block==b,col])} for b in blocks[1:]}
+                  loo={b:mean(w.loc[w.block!=b,col]) for b in blocks[1:]}
+                  emit('XS06_PRIMARY' if label=='B02' else 'XS06_SECONDARY',{'pool':label,'metric':col,'days':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo})
+              for subset,w in [('ALL',g),('N2',g[g.n==2]),('N3',g[g.n==3]),('N4PLUS',g[g.n>=4])]:
+                  for endpoint in ('net','iexc'):
+                      v=w[w[endpoint+'_complete']]
+                      summary={}
+                      for m in ('NET9','NET10','ATR','INTRA'):
+                          summary[m]={k:mean(v[m+'_'+endpoint+'_'+k].dropna()) for k in ('auc','top','spread')}
+                          if subset=='N4PLUS':
+                              summary[m]['quartiles']=[mean(v[m+'_'+endpoint+'_q'+str(i)].dropna()) for i in range(1,5)]
+                      emit('XS06_RANK_SHAPE',{'pool':label,'subset':subset,'endpoint':endpoint,'days':len(v),'models':summary})
+              for block in ['ALL',*blocks[1:]]:
+                  w=g[g.net_complete] if block=='ALL' else g[g.net_complete&(g.block==block)]
+                  z=w[w.changed];col='NET10_vs_NET9_net_top'
+                  stress=w[col].copy();top=stress[stress>0].nlargest(2).index;stress.loc[top]=0
+                  emit('XS06_CHANGED',{'pool':label,'block':block,'days':len(w),'changed_days':len(z),'increment_all':mean(w[col]),'increment_changed':mean(z[col]),'positive_changed':mean((z[col]>0).astype(float)),'negative_changed':mean((z[col]<0).astype(float)),'center_contribution':mean(w.center_delta),'upper_contribution':mean(w.upper_delta),'lower_contribution':mean(w.lower_delta),'increment_zero_best_two':mean(stress)})
+          emit('XS06_COMPLETE',{'prediction_rows':len(d),'primary_tests':len(primary),'status':'historical score discrimination diagnostic; no promotion'})
+          PY
+          python -m py_compile xs06/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs06/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs06
+          path: xs06/
