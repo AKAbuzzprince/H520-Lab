@@ -55,7 +55,7 @@ jobs:
                       z[59-j,60:]=v
               return z
           for si,code in enumerate(codes):''')
-          replace_once('    for i in np.flatnonzero(mask):', '''    # Extend feature rows only; original masks and original account engine untouched.
+          replace_once('    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]', '''    # Extend feature rows only; original masks and original account engine untouched.
               rsi_a=np.zeros(len(dates),bool);rsi_b=rsi_a.copy()
               if mainboard[si]:
                   z=rsi60_exact(ac)
@@ -66,7 +66,8 @@ jobs:
                   rsi_b=rsi_elig&liquid&(np.min(z[1:],axis=0)<30)&(z[0]>z[1])
               rsi_by_si[si]=(rsi_a,rsi_b)
               mask|=rsi_a|rsi_b
-              for i in np.flatnonzero(mask):''')
+              for i in np.flatnonzero(mask):
+                  vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]''')
           replace_once("os.makedirs('rd36',exist_ok=True)","os.makedirs('rsi05',exist_ok=True)")
           replace_once("open('rd36/results.jsonl','w')","open('rsi05/results.jsonl','w')")
           extra=r'''
