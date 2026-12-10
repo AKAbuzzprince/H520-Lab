@@ -1,0 +1,131 @@
+name: H520-TAIL01 baseline trade forensic attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-tail01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tails:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build isolated forensic replay
+        run: |
+          mkdir -p tail01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib,textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'tail_day20={}\n'+marker)
+          marker='avol=rolling(vol,20); v5=rolling(vol,5)'
+          assert code.count(marker)==1
+          code=code.replace(marker,marker+'\n    tail_day20[si]=np.divide(vol,avol,out=np.full_like(vol,np.nan),where=np.isfinite(avol)&(avol>0))')
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('tail01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('tail01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          fpool={k:sorted(conditional_pool(ids,F),key=lambda e:sort_key(e,'HIGH_ATR')) for k,ids in origin.items()}
+          fpool={k:v for k,v in fpool.items() if v}
+          assert len(fpool)==311 and sum(map(len,fpool.values()))==573
+          z=run31(F,'FIXED',first,last,50)
+          assert abs(z['return']-1.5232678550344922)<1e-8 and z['buys']==77 and z['sells']==76
+          assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+          lookup={(codes[int(S[e])],int(I[e])):e for ids in fpool.values() for e in ids}
+          assert len(lookup)==573
+          market=pd.concat(market_rows,ignore_index=True).groupby('k')[['up','down','n_r','n','above20','n20','amount']].sum()
+          features={'turn20':2,'amount20_yi':3,'vol5_20':5,'g5_pct':6,'g20_pct':7,'float_cap_proxy_yi':8,'sigma20':12,'beta60':13,'turn_today':16,'turn5_20':19,'ma_gap':24,'clv10':25,'intra5':26,'ma5_bias':27,'room20':42,'room60':43,'room120':48}
+          def finite(x):
+              return float(x) if np.isfinite(x) else np.nan
+          rows=[]
+          for t in z['trades']:
+              j=int(t['entry']);i=j-1;k=int(t['exit']);e=lookup[(t['code'],i)];si=int(S[e])
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              entry_adj=ao[j]
+              r={**t,'signal_date':str(dates[i].date()),'entry_date':str(dates[j].date()),'exit_date':str(dates[k].date()),'year':int(dates[i].year),'industry':industry[e],'entry_raw':float(op[j]),'signal_close':float(cl[i]),'atr_rel':volatility[e],'vol_today20':tail_day20[si][i],'fpool_n':len(fpool[i]),'fpool_rank':fpool[i].index(e)+1,'market_up_share':market.loc[i,'up']/max(1,market.loc[i,'n_r']),'market_above20_share':market.loc[i,'above20']/max(1,market.loc[i,'n20']),'index_return5':im_c[i]/im_c[i-5]-1,'index_return20':im_c[i]/im_c[i-20]-1,'open_gap':ao[j]/ac[i]-1}
+              r.update({name:finite(A[e,col]) for name,col in features.items()})
+              for day in (1,2,3,4):
+                  h=j+day-1
+                  # Include only trades actually held through this close; day==exit is excluded.
+                  if h>=k or not normal[h] or bridge[h] or not np.isfinite(ac[h]):continue
+                  r[f'd{day}_ret']=float(ac[h]/entry_adj-1)
+                  r[f'd{day}_ma5_bias']=float(ac[h]/ma5[h]-1)
+                  r[f'd{day}_vol_today20']=finite(tail_day20[si][h])
+                  r[f'd{day}_remaining_net']=float((1+t['ret'])/(ac[h]/entry_adj)-1)
+              rows.append(r)
+          d=pd.DataFrame(rows).sort_values(['ret','entry','code'],ascending=[False,True,True]).reset_index(drop=True)
+          d['return_rank']=np.arange(1,len(d)+1);d['tail']=np.where(d.return_rank<=10,'TOP10',np.where(d.return_rank>len(d)-10,'BOTTOM10','MIDDLE'))
+          d.to_csv('tail01/trades_enriched.csv',index=False)
+          emit('TAIL_BASE',{'return':z['return'],'mdd':z['mdd'],'sells':z['sells'],'buys':z['buys'],'ledger_hash':z['ledger_hash']})
+          for ix,r in d.iterrows():
+              emit('TAIL_TRADE',{'code':r.code,'signal_date':r.signal_date,'entry_date':r.entry_date,'exit_date':r.exit_date,'ret':r.ret,'pnl':r.pnl,'hold':int(r.hold),'reason':r.reason,'tail':r['tail']})
+          def compare(frame,col,top,bottom):
+              a=frame.loc[top,col].dropna().to_numpy(float);b=frame.loc[bottom,col].dropna().to_numpy(float)
+              if not len(a) or not len(b):return {'n_top':len(a),'n_bottom':len(b)}
+              diff=a[:,None]-b[None,:]
+              return {'n_top':len(a),'n_bottom':len(b),'top_median':float(np.median(a)),'bottom_median':float(np.median(b)),'top_q25':float(np.quantile(a,.25)),'top_q75':float(np.quantile(a,.75)),'bottom_q25':float(np.quantile(b,.25)),'bottom_q75':float(np.quantile(b,.75)),'auc':float((np.sum(diff>0)+.5*np.sum(diff==0))/diff.size)}
+          cols=list(features)+['atr_rel','vol_today20','fpool_n','fpool_rank','market_up_share','market_above20_share','index_return5','index_return20','open_gap']
+          results=[]
+          for col in cols:
+              stage='OPEN' if col=='open_gap' else 'SIGNAL_CLOSE'
+              p=compare(d,col,d['tail']=='TOP10',d['tail']=='BOTTOM10')
+              years={}
+              for y in sorted(d.year.unique()):
+                  sel=d.year==y
+                  # Same global tails within each year, not newly optimized cutoffs.
+                  years[str(y)]=compare(d,col,sel&(d['tail']=='TOP10'),sel&(d['tail']=='BOTTOM10'))
+              # Continuous full ledger rank association, secondary descriptive check.
+              corr=d[[col,'ret']].corr(method='spearman').iloc[0,1]
+              v={'feature':col,'stage':stage,**p,'years':years,'spearman_all':finite(corr) if np.isfinite(corr) else None}
+              emit('TAIL_FEATURE',v);results.append(v)
+          for day in (1,2,3,4):
+              for suffix in ('ret','ma5_bias','vol_today20'):
+                  col=f'd{day}_{suffix}'
+                  if col not in d:continue
+                  remaining=f'd{day}_remaining_net'
+                  # Risk set only; future remaining return is label, never a predictor.
+                  riskset=d[d[col].notna()&d[remaining].notna()].copy()
+                  for label in ('global_tails','remaining_return'):
+                      if label=='global_tails':
+                          top=riskset['tail']=='TOP10';bottom=riskset['tail']=='BOTTOM10'
+                      else:
+                          n=max(1,len(riskset)//5)
+                          rank=riskset[remaining].rank(method='first',ascending=False)
+                          top=rank<=n;bottom=rank>len(riskset)-n
+                      v={'feature':col,'stage':'HOLDING_CLOSE','label':label,'riskset':len(riskset),**compare(riskset,col,top,bottom)}
+                      emit('TAIL_PATH',v);results.append(v)
+          pd.DataFrame(results).to_csv('tail01/feature_summary.csv',index=False)
+          emit('TAIL_COMPLETE',{'closed_trades':len(d),'features':len(cols),'stage':'descriptive only, no new selection threshold or promotion'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'tail01','exec')
+          Path('tail01/experiment.py').write_text(final)
+          print('TAIL_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned development data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Reconstruct and compare tail trades
+        run: python -u tail01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-tail01
+          path: tail01/
