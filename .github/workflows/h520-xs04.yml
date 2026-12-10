@@ -1,0 +1,162 @@
+name: H520-XS04 overnight versus intraday price path
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cross_section:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore pinned historical data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: Decompose historical returns and evaluate cross-sectional information
+        run: |
+          mkdir -p xs04
+          cat > xs04/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if len(v) else None
+          emit('XS04_PROTOCOL',{'scope':'frozen CORE12 B02/F60 candidates, historical exploratory 2017-2026, no market states or emotion explanation, no entry or exit modification.','features':'split adjusted close-close log return into open/previous close (overnight) and close/open (intraday). Two nonoverlapping intervals: t-4..t and t-19..t-5. Require 20 contiguous valid daily returns, PIT factor and preclose bridge. Exact sum identity and CORE12 total returns parity. Signal-day close is latest predictor timestamp. Positive intraday rank conditional on total return is path composition, not evidence of signed flow.','primary':'within-date B02 average-tie rank joint regression of intraday5 and intraday15 with total5,total15,turn20,-room60,atr as controls. Per half-rank effects on five-day net return, industry log excess, net>=10% and net<=-8%. Equal date weights, complete candidates and endpoints within each date; rank fixed before outcome filtering. 5000 circular60-session bootstrap, Bonferroni8 for two features x four endpoints, min100 days. F60 separate descriptive and leave-period-out; no model or threshold promotion.'})
+          p=list(Path('input').rglob('events.csv'));assert len(p)==1
+          e=pd.read_csv(p[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for block,(n,m) in expected.items():assert (int((B.block==block).sum()),int((F.block==block).sum()))==(n,m)
+          assert not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          assert len(B)==8865 and B['flag'].sum()==1624
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2')
+          c.register('wanted_codes',B[['code']].drop_duplicates())
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df()
+          dates=pd.to_datetime(cal.iloc[:,0]).dt.strftime('%Y-%m-%d').tolist();N=len(dates);ix={t:i for i,t in enumerate(dates)}
+          assert N==2364 and set(B.date)<=set(ix)
+          query="""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+            WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'
+          ), scope AS (
+            SELECT s.security_id,s.baostock_code,s.list_date,s.delist_date FROM security_master s
+            JOIN wanted_codes w ON w.code=s.baostock_code
+          ), b AS (
+            SELECT b.security_id,s.baostock_code code,b.trade_date,d.k,b.open op,b.close cl,b.preclose,b.amount,b.tradestatus,b.isST
+            FROM bars b JOIN scope s USING(security_id) JOIN d ON d.calendar_date=b.trade_date
+            WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+          ), x AS (
+            SELECT b.*,coalesce(f.back_factor,1.) fac,cl*coalesce(f.back_factor,1.) ac,op*coalesce(f.back_factor,1.) ao
+            FROM b ASOF LEFT JOIN adj_factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+          ), lagged AS (
+            SELECT *,lag(k) OVER w pk,lag(ac) OVER w pc,lag(tradestatus) OVER w ps,lag(isST) OVER w pst
+            FROM x WINDOW w AS(PARTITION BY security_id ORDER BY k)
+          ), valid AS (
+            SELECT *,k-pk=1 AND tradestatus=1 AND ps=1 AND isST=0 AND pst=0 AND amount>0
+             AND ac>0 AND ao>0 AND pc>0 AND preclose>0 AND abs(preclose*fac/pc-1)<=.005 ok
+            FROM lagged
+          ), ret AS (
+            SELECT security_id,code,trade_date,k,
+             CASE WHEN ok THEN ln(ac/pc) END cc,
+             CASE WHEN ok THEN ln(ac/ao) END intra,
+             CASE WHEN ok THEN ln(ao/pc) END overnight
+            FROM valid
+          ), paths AS (
+            SELECT code,trade_date,count(cc) OVER w20 n20,
+              sum(cc) OVER w5 path5,sum(intra) OVER w5 intra5,sum(overnight) OVER w5 overnight5,
+              sum(cc) OVER w15 path15,sum(intra) OVER w15 intra15,sum(overnight) OVER w15 overnight15
+            FROM ret
+            WINDOW w20 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+                   w5 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+                   w15 AS(PARTITION BY security_id ORDER BY k ROWS BETWEEN 19 PRECEDING AND 5 PRECEDING)
+          )
+          SELECT * FROM paths WHERE n20=20 AND trade_date>=DATE '2017-01-01'
+          """
+          q=c.execute(query).df();c.close()
+          q['date']=pd.to_datetime(q.trade_date).dt.strftime('%Y-%m-%d')
+          assert not q.duplicated(['code','date']).any()
+          cols=['path5','intra5','overnight5','path15','intra15','overnight15']
+          B=B.merge(q[['code','date',*cols]],on=['code','date'],how='left',validate='one_to_one')
+          del q
+          known=np.isfinite(B[cols].to_numpy(float)).all(axis=1)
+          assert known.sum()>8000
+          v=B.loc[known]
+          assert np.allclose(v.path5,v.intra5+v.overnight5,rtol=0,atol=1e-10)
+          assert np.allclose(v.path15,v.intra15+v.overnight15,rtol=0,atol=1e-10)
+          err5=np.abs(v.path5-np.log1p(v.g5/100));err15=np.abs(v.path15-v.prior15)
+          # Fail loudly if historical close paths disagree with frozen feature definitions.
+          assert np.isfinite(err5).all() and np.isfinite(err15).all()
+          assert err5.max()<1e-6 and err15.max()<1e-6,(err5.max(),err15.max())
+          emit('XS04_PATH_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'known':int(known.sum()),'known_F60':int((known&(B['flag']==1)).sum()),'max_total5_error':float(err5.max()),'max_total15_error':float(err15.max())})
+          B['room_pref']=-B.room60
+          features=['intra5','intra15','path5','path15','turn20','room_pref','atr']
+          ranks=['r_'+n for n in features];B[ranks]=np.nan
+          netok=np.isfinite(B.net)
+          B['up']=np.where(netok,(B.net>=.10).astype(float),np.nan)
+          B['loss']=np.where(netok,(B.net<=-.08).astype(float),np.nan)
+          endpoints=['net','iexc','up','loss'];D=len(features);K=len(endpoints)
+          for date,g in B.groupby('date'):
+              if len(g)>=2 and np.isfinite(g[features].to_numpy(float)).all():
+                  B.loc[g.index,ranks]=(g[features].rank(method='average').to_numpy(float)-1)/(len(g)-1)
+          B.to_csv('xs04/events.csv.gz',index=False,compression='gzip')
+          block_arr=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          rng=np.random.default_rng(520704);draws=[]
+          for _ in range(5000):
+              jj=(rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N
+              draws.append(np.bincount(jj,minlength=N))
+          draws=np.asarray(draws,float)
+          def fit(g,h,w):
+              gram=np.einsum('i,ijk->jk',w,g);rhs=np.einsum('i,ij->j',w,h)
+              if np.linalg.matrix_rank(gram)<D or np.linalg.cond(gram)>1e6:return None
+              return np.linalg.solve(gram,rhs)*.5
+          results=[];coverage=[]
+          for label,pool in [('B02',B),('F60',B[B['flag']==1])]:
+              for endpoint in endpoints:
+                  G=np.zeros((N,D,D));H=np.zeros((N,D));cnt=np.zeros(N,int)
+                  for date,g in pool.groupby('date'):
+                      if len(g)<2 or not np.isfinite(g[ranks].to_numpy(float)).all() or not np.isfinite(g[endpoint].to_numpy(float)).all():continue
+                      X=g[ranks].to_numpy(float);X=X-X.mean(axis=0)
+                      y=g[endpoint].to_numpy(float);y=y-y.mean()
+                      j=ix[date];G[j]=X.T@X/len(g);H[j]=X.T@y/len(g);cnt[j]=len(g)
+                  days=int((cnt>0).sum());point=fit(G,H,np.ones(N)) if days>=100 else None
+                  coverage.append({'pool':label,'endpoint':endpoint,'days':days,'events':int(cnt.sum())})
+                  boot=[]
+                  if label=='B02' and point is not None:
+                      for w in draws:
+                          if ((cnt>0)&(w>0)).sum()<100:continue
+                          z=fit(G,H,w)
+                          if z is not None:boot.append(z[:2])
+                  ci=np.quantile(np.asarray(boot),[.025/8,1-.025/8],axis=0) if len(boot)>=2500 else None
+                  for i,factor in enumerate(features[:2]):
+                      period={};loo={}
+                      for block in blocks:
+                          w=(block_arr==block).astype(float);m=fit(G,H,w) if ((cnt>0)&(w>0)).sum()>=20 else None
+                          v=fit(G,H,1-w)
+                          period[block]={'days':int(((cnt>0)&(w>0)).sum()),'effect':float(m[i]) if m is not None else None}
+                          loo[block]=float(v[i]) if v is not None else None
+                      row={'pool':label,'factor':factor,'endpoint':endpoint,'days':days,'effect_per_half_rank':float(point[i]) if point is not None else None,'bootstrap_valid':len(boot),'ci_adjusted':ci[:,i].tolist() if ci is not None else None,'periods':period,'leave_block_out':loo}
+                      results.append(row);emit('XS04_PRIMARY' if label=='B02' else 'XS04_SECONDARY',row)
+          pd.DataFrame(results).to_csv('xs04/effects.csv',index=False)
+          pd.DataFrame(coverage).to_csv('xs04/coverage.csv',index=False)
+          emit('XS04_COMPLETE',{'primary_tests':8,'coverage':coverage,'status':'historical path-composition diagnostic, no promotion'})
+          PY
+          python -m py_compile xs04/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs04
+          path: xs04/
