@@ -1,0 +1,67 @@
+name: H520 ECO01 frozen sector panel
+on:
+  push:
+    branches: [research/astra-ecology-20261210]
+    paths: ['.github/workflows/astra-eco01.yml']
+permissions:
+  contents: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Verify frozen public database and extract aggregates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install duckdb==2.0.1
+          curl -fLsS --retry 2 --max-time 500 https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb -o ashare.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          cat >market_extract.py <<'PYCODE'
+          """Historical, descriptive research only. No live quote, broker, order or held-out dates."""
+          import duckdb, sys, pathlib, json
+          out=pathlib.Path("eco-panel"); out.mkdir(exist_ok=True)
+          c=duckdb.connect(sys.argv[1],read_only=True)
+          c.execute("set threads=2");c.execute("set memory_limit='4GB'");c.execute("set temp_directory='/tmp/eco-duckdb'")
+          q=c.execute
+          def scalar(sql):return q(sql).fetchone()[0]
+          assert scalar("select count(*) from (select security_id,snap_date from industry group by all having count(distinct industry)>1)")==0
+          assert scalar("select count(*) from (select security_id,ex_date from adj_factors group by all having count(distinct back_factor)>1)")==0
+          meta={'table_names':[x[0] for x in q("show tables").fetchall()],'industry_minmax':[str(x) for x in q("select min(snap_date),max(snap_date) from industry").fetchone()],'exact_release_pit_publication_time':'unknown'}
+          q("""create temp table reg as select b.security_id,b.trade_date d,m.baostock_code code,
+          regexp_full_match(m.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}') mb,
+          b.close,b.open,b.preclose,b.amount,b.volume,b.turn,b.tradestatus,b.isST,
+          coalesce(f.back_factor,1) fac from bars b join security_master m using(security_id)
+          asof left join adj_factors f on f.security_id=b.security_id and b.trade_date>=f.ex_date
+          where b.trade_date between date '2016-09-01' and date '2026-09-24' and b.trade_date>=m.list_date
+          and (m.delist_date is null or b.trade_date<=m.delist_date)
+          and regexp_full_match(m.baostock_code,'(sz[.](00[0-3]|30[01])|sh[.](60[0135]|688))[0-9]{3}')""")
+          assert scalar("select count(*) from (select security_id,d from reg group by all having count(*)>1)")==0
+          q("""create temp table panel as with x as (select g.*,i.industry sector,k,
+          lag(k) over w pk,lag(close*fac) over w prev,lag(tradestatus) over w ps
+          from reg g join (select calendar_date,row_number() over(order by calendar_date) k from trade_calendar where is_trading_day=1) t on t.calendar_date=g.d
+          asof left join industry i on i.security_id=g.security_id and i.snap_date<g.d
+          window w as (partition by g.security_id order by g.d))
+          select *,case when pk=k-1 and ps=1 and prev>0 and preclose>0 and fac>0 and close>0 and abs(preclose*fac/prev-1)<=.005 then close*fac/prev-1 end r
+          from x where tradestatus=1 and isST=0 and amount>0""")
+          for scope,cond in [('all','true'),('main','mb')]:
+           q(f"""copy (select d,sector,count(*) n,count(r) valid,sum(amount) amount,sum(amount*amount) amt2,
+           avg(r) ret,count_if(r>0) up,avg(r*r) r2,sum(greatest(coalesce(r,0),0)) posr,
+           sum(greatest(coalesce(r,0),0)**2) posr2,median(amount) med_amount,
+           sum(case when r is not null then r*amount end)/nullif(sum(case when r is not null then amount end),0) traded_weighted_r
+           from panel where {cond} group by d,sector order by d,sector) to '{out}/{scope}.csv.gz' (header,compression gzip)""")
+           # point-in-time score controls; leave data in DB, no stock-level future data exported here
+          meta['max_bar']=str(scalar('select max(d) from reg'))
+          (out/'qa.json').write_text(json.dumps(meta))
+          print(meta)
+          PYCODE
+          python market_extract.py ashare.duckdb
+          cp market_extract.py eco-panel/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: astra-eco01-panel
+          path: eco-panel/
+          if-no-files-found: error
