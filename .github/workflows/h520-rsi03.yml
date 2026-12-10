@@ -1,0 +1,115 @@
+name: H520-RSI03 exact calendar composition attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rsi03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  attribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi01
+          run-id: 48604067115
+          github-token: ${{ github.token }}
+          path: event_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: market_input
+      - name: Attribute frozen results without new market data
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p rsi03
+          cat > rsi03/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('rsi03/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def file(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name,len(p));return p[0]
+          A=pd.read_csv(file('event_input','events.csv.gz'),float_precision='round_trip')
+          M=pd.read_csv(file('market_input','market_daily.csv'),float_precision='round_trip')
+          assert len(A)==12558 and A.F60.sum()==1624 and A.cooled.sum()==8204 and not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique
+          assert set(A.date)<=set(M.date) and M.date.max()=='2026-09-24'
+          assert set(A.RSI_CROSS30.unique())<= {0,1} and set(A.RSI_RECENT30_RISE.unique())<= {0,1}
+          A=A.merge(M[['date','forward_market','prior_breadth','repair_rate']],on='date',how='left',validate='many_to_one')
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['log_net']=np.log1p(A.net)
+          A['market_excess']=A.log_net-A.forward_market
+          emit('RSI03_PROTOCOL',{'scope':'artifact-only historical attribution; exact frozen RSI01 and RSI02 cohorts; no source data fetch, no holdout, no new gates or optimization','primary':'descriptive decomposition of gated minus all candidate mean using event weights on known outcomes: delta=calendar composition (all candidate mean on gated dates weighted by gated event counts minus all candidate overall mean) + within-date selection (gated mean minus date-matched all candidate mean). Pure gated dates contribute zero to within-date component. Not causal or a deployable random benchmark.','endpoints':'net, win, log_net, market_excess, forward_market; on identical net+market-known rows log_net delta decomposes exactly into gross market log delta plus market excess delta. Industry excess separate with its own support.','sensitivity':'complete-cohort dates instead of known rows, fixed five periods and leave-one-period-out; top two positive gated-date contributions to delta excluded from both baseline and gated group, recompute. No inferential significance claims; dates and outcomes previously explored.','interpretation':'time composition includes market returns, candidate mix, opportunity weights; does not prove timing alpha. Date-matched within component includes only observed outcomes and is shrunk by share gated. No outcome-based candidate replacement.'})
+          def decomp(g,arm,y,complete=False,stress=False):
+              finite=np.isfinite(g[y])
+              if complete:
+                  ok=finite.groupby(g.date).transform('all')
+                  q=g[ok].copy()
+              else:q=g[finite].copy()
+              h=q[q[arm]==1]
+              if not len(h) or not len(q):
+                  return {'n':len(q),'gated':len(h),'status':'NO_SUPPORT'}
+              a=q.groupby('date')[y].agg(['mean','size']).rename(columns={'mean':'base_mean','size':'base_n'})
+              b=h.groupby('date')[y].agg(['mean','size']).rename(columns={'mean':'gate_mean','size':'gate_n'})
+              a=a.join(b,how='left');a['gate_n']=a.gate_n.fillna(0)
+              base=float(q[y].mean());gate=float(h[y].mean())
+              w0=a.base_n/len(q);w1=a.gate_n/len(h)
+              calendar=float(((w1-w0)*a.base_mean).sum())
+              within=float((w1*(a.gate_mean-a.base_mean).fillna(0)).sum())
+              delta=gate-base
+              assert abs(delta-calendar-within)<1e-10
+              # This signed daily contribution sums to total contrast exactly.
+              contrib=w1*(a.gate_mean.fillna(0)-base)-w0*(a.base_mean-base)
+              assert abs(float(contrib.sum())-delta)<1e-10
+              mix=(a.gate_n>0)&(a.gate_n<a.base_n)
+              row={'n':len(q),'gated':len(h),'base_dates':len(a),'gate_dates':int((a.gate_n>0).sum()),'mixed_dates':int(mix.sum()),'pure_gate_dates':int((a.gate_n==a.base_n).sum()),'gated_events_mixed':int(a.loc[mix,'gate_n'].sum()),'base_mean':base,'gate_mean':gate,'delta':delta,'calendar':calendar,'within':within,'gate_date_weighted_base':base+calendar,'gate_coverage':len(h)/len(q),'removed_rows':len(g)-len(q),'top_gate_dates_share':float(a.gate_n.nlargest(2).sum()/len(h))}
+              if stress:
+                  pos=contrib[(a.gate_n>0)&(contrib>0)].sort_values(ascending=False,kind='stable').head(2)
+                  row['top_positive_dates']=pos.index.tolist()
+                  row['top_positive_contribution']=float(pos.sum())
+                  row['drop_top_two']=decomp(g[~g.date.isin(pos.index)],arm,y,complete,False)
+              return row
+          # Synthetic exact composition, selection and missingness fixtures.
+          t=pd.DataFrame({'date':['a','a','b','b'],'gate':[1,0,0,0],'y':[3.,1.,0.,0.]})
+          z=decomp(t,'gate','y');assert abs(z['calendar']-1)<1e-12 and abs(z['within']-1)<1e-12
+          t.loc[1,'y']=np.nan;assert decomp(t,'gate','y',True)['gated']==0
+          emit('RSI03_QA',{'synthetic_identity':True,'complete_date_missingness':True,'reference_events':len(A)})
+          for pool,p in [('F60',A[A.F60==1]),('COOLED',A[A.cooled==1])]:
+              for arm in ('RSI_CROSS30','RSI_RECENT30_RISE'):
+                  for y in ('net','win','iexc'):
+                      for complete in (False,True):
+                          row=decomp(p,arm,y,complete,y=='net')
+                          emit('RSI03_DECOMP',{'pool':pool,'arm':arm,'endpoint':y,'mode':'COMPLETE_DATES' if complete else 'KNOWN_EVENTS',**row})
+                  for label in ('ALL',*sorted(p.block.unique())):
+                      q=p if label=='ALL' else p[p.block==label]
+                      for mode,sub in [('PERIOD',q),('LEAVE_OUT',p[p.block!=label])]:
+                          if label=='ALL' and mode=='LEAVE_OUT':continue
+                          emit('RSI03_PERIOD',{'pool':pool,'arm':arm,'period':label,'mode':mode,**decomp(sub,arm,'net')})
+                  # Same support for the market/log attribution identity.
+                  q=p[np.isfinite(p.log_net)&np.isfinite(p.forward_market)].copy()
+                  log=decomp(q,arm,'log_net')
+                  market=decomp(q,arm,'forward_market')
+                  excess=decomp(q,arm,'market_excess')
+                  if log.get('gated',0):
+                      for term in ('delta','calendar','within'):
+                          assert abs(log[term]-market[term]-excess[term])<1e-10
+                      emit('RSI03_MARKET',{'pool':pool,'arm':arm,'n':log['n'],'gated':log['gated'],'log_net':{k:log[k] for k in ('delta','calendar','within')},'market':{k:market[k] for k in ('delta','calendar','within')},'market_excess':{k:excess[k] for k in ('delta','calendar','within')}})
+          emit('RSI03_COMPLETE',{'status':'descriptive attribution only; no strategy change','source_runs':[48604067115,48606041134]})
+          out.close()
+          PY
+          python -m py_compile rsi03/experiment.py
+          python -u rsi03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rsi03
+          path: rsi03/
