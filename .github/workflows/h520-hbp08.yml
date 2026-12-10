@@ -1,0 +1,155 @@
+name: H520-HBP08 joint incremental information
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-hbp08.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  joint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp01
+          run-id: 48583389558
+          github-token: ${{ github.token }}
+          path: hbp01
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp02
+          run-id: 48584458562
+          github-token: ${{ github.token }}
+          path: hbp02
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp05
+          run-id: 48586684860
+          github-token: ${{ github.token }}
+          path: hbp05
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp06
+          run-id: 48589334075
+          github-token: ${{ github.token }}
+          path: hbp06
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp07
+          run-id: 48592571787
+          github-token: ${{ github.token }}
+          path: hbp07
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: eco01r
+      - name: Join frozen historical factors and test chronological ranking
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p hbp08
+          cat > hbp08/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(x):
+              x=np.asarray(x,float);x=x[np.isfinite(x)]
+              return float(x.mean()) if len(x) else None
+          emit('HBP08_PROTOCOL',{'scope':'common cached B02 events; freeze one score per HBP mechanism: nonlimit contra, total breakout, nonlimit retained gap, nonlimit absorb, joint fraction. Include original last-limit age21..40 U flag in baseline so new block must add information beyond existing observation. No fitting on future outcomes. Baseline controls ATR,turn20,amount20,room60,prior15,g5,limit60,U flag. Compare baseline vs same controls plus five scores. Raw B02 not primary because repeated signals; train on cooled B02, apply same coefficients to F60 (descriptive) and cooled B02 (primary).','fit':'within-date percentile midranks on full feature-known cooled B02 cohort, scaled to [0,1], center within date. Equal-date ridge fixed lambda=.01 as prior XS series, no hyperparameter search. Train only complete multi-candidate net dates in previous blocks, embargo60 calendar sessions before each test block start. Test blocks2019-20,2021-22,2023-24,2025-26. Freeze at block start. Predictions on same-date feature-known cohort before outcome; missing features cause common exclusions, not a new trade rule. Select max prediction, tie ATR desc then code asc. Report missing candidates and outcomes.','primary':'paired top pick augmented minus baseline five-day net and industry log excess on common known outcome dates, cooled B02 only, two tests Bonferroni2, full-calendar circular60-session bootstrap5000. F60 descriptive and pure ATR comparator descriptive. All dates previously explored; chronological validation not independent holdout, no account or promotion.','overlap':'Pearson and Spearman score correlations on common cooled features, date-centered rank correlations and F60 descriptive. Report coefficient signs by block, changed dates, period effects, zero best two contributions, leave-block-out.'})
+          def load(n):
+              p=list(Path(n).rglob('events.csv.gz'));assert len(p)==1
+              z=pd.read_csv(p[0]);assert len(z)==12558 and not z.duplicated(['date','code']).any()
+              return z
+          A=load('hbp01')
+          A=A[['date','code','block','cooled','F60','net','iexc','atr','turn20','amount20','room60','prior15','g5','limit60','age','ref_shape','contra_nolimit']].copy()
+          for n,score in [('hbp02','breakout'),('hbp05','retained_nolimit'),('hbp06','absorb_nolimit'),('hbp07','joint_fraction')]:
+              z=load(n)[['date','code','net','iexc','cooled','F60',score]]
+              A=A.merge(z,on=['date','code'],validate='one_to_one',suffixes=('','_check'))
+              assert len(A)==12558
+              for c in ('net','iexc','cooled','F60'):
+                  assert np.allclose(A[c],A[c+'_check'],atol=1e-10,rtol=0,equal_nan=True),c
+                  del A[c+'_check']
+          assert int(A.F60.sum())==1624
+          A=A[A.cooled==1].copy()
+          A['U']=((A.ref_shape=='U')&A.age.between(21,40)).astype(float)
+          base=['atr','turn20','amount20','room60','prior15','g5','limit60','U']
+          extra=['contra_nolimit','breakout','retained_nolimit','absorb_nolimit','joint_fraction']
+          cols=base+extra
+          known=np.isfinite(A[cols].to_numpy(float)).all(axis=1)
+          emit('HBP08_QA',{'cooled_total':len(A),'cooled_known':int(known.sum()),'F60_total':int(A.F60.sum()),'F60_known':int(A.loc[known,'F60'].sum()),'unknown_by_feature':{c:int((~np.isfinite(A[c])).sum()) for c in cols}})
+          A=A[known].copy()
+          R=A.groupby('date')[cols].rank(method='average',pct=True)
+          R=R-R.groupby(A.date).transform('mean')
+          for pool,g in [('COOLED',A),('F60',A[A.F60==1])]:
+              emit('HBP08_CORRELATION',{'pool':pool,'events':len(g),'pearson':g[extra].corr().to_dict(),'spearman':g[extra].corr(method='spearman').to_dict(),'date_centered_rank':R.loc[g.index,extra].corr().to_dict()})
+          p=list(Path('eco01r').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(A.date)<=set(ix)
+          A['idx']=A.date.map(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          rows=[]
+          for b in blocks[1:]:
+              start=next(i for i,t in enumerate(dates) if t[:4]==b[:4])
+              train=A[(A.idx<start-60)]
+              train_groups=[]
+              for d,g in train.groupby('date'):
+                  if len(g)>=2 and g.net.notna().all():
+                      x=R.loc[g.index,cols].to_numpy(float);y=g.net.to_numpy(float);y=y-y.mean()
+                      train_groups.append((x,y))
+              assert len(train_groups)>=100,(b,len(train_groups))
+              betas={}
+              for tag,features in [('BASE',base),('PLUS',cols)]:
+                  k=len(features)
+                  G=sum(x[:,:k].T@x[:,:k]/len(x) for x,y in train_groups)/len(train_groups)
+                  H=sum(x[:,:k].T@y/len(x) for x,y in train_groups)/len(train_groups)
+                  betas[tag]=np.linalg.solve(G+.01*np.eye(k),H)
+              emit('HBP08_FIT',{'block':b,'train_dates':len(train_groups),'embargo_start':dates[start-60],'baseline':dict(zip(base,betas['BASE'].tolist())),'augmented':dict(zip(cols,betas['PLUS'].tolist()))})
+              T=A[A.block==b].copy()
+              T['BASE']=R.loc[T.index,base].to_numpy(float)@betas['BASE']
+              T['PLUS']=R.loc[T.index,cols].to_numpy(float)@betas['PLUS']
+              for pool,z in [('COOLED',T),('F60',T[T.F60==1])]:
+                  for date,g in z.groupby('date'):
+                      if len(g)<2:continue
+                      picks={m:g.sort_values([m,'atr','code'],ascending=[False,False,True]).iloc[0] for m in ('BASE','PLUS')}
+                      picks['ATR']=g.sort_values(['atr','turn20','amount20','code'],ascending=[False,False,False,True]).iloc[0]
+                      row={'pool':pool,'date':date,'block':b,'candidates':len(g),'changed':bool(picks['BASE'].code!=picks['PLUS'].code)}
+                      for m,v in picks.items():
+                          row[m+'_code']=v.code
+                          for y in ('net','iexc'):row[m+'_'+y]=v[y]
+                      rows.append(row)
+          D=pd.DataFrame(rows);assert not D.duplicated(['pool','date']).any()
+          D.to_csv('hbp08/picks.csv',index=False)
+          rng=np.random.default_rng(520725)
+          draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          result=[]
+          for pool,g in D.groupby('pool'):
+              for y in ('net','iexc'):
+                  a='BASE_'+y;b='PLUS_'+y
+                  w=g.dropna(subset=[a,b]).copy();w['delta']=w[b]-w[a]
+                  assert (w.loc[~w.changed,'delta']==0).all()
+                  v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w.delta
+                  bs=[]
+                  if pool=='COOLED' and len(w)>=100:
+                      for j in draws:
+                          z=v[j];z=z[np.isfinite(z)]
+                          if len(z)>=100:bs.append(float(z.mean()))
+                  def stats(q):
+                      return {'days':len(q),'changed_days':int(q.changed.sum()),'baseline':mean(q[a]),'augmented':mean(q[b]),'delta':mean(q.delta),'changed_delta':mean(q.loc[q.changed,'delta'])}
+                  stress=w.delta.copy();stress.loc[stress[stress>0].nlargest(2).index]=0
+                  q=w.dropna(subset=['ATR_'+y])
+                  row={'pool':pool,'endpoint':y,'all_test_days':len(g),**stats(w),'baseline_only_known':int((g[a].notna()&g[b].isna()).sum()),'augmented_only_known':int((g[b].notna()&g[a].isna()).sum()),'both_unknown':int((g[a].isna()&g[b].isna()).sum()),'ci_adjusted':np.quantile(bs,[.025/2,1-.025/2]).tolist() if len(bs)>=2500 else None,'bootstrap_valid':len(bs),'zero_best_two':mean(stress),'atr_common':{'days':len(q),'atr':mean(q['ATR_'+y]),'baseline':mean(q[a]),'augmented':mean(q[b])},'periods':{b:stats(w[w.block==b]) for b in blocks[1:]},'leave_block_out':{b:stats(w[w.block!=b]) for b in blocks[1:]}}
+                  result.append(row);emit('HBP08_PRIMARY' if pool=='COOLED' else 'HBP08_SECONDARY',row)
+          pd.json_normalize(result).to_csv('hbp08/effects.csv',index=False)
+          emit('HBP08_COMPLETE',{'primary_tests':2,'status':'historical chronological joint information test, not independent holdout or account replay'})
+          PY
+          python -m py_compile hbp08/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u hbp08/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-hbp08
+          path: hbp08/
