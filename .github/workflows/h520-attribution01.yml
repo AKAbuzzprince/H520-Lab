@@ -1,0 +1,162 @@
+name: H520-ATTRIBUTION01 frozen account factorial and path attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-attribution01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p attribution01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('attribution01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('attribution01/results.jsonl','w')")
+          extra=r'''
+          emit('ATTR_PROTOCOL',{'scope':'frozen RD36 engine and F60, development only 2025-01 through 2026-09; exact ledger parity required; no new strategy','factorial':'ATR vs random within identical F60 gates; STOP8 vs TIME20 engine with horizon=5 (time5, no stop); unrestricted single-seat vs frozen original order-date calendar. 100 fixed random seeds each cell; paired seed contrasts. Calendar is ex-post path-conditioned, not deployable; tests opportunity timing only, not causal effect of occupancy. Additional 2 equal-budget seats, same total initial capital, fixed nominal, changes lot sizing and exposure, not pure occupancy.','cost':'primary fixed 20k CNY, 50bps each side; 20bps full dynamic one-seat sensitivity; no same-open sale funding; original lot reserve and cooldown, no rotation','benchmark':'empirical random percentile descriptive, not independent p-value; matched actual decision statuses and endpoint PnL diagnostics; no replacement after future entry block','attribution':'exact algebraic Shapley across ranking, stop, calendar factors relative to random/time-only/frozen-calendar counterfactual; reference calendar endogenous, signs depend on reference, not causal or transferable; mean seed attribution and quantiles. Separate tail concentration stress caps realized winners ex post, not executable exit.'})
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573
+          def replay(rank,rule,beg,end,bps,seed,slots=1,gate=None,track=False):
+              global initial,cost_floor,budget_policy,fixed_notional
+              initial=20000.;cost_floor=bps/10000
+              fixed_notional=True
+              budget_policy=(lambda k,eq,cap:cap) if slots==1 else None
+              if rank==R:rank_scores['RANDOM_SCORE']=np.random.default_rng(520031+seed).random(len(A))
+              try:return run('520',q,'ATTR',gg,slots,rule,rank,5.,True,True,beg,end,0,True,'original',False,False,gate,slots,None,None,5,False,track)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None;fixed_notional=False
+          base=replay(F,'STOP8',first,last,50,0,track=True)
+          assert base['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(base['trades'])==76
+          emit('ATTR_PARITY',{'hash':base['ledger_hash'],'return':base['return'],'closed':len(base['trades'])})
+          decisions=dict(base['decisions'])
+          assert set(Fids)<=set(decisions)
+          calendar=np.zeros(len(dates),bool)
+          for x in base['order_context']:calendar[x['k']]=True
+          assert int(calendar.sum())==len(base['order_context'])
+          z=replay(F,'STOP8',first,last,50,0,gate=calendar)
+          assert z['ledger_hash']==base['ledger_hash']
+          emit('ATTR_CALENDAR_PARITY',{'days':int(calendar.sum()),'ledger_hash':z['ledger_hash'],'note':'actual original order dates frozen ex post'})
+          def compact(z):
+              tr=z['trades'];rr=np.array([t['ret'] for t in tr],float);pp=np.array([t['pnl'] for t in tr],float)
+              return {'return':z['return'],'mdd':z['mdd'],'calmar':float(z['cagr252']/abs(z['mdd'])) if z['mdd']<0 else None,'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'mean_trade':float(rr.mean()) if len(rr) else None,'tail10':int((rr>=.1).sum()),'loss8':int((rr<=-.08).sum()),'without_top2':z['without_top_two_pnl_return'],'index_proxy':z['lagged_exposure_index_return'],'reasons':dict(Counter(t['reason'] for t in tr)),'hash':z['ledger_hash']}
+          def distribution(v):
+              x=np.asarray(v,float);x=x[np.isfinite(x)]
+              if not len(x):return None
+              return {'n':len(x),'mean':float(x.mean()),'q05':float(np.quantile(x,.05)),'median':float(np.median(x)),'q95':float(np.quantile(x,.95)),'min':float(x.min()),'max':float(x.max())}
+          # Original signal-decision status endpoint diagnostics.
+          d=[]
+          for e in Fids:
+              status,net=panel_value(int(e),50,last)
+              d.append({'e':int(e),'k':int(I[e]),'code':codes[int(S[e])],'decision':decisions[int(e)],'status':status,'net':net,'atr':float(volatility[e])})
+          d=pd.DataFrame(d);d.to_csv('attribution01/base_decisions.csv',index=False)
+          for label,g in d.groupby('decision'):
+              v=g.dropna(subset=['net'])
+              emit('ATTR_DECISION',{'decision':label,'n':len(g),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None,'statuses':g.status.value_counts().to_dict()})
+          # Same original fills, actual exits versus fixed five-day endpoint on complete events.
+          ordermap={(codes[int(S[e])],int(I[e])+1):int(e) for e in Fids if decisions[int(e)]=='filled'}
+          tr=[]
+          for x in base['trades']:
+              e=ordermap[(x['code'],x['entry'])]
+              status,net=panel_value(e,50,last)
+              tr.append({**x,'e':e,'k':int(I[e]),'time5_status':status,'time5_proxy':net,'actual_minus_proxy':x['ret']-net if net is not None else None})
+          tr=pd.DataFrame(tr);tr.to_csv('attribution01/base_trades.csv',index=False)
+          for label,g in tr.groupby('reason'):
+              v=g.dropna(subset=['time5_proxy'])
+              emit('ATTR_EXIT_DIAG',{'reason':label,'n':len(g),'paired':len(v),'pnl':float(g.pnl.sum()),'actual_ret':float(g.ret.mean()),'time5_proxy':float(v.time5_proxy.mean()) if len(v) else None,'actual_minus_proxy':float(v.actual_minus_proxy.mean()) if len(v) else None,'note':'actual lot/fee return vs proportional endpoint, conditional on actual entries, ignores changed future availability'})
+          pp=tr.pnl.to_numpy();rr=tr.ret.to_numpy();positive=float(pp[pp>0].sum())
+          for h in (.10,.15,.20):
+              excess=float(sum(x['pnl']*(1-h/x['ret']) for x in base['trades'] if x['ret']>h))
+              emit('ATTR_TAIL',{'threshold':h,'hits':int((rr>=h).sum()),'pnl':float(pp[rr>=h].sum()),'share_positive':float(pp[rr>=h].sum()/positive),'capped_return':float(base['return']-excess/20000)})
+          pd.DataFrame({'date':[str(dates[k].date()) for k in range(first,last+1)],'nav':base['nav'][1:],'exposure':base['daily_exposures']}).to_csv('attribution01/base_nav.csv',index=False)
+          rows=[];lookup={}
+          def experiment(label,beg,end,bps,slots,calendar_mode,stop,rank,seeds):
+              gate=calendar if calendar_mode=='FROZEN' else None
+              rule='STOP8' if stop else 'TIME20'
+              for seed in seeds:
+                  z=replay(rank,rule,beg,end,bps,seed,slots,gate)
+                  v={'period':label,'bps':bps,'slots':slots,'calendar':calendar_mode,'stop':stop,'rank':rank,'seed':seed,**compact(z)}
+                  rows.append(v);lookup[(label,bps,slots,calendar_mode,stop,rank,seed)]=v
+          for calendar_mode in ('DYNAMIC','FROZEN'):
+              for stop in (False,True):
+                  for rank in (F,R):experiment('FULL',first,last,50,1,calendar_mode,stop,rank,range(100) if rank==R else [0])
+          for slots,bps in ((2,50),(1,20)):
+              for stop in (False,True):
+                  for rank in (F,R):experiment('FULL',first,last,bps,slots,'DYNAMIC',stop,rank,range(100) if rank==R else [0])
+          for label,beg,end in [('2025',first,split-1),('2026',split,last)]:
+              for stop in (False,True):
+                  for rank in (F,R):experiment(label,beg,end,50,1,'DYNAMIC',stop,rank,range(100) if rank==R else [0])
+          df=pd.DataFrame(rows);df.to_csv('attribution01/accounts.csv',index=False)
+          keys=['period','bps','slots','calendar','stop']
+          for key,g in df.groupby(keys):
+              a=g[g['rank']==F].iloc[0];r=g[g['rank']==R]
+              fields=['return','mdd','calmar','sells','exposure','mean_trade','tail10','loss8','without_top2']
+              emit('ATTR_CELL',{'period':key[0],'bps':int(key[1]),'slots':int(key[2]),'calendar':key[3],'stop':bool(key[4]),'ATR':{k:float(a[k]) if pd.notna(a[k]) else None for k in fields},'random':{k:distribution(r[k]) for k in fields},'ATR_percentile':float((r['return']<a['return']).mean()),'ATR_minus_random':distribution(a['return']-r['return'])})
+          # Paired random seeds: separate stop and endogenous schedule effects.
+          for calmode in ('DYNAMIC','FROZEN'):
+              for rank in (F,R):
+                  seeds=[0] if rank==F else range(100)
+                  delta=[lookup[('FULL',50,1,calmode,True,rank,i)]['return']-lookup[('FULL',50,1,calmode,False,rank,i)]['return'] for i in seeds]
+                  emit('ATTR_STOP_DELTA',{'calendar':calmode,'rank':rank,'delta':distribution(delta)})
+          for stop in (False,True):
+              for rank in (F,R):
+                  seeds=[0] if rank==F else range(100)
+                  delta=[lookup[('FULL',50,1,'DYNAMIC',stop,rank,i)]['return']-lookup[('FULL',50,1,'FROZEN',stop,rank,i)]['return'] for i in seeds]
+                  emit('ATTR_CALENDAR_DELTA',{'stop':stop,'rank':rank,'delta':distribution(delta)})
+                  delta2=[lookup[('FULL',50,2,'DYNAMIC',stop,rank,i)]['return']-lookup[('FULL',50,1,'DYNAMIC',stop,rank,i)]['return'] for i in seeds]
+                  emit('ATTR_CAPACITY_DELTA',{'stop':stop,'rank':rank,'delta':distribution(delta2)})
+          import itertools
+          shap=[]
+          for seed in range(100):
+              def value(flags):
+                  rr,stop,dy=flags
+                  return lookup[('FULL',50,1,'DYNAMIC' if dy else 'FROZEN',bool(stop),F if rr else R,0 if rr else seed)]['return']
+              effects=np.zeros(3)
+              for perm in itertools.permutations(range(3)):
+                  x=[0,0,0]
+                  for i in perm:
+                      before=value(tuple(x));x[i]=1;effects[i]+=value(tuple(x))-before
+              effects/=6
+              ref=value((0,0,0));target=value((1,1,1))
+              assert abs(ref+effects.sum()-target)<1e-10
+              shap.append({'seed':seed,'reference':ref,'target':target,'ranking':float(effects[0]),'stop':float(effects[1]),'calendar':float(effects[2])})
+          pd.DataFrame(shap).to_csv('attribution01/shapley.csv',index=False)
+          emit('ATTR_SHAPLEY',{'effects':{k:distribution([v[k] for v in shap]) for k in ('reference','target','ranking','stop','calendar')},'note':'algebraic decomposition, endogenous reference calendar; not causal'})
+          emit('ATTR_COMPLETE',{'accounts':len(df),'random_seeds':100,'status':'development attribution only; no promotion'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'attribution01','exec')
+          Path('attribution01/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run factorial account and path attribution
+        run: python -u attribution01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-attribution01
+          path: attribution01/
