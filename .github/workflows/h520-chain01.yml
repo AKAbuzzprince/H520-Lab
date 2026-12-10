@@ -1,0 +1,173 @@
+name: H520-CHAIN01 post-limit correction path attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-chain01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p chain01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)
+          hit=clean&(cl>=upper-1e-8)
+          mm=np.full((len(dates),15),np.nan)
+          for k in np.flatnonzero(mask):
+              if k<60 or not clean[k-60:k+1].all():continue
+              hits=np.flatnonzero(hit[k-60:k])+k-60
+              mm[k,0]=len(hits)
+              mm[k,1]=k-hits[-1] if len(hits) else 61
+              if not len(hits):continue
+              j=hits[-1]
+              # All paths terminate at signal close. Anchor excludes signal-day limit hit.
+              rr=ret1[j+1:k+1]; vv=vol[j+1:k+1]; tt=turn[j+1:k+1]
+              px=ac[j:k+1]; peak=np.maximum.accumulate(px)
+              mm[k,2]=float(np.min(px/peak-1))
+              mm[k,3]=float(ac[k]/ac[j]-1)
+              mm[k,4]=float(np.sum(tt))
+              mm[k,5]=float(np.mean(tt))
+              if vol[j]>0:mm[k,6]=float(np.mean(vv)/vol[j])
+              if np.isfinite(vwap[j]) and vwap[j]>0 and lo[j]*.99<=vwap[j]<=hi[j]*1.01:
+                  mm[k,7]=float(ac[k]/(vwap[j]*fac[j])-1)
+              down=rr<0;up=rr>0
+              if down.any() and np.sum(tt[down])>0:mm[k,8]=float(-np.log1p(rr[down]).sum()/(tt[down].sum()/100))
+              if down.any() and up.any() and np.mean(tt[up])>0:mm[k,9]=float(np.mean(tt[down])/np.mean(tt[up]))
+              if len(rr)>=5:
+                  mm[k,10]=float(np.mean(tt[-5:])/np.mean(tt)) if np.mean(tt)>0 else np.nan
+                  mm[k,11]=float(ac[k]/np.max(px)-1)
+              mm[k,12]=float(np.mean(px[1:]>=ac[j]))
+              mm[k,13]=float(np.sum((px[1:]>=ac[j])&(px[:-1]<ac[j])))
+              mm[k,14]=float(np.min(px)/ac[j]-1)
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('chain01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('chain01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          C=original_select(q,False,ordinaryfull&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573 and len(C)==5832
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          names=['limit60','days_since','max_drawdown','anchor_close_rel','cum_turn','mean_turn','vol_vs_limit','anchor_vwap_rel','down_eff','down_up_turn','last5_turn_rel','distance_peak','above_anchor_share','reclaims','min_anchor_rel']
+          pools={'F60':Fids,'B02':B,'ORDINARY':C}
+          ee=np.unique(np.concatenate(list(pools.values())))
+          outcomes={int(e):panel_value(int(e),50,last) for e in ee}
+          emit('CHAIN_PROTOCOL',{'scope':'same development data, no strategy change','anchor':'last price-limit close in prior60, excluding signal day; complete normal no-bridge sessions through signal; no volume-at-price or actual holder identification','path':'anchor to signal close; turnover in percent points; down efficiency log loss per fractional turnover; peak uses adjusted closes; anchor VWAP is historical traded-price proxy only','primary':'history-present cases aged 10-60; separate 21-40 discovery subgroup, no optimal cutoff search; compare high/low within age bands; same-day matching controls for age, count, ATR, amount, cap, turn20, ROOM60; 13 features; 20-day block bootstrap with Bonferroni 13 within pool','label':'next open to signal+5 close, 50bps each side, no STOP8; report endpoint failures and missing; descriptive years; no independent holdout'})
+          def stats0(df):
+              v=df.dropna(subset=['net'])
+              return {'events':len(df),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None}
+          tables={}
+          for pool,ids in pools.items():
+              rows=[]
+              for e in ids:
+                  st,v=outcomes[int(e)]
+                  k=int(I[e]);r={'e':int(e),'k':k,'year':int(dates[k].year),'date':str(dates[k].date()),'code':codes[int(S[e])],'industry':industry[e],'status':st,'net':v,'cap':A[e,8],'amount20':A[e,3],'atr':volatility[e],'turn20':A[e,2],'room60':A[e,43]}
+                  r.update(dict(zip(names,m[e])))
+                  rows.append(r)
+              df=pd.DataFrame(rows);tables[pool]=df
+              df.to_csv(f'chain01/{pool}_events.csv',index=False)
+              emit('CHAIN_POOL',{'pool':pool,**stats0(df),'missing_history':int(df.limit60.isna().sum()),'hit_history':int((df.limit60>0).sum()),'age10_60':int(df.days_since.between(10,60).sum()),'age21_40':int(df.days_since.between(21,40).sum())})
+          features=names[2:]
+          # Thirteen prespecified path measures, not selected by outcome.
+          # Stratify by age and freeze pooled medians within each age stratum.
+          bands=[(10,20),(21,40),(41,60)]
+          matches=[]; contrasts=[]
+          for pool,df in tables.items():
+              d=df[df.days_since.between(10,60)].copy()
+              d['age_band']=pd.cut(d.days_since,[9,20,40,60],labels=False)
+              for feature in features:
+                  v=d[np.isfinite(d[feature])].copy()
+                  if not len(v):continue
+                  med=v.groupby('age_band')[feature].transform('median')
+                  v['high']=v[feature]>=med
+                  # Discrete ties: zero median -> positive vs zero.
+                  if feature=='reclaims':v['high']=np.where(med==0,v[feature]>0,v[feature]>=med)
+                  for period in ('FULL',2025,2026):
+                      p=v if period=='FULL' else v[v.year==period]
+                      for lo,hi in [(10,60),(21,40)]:
+                          w=p[p.days_since.between(lo,hi)]
+                          h=w[w.high];l=w[~w.high]
+                          emit('CHAIN_FACTOR',{'pool':pool,'feature':feature,'period':str(period),'age':[lo,hi],'high':stats0(h),'low':stats0(l),'missing':int(len(d[d.days_since.between(lo,hi)&((d.year==period) if period!='FULL' else True)])-len(w)),'median_by_age':{str(int(k)):float(x) for k,x in v.groupby('age_band')[feature].median().items()}})
+                  # Match high against low within same date and age band; outcome never used in selection.
+                  def cv(e):
+                      x=A[e];z=m[e]
+                      if not np.isfinite([x[8],x[3],volatility[e],x[2],x[43],z[0],z[1]]).all() or x[8]<=0 or x[3]<=0:return None
+                      return np.array([np.log(x[8])/.5,np.log(x[3])/.7,volatility[e]/.025,x[2]/3,x[43]/.15,z[0]/2,z[1]/10])
+                  cov={int(e):cv(int(e)) for e in v.e}
+                  by={(int(k),int(age)):g.e.tolist() for (k,age),g in v[~v.high].groupby(['k','age_band'])}
+                  for row in v[v.high].itertuples():
+                      e=int(row.e);x=cov[e];k=int(row.k)
+                      if x is None:continue
+                      choices=[(float(np.linalg.norm(x-cov[f])),codes[int(S[f])],f) for f in by.get((k,int(row.age_band)),[]) if cov[f] is not None and S[e]!=S[f]]
+                      if not choices:continue
+                      dist,_,f=min(choices)
+                      st1,r1=outcomes[e];st2,r2=outcomes[f]
+                      matches.append({'pool':pool,'feature':feature,'e':e,'control':f,'k':k,'year':int(row.year),'days_since':row.days_since,'dist':dist,'net1':r1,'net2':r2,'status1':st1,'status2':st2})
+          md=pd.DataFrame(matches);md.to_csv('chain01/matches.csv',index=False)
+          def diff(w):
+              ok=w.dropna(subset=['net1','net2'])
+              return {'matched':len(w),'valid':len(ok),'unique_controls':int(ok.control.nunique()),'median_distance':float(w.dist.median()) if len(w) else None,'net':stat(ok.k.tolist(),(ok.net1-ok.net2).tolist(),len(features)),'tail10':stat(ok.k.tolist(),((ok.net1>=.1).astype(float)-(ok.net2>=.1).astype(float)).tolist(),len(features)),'loss8':stat(ok.k.tolist(),((ok.net1<=-.08).astype(float)-(ok.net2<=-.08).astype(float)).tolist(),len(features))}
+          for pool in pools:
+              for feature in features:
+                  v=md[(md.pool==pool)&(md.feature==feature)]
+                  for period in ('FULL',2025,2026):
+                      w=v if period=='FULL' else v[v.year==period]
+                      for sub,u in [('ALL',w),('CLOSE',w[w.dist<=1]),('AGE21_40',w[w.days_since.between(21,40)])]:
+                          emit('CHAIN_MATCH',{'pool':pool,'feature':feature,'period':str(period),'subset':sub,**diff(u)})
+          # Baseline winners and losers with known historical anchor, disclose missing.
+          z=run31(F,'FIXED',first,last,50)
+          assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+          lookup={(codes[int(S[e])],int(I[e])):e for e in Fids}
+          td=pd.DataFrame([{**t,**dict(zip(names,m[lookup[(t['code'],int(t['entry'])-1)]]))} for t in z['trades']]).sort_values('ret',ascending=False)
+          td.to_csv('chain01/baseline_trades.csv',index=False)
+          for name,v in [('TOP10',td.head(10)),('BOTTOM10',td.tail(10)),('ALL',td)]:
+              emit('CHAIN_TAIL',{'group':name,'n':len(v),'history':int((v.limit60>0).sum()),'metrics':{f:{'n':int(v[f].notna().sum()),'median':float(v[f].median()) if v[f].notna().any() else None} for f in names}})
+          emit('CHAIN_COMPLETE',{'pools':{k:len(v) for k,v in pools.items()},'features':len(features),'matches':len(md),'baseline_closed':len(td),'status':'exploratory, no production change'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'chain01','exec')
+          Path('chain01/experiment.py').write_text(final)
+          print('CHAIN_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run post-limit path analysis
+        run: python -u chain01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-chain01
+          path: chain01/
