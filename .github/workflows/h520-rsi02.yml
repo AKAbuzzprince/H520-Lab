@@ -72,16 +72,25 @@ jobs:
               oc_n=np.zeros(K,int);oc_sum=np.zeros(K)
               checks=[]
               def rsi60(ac):
-                  # Same 60-return seed as RSI01 for all 6 scores at every t.
-                  delta=np.diff(ac); gain=np.maximum(delta,0);loss=np.maximum(-delta,0)
+                  # Exact RSI01 arithmetic: one 60-return window per signal date.
+                  # Parallelize windows, not the recurrence; no convolution/reordered sum.
+                  delta=np.diff(ac)
+                  gain=np.maximum(delta,0);loss=np.maximum(-delta,0)
                   z=np.full((6,len(ac)),np.nan)
-                  for j in range(6):
-                      n=60-j
-                      w=np.r_[np.full(14,(13/14)**(n-14)/14),(13/14)**np.arange(n-15,-1,-1)/14]
-                      assert len(w)==n and abs(w.sum()-1)<1e-12
-                      a=np.convolve(gain,w[::-1],mode='valid')[:len(ac)-60]
-                      b=np.convolve(loss,w[::-1],mode='valid')[:len(ac)-60]
-                      z[j,60:]=np.divide(100*a,a+b,out=np.where(a+b==0,50.,np.nan),where=(a+b)>0)
+                  if len(delta)<60:return z
+                  G=np.lib.stride_tricks.sliding_window_view(gain,60)
+                  L=np.lib.stride_tricks.sliding_window_view(loss,60)
+                  # Contiguous first-14 rows reproduce the scalar seed mean.
+                  a=np.ascontiguousarray(G[:,:14]).mean(axis=1)
+                  b=np.ascontiguousarray(L[:,:14]).mean(axis=1)
+                  for j in range(14,60):
+                      a=(13*a+G[:,j])/14;b=(13*b+L[:,j])/14
+                      if j>=54:
+                          den=a+b
+                          # RSI01 uses exactly 100*a/(a+b), flat=50.
+                          v=np.divide(100*a,den,out=np.full_like(a,50.),where=den>0)
+                          v[~np.isfinite(den)]=np.nan
+                          z[59-j,60:]=v
                   return z
               # Arithmetic parity fixture: explicit Wilder recursive reference for each prefix.
               p0=np.exp(np.cumsum(np.random.default_rng(520).normal(0,.02,90)))
@@ -92,6 +101,19 @@ jobs:
                   for j in range(14,60):
                       a=(13*a+g[j])/14;v=(13*v+l[j])/14;vv.append(100*a/(a+v))
                   assert np.allclose(z[:,k],vv[-6:][::-1],rtol=0,atol=1e-10)
+              # Exact flag parity on monotonic, flat and alternating/plateau paths.
+              for ptest in (np.ones(90)*10,np.arange(90,dtype=float)+1,100-np.arange(90,dtype=float),100+np.tile([0.,1.,1.,0.,-1.,-1.],15),p0):
+                  test=rsi60(ptest)
+                  for k in range(60,len(ptest)):
+                      d=np.diff(ptest[k-60:k+1]);g=np.maximum(d,0);l=np.maximum(-d,0)
+                      a=g[:14].mean();v=l[:14].mean()
+                      def scalar(a,b):return 100*a/(a+b) if a+b>0 else 50.
+                      vv=[scalar(a,v)]
+                      for j in range(14,60):
+                          a=(13*a+g[j])/14;v=(13*v+l[j])/14;vv.append(scalar(a,v))
+                      expected=np.array(vv[-6:][::-1])
+                      assert np.array_equal(test[:,k],expected),(test[:,k],expected)
+              emit('RSI02_ARITHMETIC_QA',{'block':label,'synthetic_exact_parity':True,'method':'original Wilder recurrence vectorized across windows only'})
               for code,raw in b.groupby('baostock_code',sort=False):
                   g=raw.set_index('trade_date').reindex(dates)
                   op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
@@ -119,7 +141,7 @@ jobs:
                           if k<0 or row.block!=label:continue
                           assert elig[k],(code,row.date,'eligibility')
                           checks.append(max(abs(z[0,k]-row.rsi14),abs(z[1,k]-row.rsi_prev),abs(np.min(z[1:,k])-row.rsi_min5prev)))
-                          assert int(masks['cross'][k])==row.RSI_CROSS30 and int(masks['rise'][k])==row.RSI_RECENT30_RISE
+                          assert int(masks['cross'][k])==row.RSI_CROSS30 and int(masks['rise'][k])==row.RSI_RECENT30_RISE, (code,row.date,'RSI flag parity',z[:,k].tolist(),row.rsi14,row.rsi_prev,row.rsi_min5prev,int(masks['cross'][k]),int(masks['rise'][k]),row.RSI_CROSS30,row.RSI_RECENT30_RISE)
               def ratio(a,b):
                   return np.divide(a,b,out=np.full(K,np.nan),where=b>0)
               M=pd.DataFrame({'date':dates.strftime('%Y-%m-%d'),'block':label,'active':active,'eligible':eligible,'coverage':ratio(eligible,active),'oversold_now':ratio(counts['oversold'],eligible),'prior_breadth':ratio(counts['prior_oversold'],eligible),'repair_rate':ratio(counts['rise'],counts['prior_oversold']),'joint_repair':ratio(counts['rise'],eligible),'cross_rate':ratio(counts['cross'],counts['prev_oversold']),'prior_count':counts['prior_oversold'],'market_ret':ratio(ret_sum,ret_n),'market_oc':ratio(oc_sum,oc_n),'up_breadth':ratio(up_n,ret_n),'market_n':ret_n,'oc_n':oc_n})
@@ -136,7 +158,7 @@ jobs:
               return M
           from pathlib import Path
           p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
-          A=pd.read_csv(p[0]);assert len(A)==12558 and not A.duplicated(['date','code']).any() and int(A.F60.sum())==1624 and int(A.cooled.sum())==8204
+          A=pd.read_csv(p[0],float_precision='round_trip');assert len(A)==12558 and not A.duplicated(['date','code']).any() and int(A.F60.sum())==1624 and int(A.cooled.sum())==8204
           ref_by_code={code:list(g.itertuples(index=False)) for code,g in A.groupby('code')}
           parity_count=[]
           blocks=[('2017-18','2016-09-01','2017-01-01','2018-12-31'),('2019-20','2018-09-01','2019-01-01','2020-12-31'),('2021-22','2020-09-01','2021-01-01','2022-12-31'),('2023-24','2022-09-01','2023-01-01','2024-12-31'),('2025-26','2024-09-01','2025-01-01','2026-09-24')]
