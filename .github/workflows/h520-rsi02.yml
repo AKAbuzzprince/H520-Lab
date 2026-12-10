@@ -173,8 +173,18 @@ jobs:
           N=len(M);B=pd.Categorical(M.block,categories=[b[0] for b in blocks]).codes
           rng=np.random.default_rng(520814)
           draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          # Pandas Copy-on-Write regression: both single and multi-column outcomes.
+          for ys in (['y'],['y','z']):
+              test=pd.DataFrame({'y':[1.,2.,3.],'z':[3.,2.,1.]})
+              original=test.copy(deep=True)
+              array=test[ys].to_numpy(dtype=float,copy=True)
+              assert array.flags.writeable
+              array[np.array([False,True,False])]=0
+              pd.testing.assert_frame_equal(test,original)
+          emit('RSI02_ARRAY_QA',{'single_and_multi_column_writable_copy':True,'source_unchanged':True})
           def estimate(D,cols,ys,primary):
-              X=D[cols].to_numpy(float);Y=D[ys].to_numpy(float)
+              X=D[cols].to_numpy(dtype=float,copy=True);Y=D[ys].to_numpy(dtype=float,copy=True)
+              assert X.flags.writeable and Y.flags.writeable
               good=D.feature_ok.to_numpy(bool)&np.isfinite(X).all(axis=1)&np.isfinite(Y).all(axis=1)
               # Scale from complete-date design, held fixed in all refits; zero variance fails.
               sd=X[good].std(axis=0) if good.any() else np.zeros(len(cols))
