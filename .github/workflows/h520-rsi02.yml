@@ -1,0 +1,206 @@
+name: H520-RSI02 market oversold breadth and repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rsi02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  breadth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi01
+          run-id: 48604067115
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore verified development snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+      - name: Market breadth and conditional repair diagnostic
+        run: |
+          mkdir -p rsi02
+          cat > rsi02/experiment.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json,math
+          from collections import Counter,defaultdict
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          out=open('rsi02/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n):return np.r_[np.full(n,np.nan),x[:-n]]
+          def stat(days,values,bonf=1):
+              if not len(values):return {'n':0,'mean':None,'ci95':None,'ci_adjusted':None}
+              d=pd.Series(values,index=days).groupby(level=0).mean()
+              x=d.reindex(np.arange(int(d.index.min()),int(d.index.max())+1)).to_numpy(float);N=len(x)
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  y=x[ii];y=y[np.isfinite(y)]
+                  if len(y):draw.append(float(y.mean()))
+              return {'n':len(d),'mean':float(d.mean()),'ci95':np.quantile(draw,[.025,.975]).tolist(),'ci_adjusted':np.quantile(draw,[.025/bonf,1-.025/bonf]).tolist()}
+          def engine(warm,start,end,label):
+              dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+              assert dates.is_unique and len(dates)>60
+              c.execute("DROP TABLE IF EXISTS scope")
+              c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,start])
+              master=c.execute("SELECT * FROM scope").df()
+              assert len(master)>0
+              b=c.execute("""WITH selected AS (
+                SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+                WHERE trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+              ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+              SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+              FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+              ORDER BY b.baostock_code,b.trade_date""",[warm,end]).df()
+              assert not b.duplicated(['baostock_code','trade_date']).any()
+              assert not (b.factor_date>b.trade_date).any()
+              emit('REPL_COVERAGE',{'label':label,'warm':warm,'start':start,'end':end,'listed_codes':int(master.baostock_code.nunique()),'with_rows':int(b.baostock_code.nunique()),'rows':len(b),'dates':len(dates),'year_rows':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}})
+              # Daily full mainboard universe before candidate filtering, same clean61 convention.
+              K=len(dates)
+              active=np.zeros(K,int); eligible=np.zeros(K,int)
+              counts={s:np.zeros(K,int) for s in ('oversold','prior_oversold','rise','cross','prev_oversold')}
+              ret_n=np.zeros(K,int);ret_sum=np.zeros(K);up_n=np.zeros(K,int)
+              oc_n=np.zeros(K,int);oc_sum=np.zeros(K)
+              checks=[]
+              def rsi60(ac):
+                  # Same 60-return seed as RSI01 for all 6 scores at every t.
+                  delta=np.diff(ac); gain=np.maximum(delta,0);loss=np.maximum(-delta,0)
+                  z=np.full((6,len(ac)),np.nan)
+                  for j in range(6):
+                      n=60-j
+                      w=np.r_[np.full(14,(13/14)**(n-14)/14),(13/14)**np.arange(n-15,-1,-1)/14]
+                      assert len(w)==n and abs(w.sum()-1)<1e-12
+                      a=np.convolve(gain,w[::-1],mode='valid')[:len(ac)-60]
+                      b=np.convolve(loss,w[::-1],mode='valid')[:len(ac)-60]
+                      z[j,60:]=np.divide(100*a,a+b,out=np.where(a+b==0,50.,np.nan),where=(a+b)>0)
+                  return z
+              # Arithmetic parity fixture: explicit Wilder recursive reference for each prefix.
+              p0=np.exp(np.cumsum(np.random.default_rng(520).normal(0,.02,90)))
+              z=rsi60(p0)
+              for k in range(60,len(p0)):
+                  d=np.diff(p0[k-60:k+1]);g=np.maximum(d,0);l=np.maximum(-d,0)
+                  a=g[:14].mean();v=l[:14].mean();vv=[100*a/(a+v)]
+                  for j in range(14,60):
+                      a=(13*a+g[j])/14;v=(13*v+l[j])/14;vv.append(100*a/(a+v))
+                  assert np.allclose(z[:,k],vv[-6:][::-1],rtol=0,atol=1e-10)
+              for code,raw in b.groupby('baostock_code',sort=False):
+                  g=raw.set_index('trade_date').reindex(dates)
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                  ac=cl*fac
+                  tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+                  normal=tradable&(st==0)
+                  prev=lag(ac,1);bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+                  ac[~tradable]=np.nan
+                  rr=np.log(ac/lag(ac,1))
+                  clean=normal&~bridge&np.isfinite(rr)&np.isfinite(turn)&(turn>0)
+                  active+=normal
+                  ret_n+=clean;ret_sum+=np.where(clean,rr,0);up_n+=clean&(rr>0)
+                  oc=np.log(cl/op);ok=normal&np.isfinite(oc)
+                  oc_n+=ok;oc_sum+=np.where(ok,oc,0)
+                  z=rsi60(ac)
+                  elig=(roll(clean.astype(float),61)==1)&np.isfinite(z).all(axis=0)
+                  eligible+=elig
+                  prior=np.min(z[1:],axis=0)<30
+                  rising=z[0]>z[1]
+                  masks={'oversold':z[0]<30,'prior_oversold':prior,'rise':prior&rising,'cross':(z[1]<30)&(z[0]>=30),'prev_oversold':z[1]<30}
+                  for s,m in masks.items():counts[s]+=elig&m
+                  if code in ref_by_code:
+                      for row in ref_by_code[code]:
+                          k=dates.get_indexer([pd.Timestamp(row.date)])[0]
+                          if k<0 or row.block!=label:continue
+                          assert elig[k],(code,row.date,'eligibility')
+                          checks.append(max(abs(z[0,k]-row.rsi14),abs(z[1,k]-row.rsi_prev),abs(np.min(z[1:,k])-row.rsi_min5prev)))
+                          assert int(masks['cross'][k])==row.RSI_CROSS30 and int(masks['rise'][k])==row.RSI_RECENT30_RISE
+              def ratio(a,b):
+                  return np.divide(a,b,out=np.full(K,np.nan),where=b>0)
+              M=pd.DataFrame({'date':dates.strftime('%Y-%m-%d'),'block':label,'active':active,'eligible':eligible,'coverage':ratio(eligible,active),'oversold_now':ratio(counts['oversold'],eligible),'prior_breadth':ratio(counts['prior_oversold'],eligible),'repair_rate':ratio(counts['rise'],counts['prior_oversold']),'joint_repair':ratio(counts['rise'],eligible),'cross_rate':ratio(counts['cross'],counts['prev_oversold']),'prior_count':counts['prior_oversold'],'market_ret':ratio(ret_sum,ret_n),'market_oc':ratio(oc_sum,oc_n),'up_breadth':ratio(up_n,ret_n),'market_n':ret_n,'oc_n':oc_n})
+              M.loc[M.market_n<100,'market_ret']=np.nan
+              M.loc[M.oc_n<100,'market_oc']=np.nan
+              M['ret5']=M.market_ret.rolling(5,min_periods=5).sum()
+              M['ret20']=M.market_ret.rolling(20,min_periods=20).sum()
+              M['vol20']=M.market_ret.rolling(20,min_periods=20).std(ddof=0)
+              M['forward_market']=M.market_oc.shift(-1)+sum(M.market_ret.shift(-j) for j in range(2,6))
+              M=M[(M.date>=start)&(M.date<=end)].copy()
+              emit('RSI02_QA',{'block':label,'parity_events':len(checks),'max_rsi_error':max(checks) if checks else None,'days':len(M),'median_coverage':float(M.coverage.median()),'min_coverage':float(M.coverage.min()),'median_eligible':float(M.eligible.median()),'prior_empty_days':int((M.prior_count==0).sum())})
+              assert checks and max(checks)<1e-8
+              parity_count.append(len(checks))
+              return M
+          from pathlib import Path
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0]);assert len(A)==12558 and not A.duplicated(['date','code']).any() and int(A.F60.sum())==1624 and int(A.cooled.sum())==8204
+          ref_by_code={code:list(g.itertuples(index=False)) for code,g in A.groupby('code')}
+          parity_count=[]
+          blocks=[('2017-18','2016-09-01','2017-01-01','2018-12-31'),('2019-20','2018-09-01','2019-01-01','2020-12-31'),('2021-22','2020-09-01','2021-01-01','2022-12-31'),('2023-24','2022-09-01','2023-01-01','2024-12-31'),('2025-26','2024-09-01','2025-01-01','2026-09-24')]
+          emit('RSI02_PROTOCOL',{'scope':'same explored 2017-2026-09-24 mainland mainboard development periods and original frozen F60/clean cooled B02 events; no new holdout or parameter tuning','breadth':'exact RSI01 fixed local Wilder14 on last60 returns; clean61 universe not survivor list; prior_breadth=prior five RSI min<30 share; repair_rate=RSI rising conditional on prior oversold cohort. Joint repair, current oversold and cross30 conditional rates descriptive only. Current date close known. Require eligible>=500, eligible/normal>=0.60 and prior_count>=10; coverage denominator current valid normal mainboard bars, not independent exchange census.','primary':'F60 signal dates only, entire cohort net endpoints complete, same dates across 3 outcomes: average five-day net, broad mainboard forward log return, average stock net log minus broad market forward log. 2 scores joint, block FE, control market day/5/20 returns, 20-day vol, up breadth, ln candidate count, mean ATR/g5/ROOM60. Date equal weight; pooled eligible date SD; min100 dates full rank scaled condition<=1e9; 5000 circular60 date block bootstrap, Bonferroni6; per period and leave block out. No causal or trading claim.','market':'daily equal-weight mainboard log returns using clean normal bars; next-open benchmark first session open-to-close mean log plus subsequent four close-to-close daily mean logs; gross proxy not tradable index. Industry log excess separate descriptive. All market dates and clean cooled B02 secondary, no promotion.'})
+          M=pd.concat([engine(w,s,e,l) for l,w,s,e in blocks],ignore_index=True)
+          assert len(M)==2364 and M.date.is_unique and sum(parity_count)==len(A)
+          M['feature_ok']=(M.eligible>=500)&(M.coverage>=.60)&(M.prior_count>=10)
+          scores=['prior_breadth','repair_rate']
+          controls=['market_ret','ret5','ret20','vol20','up_breadth']
+          cohort_controls=['ln_count','mean_atr','mean_g5','mean_room']
+          M.to_csv('rsi02/market_daily.csv',index=False)
+          N=len(M);B=pd.Categorical(M.block,categories=[b[0] for b in blocks]).codes
+          rng=np.random.default_rng(520814)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          def estimate(D,cols,ys,primary):
+              X=D[cols].to_numpy(float);Y=D[ys].to_numpy(float)
+              good=D.feature_ok.to_numpy(bool)&np.isfinite(X).all(axis=1)&np.isfinite(Y).all(axis=1)
+              # Scale from complete-date design, held fixed in all refits; zero variance fails.
+              sd=X[good].std(axis=0) if good.any() else np.zeros(len(cols))
+              if not (sd>0).all():
+                  emit('RSI02_HOLD',{'reason':'no variation','pool':D.attrs['pool'],'dates':int(good.sum())});return
+              X=(X-X[good].mean(axis=0))/sd
+              X[~good]=0;Y[~good]=0
+              def fit(w,minimum=100):
+                  if ((w>0)&good).sum()<minimum:return None
+                  gram=np.zeros((len(cols),len(cols)));rhs=np.zeros((len(cols),len(ys)))
+                  for b in range(5):
+                      m=(B==b)&good&(w>0);ww=w[m]
+                      if not len(ww):continue
+                      xx=X[m];yy=Y[m];xx=xx-np.average(xx,axis=0,weights=ww);yy=yy-np.average(yy,axis=0,weights=ww)
+                      gram+=xx.T@(xx*ww[:,None]);rhs+=xx.T@(yy*ww[:,None])
+                  if np.linalg.matrix_rank(gram)!=len(cols) or np.linalg.cond(gram)>1e9:return None
+                  return np.linalg.solve(gram,rhs)
+              ones=np.ones(N);v=fit(ones);bs=[]
+              if primary and v is not None:
+                  for w in draws:
+                      b=fit(w)
+                      if b is not None:bs.append(b[:2,:])
+              periods={name:fit((B==i).astype(float),50) for i,(name,*_) in enumerate(blocks)}
+              loo={name:fit((B!=i).astype(float)) for i,(name,*_) in enumerate(blocks)}
+              emit('RSI02_COVERAGE',{'pool':D.attrs['pool'],'complete_dates':int(good.sum()),'eligible_feature_dates':int(D.feature_ok.sum()),'score_sd':dict(zip(scores,sd[:2].tolist())),'known_dates_by_block':{name:int((good&(B==i)).sum()) for i,(name,*_) in enumerate(blocks)},'corr':float(np.corrcoef(X[good,0],X[good,1])[0,1]) if good.sum()>1 else None,'bootstrap_valid':len(bs)})
+              for i,s in enumerate(scores):
+                  for j,y in enumerate(ys):
+                      ci=np.quantile(np.asarray(bs)[:,i,j],[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None
+                      emit('RSI02_EFFECT',{'pool':D.attrs['pool'],'score':s,'endpoint':y,'dates':int(good.sum()),'effect_per_sd':float(v[i,j]) if v is not None else None,'adjusted_ci':ci,'periods':{k:float(z[i,j]) if z is not None else None for k,z in periods.items()},'leave_block_out':{k:float(z[i,j]) if z is not None else None for k,z in loo.items()},'status':'PRIMARY' if primary else 'DESCRIPTIVE'})
+          for pool,p in [('F60',A[A.F60==1]),('COOLED',A[A.cooled==1])]:
+              rows=[]
+              for day,g in p.groupby('date'):
+                  ok=np.isfinite(g.net).all()
+                  rows.append({'date':day,'ln_count':np.log1p(len(g)),'mean_atr':g.atr.mean(),'mean_g5':g.g5.mean(),'mean_room':g.room60.mean(),'net':g.net.mean() if ok else np.nan,'log_net':np.log1p(g.net).mean() if ok else np.nan,'win':(g.net>0).mean() if ok else np.nan,'industry_excess':g.iexc.mean() if np.isfinite(g.iexc).all() else np.nan})
+              D=M.merge(pd.DataFrame(rows),on='date',how='left',validate='one_to_one')
+              D['market_excess']=D.log_net-D.forward_market
+              D.attrs['pool']=pool
+              D.to_csv('rsi02/'+pool.lower()+'_daily.csv',index=False)
+              estimate(D,scores+controls+cohort_controls,['net','forward_market','market_excess'],pool=='F60')
+          M.attrs['pool']='ALL_MARKET'
+          estimate(M,scores+controls,['forward_market'],False)
+          emit('RSI02_COMPLETE',{'parity_events':sum(parity_count),'calendar_days':len(M),'status':'development only, no promotion or account replay'})
+          out.close();c.close()
+          PY
+          python -m py_compile rsi02/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u rsi02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rsi02
+          path: rsi02/
