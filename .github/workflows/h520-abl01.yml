@@ -1,0 +1,252 @@
+name: H520-ABL01 factorial mechanism ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-abl01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas
+      - name: Reproduce event engine and estimate factorial interactions
+        run: |
+          mkdir -p abl01
+          cat > abl01/experiment.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json,math
+          from collections import Counter,defaultdict
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          out=open('abl01/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n):return np.r_[np.full(n,np.nan),x[:-n]]
+          def stat(days,values,bonf=1):
+              if not len(values):return {'n':0,'mean':None,'ci95':None,'ci_adjusted':None}
+              d=pd.Series(values,index=days).groupby(level=0).mean()
+              x=d.reindex(np.arange(int(d.index.min()),int(d.index.max())+1)).to_numpy(float);N=len(x)
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  y=x[ii];y=y[np.isfinite(y)]
+                  if len(y):draw.append(float(y.mean()))
+              return {'n':len(d),'mean':float(d.mean()),'ci95':np.quantile(draw,[.025,.975]).tolist(),'ci_adjusted':np.quantile(draw,[.025/bonf,1-.025/bonf]).tolist()}
+          def engine(warm,start,end,label):
+              dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+              assert dates.is_unique and len(dates)>60
+              c.execute("DROP TABLE IF EXISTS scope")
+              c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,start])
+              master=c.execute("SELECT * FROM scope").df()
+              assert len(master)>0
+              b=c.execute("""WITH selected AS (
+                SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+                WHERE trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+              ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+              SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+              FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+              ORDER BY b.baostock_code,b.trade_date""",[warm,end]).df()
+              assert not b.duplicated(['baostock_code','trade_date']).any()
+              assert not (b.factor_date>b.trade_date).any()
+              emit('REPL_COVERAGE',{'label':label,'warm':warm,'start':start,'end':end,'listed_codes':int(master.baostock_code.nunique()),'with_rows':int(b.baostock_code.nunique()),'rows':len(b),'dates':len(dates),'year_rows':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}})
+              rows=[];audit=Counter()
+              window=(dates>=pd.Timestamp(start))&(np.arange(len(dates))>=60)&(np.arange(len(dates))<len(dates)-1)
+              for code,raw in b.groupby('baostock_code',sort=False):
+                  g=raw.set_index('trade_date').reindex(dates)
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                  ao=op*fac;ac=cl*fac
+                  tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+                  normal=tradable&(st==0)
+                  prev=lag(ac,1);bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+                  for x in (ac,ao,vol,amt,turn):x[~tradable]=np.nan
+                  ma5,ma20=roll(ac,5),roll(ac,20);t=roll(turn,20);a=roll(amt,20)/1e8
+                  vr=roll(vol,5)/roll(vol,20);g5=100*(ac/lag(ac,5)-1)
+                  g20=100*(ac/lag(ac,20)-1)
+                  upper=np.floor(pre*1.10*100+.50000001)/100
+                  slimit=np.where((st==1)&(dates<pd.Timestamp('2026-07-06')),.05,.10)
+                  slow=np.minimum(np.floor(pre*(1-slimit)*100+.50000001)/100,pre-.01)
+                  known=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)&np.isin(st,[0,1])
+                  buy=known&(st==0)&(op<upper-1e-8)
+                  sell=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0)&np.isfinite(pre)&(pre>0)&np.isin(st,[0,1])
+                  rr0=np.log(ac/lag(ac,1))
+                  valid=tradable&(lag(tradable.astype(float),1)==1)&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+                  h60=lag(pd.Series(np.where(valid,hi*fac,np.nan)).rolling(60,min_periods=60).max().to_numpy(),1)
+                  room=h60/ac-1
+                  tr=np.maximum(hi*fac-lo*fac,np.maximum(np.abs(hi*fac-lag(ac,1)),np.abs(lo*fac-lag(ac,1))))
+                  atr=roll(np.where(tradable,tr,np.nan),14)/ac
+                  base=window&normal&(roll(tradable.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)&(g5>0)&(g5<3)&(ac>ma5)&(t>=4)&(a>=0)&(vr>=.8)&(g20<100000)
+                  clean=normal&~bridge&np.isfinite(ac/lag(ac,1)-1)&np.isfinite(turn)&(turn>0)
+                  hit=clean&(cl>=upper-1e-8)
+                  audit['normal_days']+=int(normal.sum());audit['bridge_days']+=int(bridge.sum())
+                  for group,mask in [('B02',base&(ma5<ma20)),('ORDINARY',base&(ma5>=ma20))]:
+                      last=-10000
+                      for k in np.flatnonzero(mask):
+                          if k-last<20:continue
+                          last=k
+                          a0=k+1;e0=k+5;st0='ok';net=np.nan
+                          if e0>=len(dates):st0='boundary'
+                          elif not buy[a0]:st0='entry_block'
+                          elif op[a0]>math.floor(cl[k]*1.10*100+.50000001)/100+1e-8:st0='cap_block'
+                          elif not sell[e0] or cl[e0]<=slow[e0]+1e-8 or not np.isfinite(ac[e0]):st0='exit_block'
+                          elif bridge[a0:e0+1].any() or not np.isfinite(ac[a0:e0+1]).all():st0='invalid_path'
+                          else:net=float(ac[e0]/(op[a0]*fac[a0])*.995/1.005-1)
+                          count=age=comp=rec=np.nan;shape='UNCLASSIFIED'
+                          if k>=60 and clean[k-60:k+1].all():
+                              hits=np.flatnonzero(hit[k-60:k])+k-60;count=len(hits);age=k-hits[-1] if len(hits) else 61
+                              if 15<=age<=60:
+                                  j=int(hits[-1]);E=np.mean(turn[j+1:j+6]);M=np.mean(turn[j+6:k-4]);L=np.mean(turn[k-4:k+1])
+                                  assert k-j-10==len(turn[j+6:k-4])
+                                  comp=M/E;rec=L/M
+                                  shape=('U' if rec>=1 else 'DOWN') if comp<1 else ('UP' if rec>=1 else 'INVERTED_U')
+                          # Common 30-session window for ALL stocks, independent of limit history.
+                          common='UNCLASSIFIED';common_comp=common_rec=np.nan
+                          if k>=60 and clean[k-60:k+1].all():
+                              j=k-30
+                              E=np.mean(turn[j+1:j+6]);M=np.mean(turn[j+6:k-4]);L=np.mean(turn[k-4:k+1])
+                              assert len(turn[j+6:k-4])==20
+                              common_comp=M/E;common_rec=L/M
+                              common=('U' if common_rec>=1 else 'DOWN') if common_comp<1 else ('UP' if common_rec>=1 else 'INVERTED_U')
+                          rows.append({'group':group,'code':code,'k':int(k),'date':str(dates[k].date()),'year':int(dates[k].year),'turn20':t[k],'atr':atr[k],'room60':room[k],'amount20':a[k],'net':net,'status':st0,'limit60':count,'age':age,'compression':comp,'recovery':rec,'shape':shape,'common_shape':common,'common_comp':common_comp,'common_rec':common_rec,'g5':g5[k],'g20':g20[k]})
+              d=pd.DataFrame(rows);B=d[d.group=='B02'].copy();C=d[d.group=='ORDINARY'].copy()
+              f=[]
+              for k,g in B.groupby('k'):
+                  h=g[g.turn20>=g.turn20.median()];h=h[np.isfinite(h.room60)]
+                  if len(h)>=2:f.extend(h[h.room60<h.room60.median()].index.tolist())
+              F=d.loc[f].copy()
+              emit('REPL_ENGINE',{'label':label,'B02':len(B),'F60':len(F),'ORDINARY':len(C),'F_dates':int(F.k.nunique()),'audit':dict(audit)})
+              return {'B02':B,'F60':F,'ORDINARY':C}
+          def stats(d):
+              v=d.dropna(subset=['net'])
+              return {'events':len(d),'valid':len(v),'dates':int(v.k.nunique()),'net':float(v.net.mean()) if len(v) else None,'median':float(v.net.median()) if len(v) else None,'tail10':float((v.net>=.1).mean()) if len(v) else None,'loss8':float((v.net<=-.08).mean()) if len(v) else None,'status':d.status.value_counts().to_dict()}
+          emit('ABL_PROTOCOL',{'scope':'2023-2026-09 historical research, no new rule, no untouched holdout','primary':'common fixed 30 trading day window for all stocks, even without limit history; compare recent prior limit (age21-40) vs no limit in prior60; exclude other ages; U vs DOWN among compressed paths; B02 vs ordinary; 2x2x2 factorial','actual_anchor':'secondary 2x2 on B02/ordinary x U/DOWN restricted to actual last-limit age21-40; count2+ vs count1 within actual anchor supplementary factorial','window':'first five, middle twenty, last five disjoint; natural ratio threshold 1; no threshold tuning','estimand':'event means and date-fixed-effect regression with equal total weight per date; conditional associations not causation; three-way interaction tests extra U advantage with BOTH 520 and recent history; actual-anchor two-way interaction tests 520 specificity','controls':'signal-known ATR, turn20, log amount20, ROOM60, g5, g20; report unadjusted and adjusted sample/condition; no industry/cap control in this engine; common cooldown sensitivity removes repeated stock events across shape pools','inference':'20-trading-session circular block bootstrap on date sufficient stats; 2000 draws; simultaneous Bonferroni by reported contrast family within model; secondary analyses and years descriptive; exact parity gate first','endpoint':'next open to fifth close 50bps each side; executable endpoint proxy only, explicit blocked attrition; not an account backtest'})
+          dev=engine('2024-09-01','2025-01-01','2026-09-24','DEV_PARITY')
+          expected={'B02':(2651,2588,-.00252279661245922,160,618),'F60':(573,559,.0005721849466396269,32,102),'ORDINARY':(5832,5685,-.00671289547469517,394,480)}
+          for p,d in dev.items():
+              n,v,avg,u,dn=expected[p]
+              w=d[d.age.between(21,40)&d.net.notna()]
+              actual=(len(d),int(d.net.notna().sum()),float(d.net.mean()),int((w['shape']=='U').sum()),int((w['shape']=='DOWN').sum()))
+              emit('REPL_PARITY',{'pool':p,'expected':[n,v,avg,u,dn],'actual':actual})
+              assert actual[0]==n and actual[1]==v and abs(actual[2]-avg)<1e-10 and actual[3:]==(u,dn),(p,actual,expected[p])
+          emit('REPL_PARITY_PASS',{'status':'all three event counts, valid counts, mean returns and U/DOWN counts reproduced'})
+          ext=engine('2022-09-01','2023-01-01','2024-12-31','EARLIER')
+          expected_ext={'B02':(1550,1495,82,340),'F60':(286,276,12,45),'ORDINARY':(3981,3888,237,302)}
+          for p,d in ext.items():
+              w=d[d.age.between(21,40)&d.net.notna()]
+              actual=(len(d),int(d.net.notna().sum()),int((w['shape']=='U').sum()),int((w['shape']=='DOWN').sum()))
+              assert actual==expected_ext[p],(p,actual,expected_ext[p])
+          emit('ABL_PARITY_PASS',{'both_periods':True})
+          df=pd.concat([z[p] for z in (ext,dev) for p in ('B02','ORDINARY')],ignore_index=True)
+          assert not df.duplicated(['code','date','group']).any()
+          assert not df.duplicated(['code','date']).any()
+          cal=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2023-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          dateidx={str(d.date()):i for i,d in enumerate(cal)}
+          df['k']=df.date.map(dateidx).astype(int)
+          df['B']=(df.group=='B02').astype(int)
+          df['H']=np.where(df.age.between(21,40),1,np.where(df.limit60==0,0,np.nan))
+          df['Hcount']=np.where(df.limit60>=2,1,np.where(df.limit60==1,0,np.nan))
+          df.to_csv('abl01/all_events.csv',index=False)
+          # Joint cooldown is a sensitivity only: earliest event in union, no outcome dependence.
+          keep=[]
+          for code,g in df.sort_values(['code','k']).groupby('code',sort=False):
+              last=-10000
+              for row in g.itertuples():
+                  if row.k-last>=20:keep.append(row.Index);last=row.k
+          joint=df.loc[keep].copy()
+          emit('ABL_SCOPE',{'separate_cooldown':len(df),'joint_cooldown':len(joint),'unique_dates':int(df.k.nunique()),'note':'joint sensitivity applies cooldown to accepted per-shape events, not a fully regenerated raw union'})
+          def dataset(d,mode):
+              if mode=='COMMON':
+                  v=d[d.H.notna()&d.common_shape.isin(['U','DOWN'])].copy()
+                  v['U']=(v.common_shape=='U').astype(int)
+              elif mode=='ACTUAL':
+                  v=d[d.age.between(21,40)&d['shape'].isin(['U','DOWN'])].copy()
+                  v['U']=(v['shape']=='U').astype(int)
+              else:
+                  v=d[d.age.between(21,40)&d['shape'].isin(['U','DOWN'])&d.Hcount.notna()].copy()
+                  v['U']=(v['shape']=='U').astype(int);v['H']=v.Hcount
+              return v
+          def design(v,mode,adjust):
+              B=v.B.to_numpy(float);H=v.H.to_numpy(float);U=v.U.to_numpy(float)
+              if mode=='ACTUAL':
+                  names=['B','U','BU'];cols=[B,U,B*U]
+                  tests={'U_B02':[0,1,1],'U_ORDINARY':[0,1,0],'SHAPE_X_U':[0,0,1]}
+              else:
+                  names=['B','H','U','BH','BU','HU','BHU'];cols=[B,H,U,B*H,B*U,H*U,B*H*U]
+                  tests={'U_B02_H1':[0,0,1,0,1,1,1],'U_B02_H0':[0,0,1,0,1,0,0],'U_ORD_H1':[0,0,1,0,0,1,0],'U_ORD_H0':[0,0,1,0,0,0,0],'H_B02_U1':[0,1,0,1,0,1,1],'H_B02_U0':[0,1,0,1,0,0,0],'B_H1_U1':[1,0,0,1,1,0,1],'SHAPE_X_U_H1':[0,0,0,0,1,0,1],'MEMORY_X_U_B02':[0,0,0,0,0,1,1],'TRIPLE':[0,0,0,0,0,0,1]}
+              if adjust:
+                  names+=['atr','turn20','logamount','room60','g5','g20']
+                  cols += [v.atr.to_numpy(float)/.025,v.turn20.to_numpy(float)/3,np.log(v.amount20.to_numpy(float))/.7,v.room60.to_numpy(float)/.15,v.g5.to_numpy(float)/2,v.g20.to_numpy(float)/10]
+              tests={n:np.pad(np.asarray(x,float),(0,len(names)-len(x))) for n,x in tests.items()}
+              return np.column_stack(cols),names,tests
+          def fit(d,mode,adjust):
+              v=d[d.net.notna()].copy()
+              if adjust:v=v[np.isfinite(v[['atr','turn20','amount20','room60','g5','g20']]).all(axis=1)&(v.amount20>0)]
+              v=v.sort_values('k')
+              if not len(v):return {'status':'no valid rows'}
+              X,names,tests=design(v,mode,adjust)
+              ret=v.net.to_numpy(float);Y=np.column_stack([ret,(ret>=.1).astype(float),(ret<=-.08).astype(float)])
+              days=v.k.to_numpy(int);N=int(days.max()-days.min()+1);p=X.shape[1]
+              xx=np.zeros((N,p,p));xy=np.zeros((N,p,3));nn=np.zeros(N,int)
+              for k in np.unique(days):
+                  a=days==k;n=int(a.sum())
+                  if n<2:continue
+                  x=X[a];y=Y[a];x=x-x.mean(axis=0);y=y-y.mean(axis=0)
+                  xx[k-days.min()]=x.T@x/n;xy[k-days.min()]=x.T@y/n;nn[k-days.min()]=n
+              A0=xx.sum(axis=0);b0=xy.sum(axis=0);rank=int(np.linalg.matrix_rank(A0))
+              info={'n':len(v),'within_date_rows':int(nn.sum()),'within_dates':int((nn>0).sum()),'rank':rank,'p':p,'condition':float(np.linalg.cond(A0)) if rank==p else None,'coefficients':names}
+              if rank<p:return {**info,'status':'rank deficient; no identified model'}
+              beta=np.linalg.solve(A0,b0)
+              T=np.stack(list(tests.values()));point=T@beta
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  aa=xx[ii].sum(axis=0);bb=xy[ii].sum(axis=0)
+                  if np.linalg.matrix_rank(aa)<p:continue
+                  draw.append(T@np.linalg.solve(aa,bb))
+              q=np.asarray(draw);res={}
+              for i,n in enumerate(tests):
+                  res[n]={}
+                  for j,y in enumerate(('net','tail10','loss8')):
+                      res[n][y]={'effect':float(point[i,j]),'ci95':np.quantile(q[:,i,j],[.025,.975]).tolist() if len(q)>=1000 else None,'ci_adjusted':np.quantile(q[:,i,j],[.025/(3*len(tests)),1-.025/(3*len(tests))]).tolist() if len(q)>=1000 else None}
+              return {**info,'status':'ok','bootstrap_valid':len(draw),'effects':res}
+          for scope,base in [('SEPARATE',df),('JOINT_SENSITIVITY',joint)]:
+              for mode in ('COMMON','ACTUAL','COUNT'):
+                  v=dataset(base,mode)
+                  for period in ('FULL','EARLIER','DEV',2023,2024,2025,2026):
+                      if scope!='SEPARATE' and period!='FULL':continue
+                      w=v if period=='FULL' else v[v.year<=2024] if period=='EARLIER' else v[v.year>=2025] if period=='DEV' else v[v.year==period]
+                      groupcols=['B','U'] if mode=='ACTUAL' else ['B','H','U']
+                      for keys,g in w.groupby(groupcols):
+                          emit('ABL_CELL',{'scope':scope,'mode':mode,'period':str(period),'cell':dict(zip(groupcols,map(int,keys))),**stats(g)})
+                      # Direct matched-date factorial: no extrapolation across dates.
+                      vals=[];ncell=2**len(groupcols)
+                      import itertools
+                      keys0=list(itertools.product((0,1),repeat=len(groupcols)))
+                      for k,g in w.groupby('k'):
+                          cell={tuple(map(int,key)):x.net.dropna().to_numpy() for key,x in g.groupby(groupcols)}
+                          if not all(key in cell and len(cell[key]) for key in keys0):continue
+                          signs=np.array([(-1)**(len(key)-sum(key)) for key in keys0])
+                          fn=[lambda x:x,lambda x:x>=.1,lambda x:x<=-.08]
+                          vals.append((int(k),*[float(np.dot(signs,[f(cell[key]).mean() for key in keys0])) for f in fn]))
+                      emit('ABL_EXACT_DATE',{'scope':scope,'mode':mode,'period':str(period),'complete_cell_dates':len(vals),'required_cells':ncell,'effect':{n:stat([x[0] for x in vals],[x[j] for x in vals],3) for j,n in enumerate(('net','tail10','loss8'),1)}})
+                      if period in ('FULL','EARLIER','DEV'):
+                          for adjusted in (False,True):
+                              emit('ABL_MODEL',{'scope':scope,'mode':mode,'period':str(period),'adjusted':adjusted,**fit(w,mode,adjusted)})
+          emit('ABL_COMPLETE',{'status':'historical factorial attribution complete; no rule promoted','events':len(df),'joint_sensitivity_events':len(joint)})
+          out.close();c.close()
+          PY
+          python -m py_compile abl01/experiment.py
+          python -u abl01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-abl01
+          path: abl01/
