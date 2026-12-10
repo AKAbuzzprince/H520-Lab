@@ -1,0 +1,166 @@
+name: H520-RANK01 market memory rank-only competition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rank01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p rank01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          marker='for si,code in enumerate(codes):'
+          assert code.count(marker)==1
+          code=code.replace(marker,'mechanism={}\n'+marker)
+          # Unique context: feature assembly, not the separate cooldown loop.
+          marker='\n    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]'
+          assert code.count(marker)==1,('feature assembly marker',code.count(marker))
+          add=textwrap.dedent('''
+          ret1=ac/lag(ac,1)-1
+          clean=normal&~bridge&np.isfinite(ret1)&np.isfinite(turn)&(turn>0)
+          hit=clean&(cl>=upper-1e-8)
+          mm=np.full((len(dates),16),np.nan)
+          for k in np.flatnonzero(mask):
+              if k<60 or not clean[k-60:k+1].all():continue
+              hits=np.flatnonzero(hit[k-60:k])+k-60
+              mm[k,0]=len(hits)
+              mm[k,1]=k-hits[-1] if len(hits) else 61
+              if not len(hits):continue
+              j=int(hits[-1]); age=k-j
+              if age<15:continue
+              # Disjoint phases: first 5 days after limit, middle through t-5, final 5 through signal.
+              e=turn[j+1:j+6]; mid=turn[j+6:k-4]; late=turn[k-4:k+1]
+              assert len(e)==5 and len(late)==5 and len(mid)==age-10
+              E,M,L=map(np.mean,(e,mid,late))
+              mm[k,2:5]=[E,M,L]
+              mm[k,5:8]=[M/E,L/M,L/E]
+              mm[k,8]=L/np.mean(turn[j+1:k+1])
+              mm[k,9:12]=[ac[j+5]/ac[j]-1,ac[k-5]/ac[j+5]-1,ac[k]/ac[k-5]-1]
+              # Price decline per unit turnover in middle phase; no sign inference from total volume.
+              rr=ret1[j+6:k-4]; dn=rr<0; up=rr>0
+              if dn.any():mm[k,12]=-np.log1p(rr[dn]).sum()/(mid[dn].sum()/100)
+              if dn.any() and up.any():mm[k,13]=np.mean(mid[dn])/np.mean(mid[up])
+              mm[k,14]=ac[k]/ac[j]-1
+              px=ac[j:k+1];mm[k,15]=np.min(px/np.maximum.accumulate(px)-1)
+          mechanism[si]=mm
+          ''').strip('\n')
+          code=code.replace(marker,'\n'+textwrap.indent(add,'    ')+marker,1)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('rank01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('rank01/results.jsonl','w')")
+          extra=r'''
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573
+          m=np.asarray([mechanism[int(si)][int(k)] for si,k in zip(S,I)])
+          age=m[:,1];count=m[:,0];comp=m[:,5];rec=m[:,6]
+          mem=np.isfinite(age)&(age>=21)&(age<=40)
+          ushape=mem&np.isfinite(comp)&np.isfinite(rec)&(comp<1)&(rec>=1)
+          multi=np.isfinite(count)&(count>=2)
+          assert int(ushape[B].sum())>=160 and int(ushape[Fids].sum())>=32
+          variants=['F60','COUNT','ATR_COUNT','ATR_MEM_U','ATR_COUNT_MEM_U']
+          base_conditional_pool=conditional_pool
+          for name in variants:
+              if name!=F:conditional[name]=('H',None,'HIGH_ATR')
+          # All ranking scores computed within the ORIGINAL F60 daily set only.
+          # Recompute ranks within each replay's actual frozen cooled set, not global dates.
+          rank_scores.update({name:np.full(len(A),np.nan) for name in variants if name!=F})
+          for name in variants:
+              if name!=F:conditional[name]=('H',None,name)
+          def conditional_pool(candidates,r):
+              if r not in variants or r==F:return base_conditional_pool(candidates,r)
+              ids=np.asarray(base_conditional_pool(candidates,F),int)
+              if len(ids):
+                  atr=pd.Series(volatility[ids]).rank(pct=True).to_numpy()
+                  # Missing historical features neutral at median, NOT exclusion.
+                  cnt=pd.Series(count[ids]).rank(pct=True).fillna(.5).to_numpy()
+                  # 0 = no timely memory; 1 = memory; 2 = memory and recovery structure.
+                  mr=np.where(np.isfinite(age[ids]),mem[ids].astype(float)+ushape[ids].astype(float),np.nan)
+                  mr=pd.Series(mr).rank(pct=True).fillna(.5).to_numpy()
+                  scores={'COUNT':np.where(np.isfinite(count[ids]),count[ids],-1.),'ATR_COUNT':(atr+cnt)/2,'ATR_MEM_U':(atr+mr)/2,'ATR_COUNT_MEM_U':(atr+cnt+mr)/3}
+                  rank_scores[r][ids]=scores[r]
+              return ids.tolist()
+          # For raw count ties, explicitly preserve original ATR then turnover/amount/code.
+          base_sort_key=sort_key
+          def sort_key(e,r):
+              if r in variants and r!=F:
+                  return (-rank_scores[r][e],-volatility[e],-A[e,2],-A[e,3],codes[int(S[e])])
+              return base_sort_key(e,r)
+          emit('RANK_PROTOCOL',{'scope':'same original F60 candidate pool, same cooldown, no new filter, no strategy promotion','arms':variants,'scores':'COUNT=prior60 limit count, missing last; joint scores equal-weight within-day percentile ranks, ties average, missing neutral .5; memory stage 0/1/2 for no timely memory/timely memory/timely memory plus U; joint tie break original ATR then turnover/amount/code','account':'frozen 20k single seat, fixed nominal, STOP8 and signal+5 exit; 50bps primary, 20bps sensitivity; separate annual resets and compound sensitivity','paired':'same daily candidate set, compare top pick vs original ATR; endpoint outcomes checked only AFTER ranking; no replacement for blocked endpoint; 20-session block bootstrap; Bonferroni four alternative ranks; separate all days and changed-pick days; actual account differences reflect endogenous position occupancy','limitations':'reused development sample; no independent holdout or actual holder/order flow; only rankings, no threshold tuning'})
+          paired=[]
+          for k,ids in sorted(origin.items()):
+              base=base_conditional_pool(ids,F)
+              if not base:continue
+              old=sorted(base,key=lambda e:sort_key(e,'HIGH_ATR'))[0]
+              for name in variants[1:]:
+                  newids=conditional_pool(ids,name)
+                  assert set(newids)==set(base)
+                  new=sorted(newids,key=lambda e:sort_key(e,name))[0]
+                  st0,r0=panel_value(int(old),50,last);st1,r1=panel_value(int(new),50,last)
+                  paired.append({'arm':name,'k':int(k),'year':int(dates[k].year),'n':len(base),'old':int(old),'new':int(new),'changed':bool(old!=new),'old_status':st0,'new_status':st1,'old_net':r0,'new_net':r1})
+          pd0=pd.DataFrame(paired);pd0.to_csv('rank01/paired.csv',index=False)
+          for name in variants[1:]:
+              w=pd0[pd0.arm==name]
+              for period in ('FULL',2025,2026):
+                  v=w if period=='FULL' else w[w.year==period]
+                  for sample,u in [('ALL',v),('COMPETITION',v[v.n>1]),('CHANGED',v[v.changed])]:
+                      z=u.dropna(subset=['old_net','new_net'])
+                      emit('RANK_PAIRED',{'arm':name,'period':str(period),'sample':sample,'dates':len(u),'changed':int(u.changed.sum()),'valid':len(z),'old_blocked':int((u.old_status!='ok').sum()),'new_blocked':int((u.new_status!='ok').sum()),'net':stat(z.k.tolist(),(z.new_net-z.old_net).tolist(),4),'tail10':stat(z.k.tolist(),((z.new_net>=.1).astype(float)-(z.old_net>=.1).astype(float)).tolist(),4),'loss8':stat(z.k.tolist(),((z.new_net<=-.08).astype(float)-(z.old_net<=-.08).astype(float)).tolist(),4)})
+          cases=[('FULL',first,last,50,'FIXED'),('FULL',first,last,20,'FIXED'),('2025',first,split-1,50,'FIXED'),('2026',split,last,50,'FIXED'),('FULL',first,last,50,'COMPOUND')]
+          results=[]
+          for period,beg,end,bps,mode in cases:
+              for name in variants:
+                  z=run31(name,mode,beg,end,bps)
+                  if period=='FULL' and bps==50 and mode=='FIXED' and name==F:
+                      assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(z['trades'])==76
+                      emit('RANK_PARITY',{'hash':z['ledger_hash'],'closed':len(z['trades']),'return':z['return']})
+                  tr=z['trades'];rr=np.array([x['ret'] for x in tr],float);pnl=np.array([x['pnl'] for x in tr],float)
+                  pos=pnl[pnl>0].sum()
+                  tailpnl=float(pnl[rr>=.1].sum())
+                  v={'arm':name,'period':period,'mode':mode,'bps':bps,**{k:z[k] for k in ('return','mdd','cagr252','sharpe0','final','buys','sells','open_positions','avg_exposure','avg_hold','trade_win','trade_payoff','fees','without_top_two_pnl_return','lagged_exposure_index_return','blocked_only_stress_return','ledger_hash','top_two','counters','annual')},'mean_trade':float(rr.mean()) if len(rr) else None,'median_trade':float(np.median(rr)) if len(rr) else None,'tail10':float((rr>=.1).mean()) if len(rr) else None,'loss8':float((rr<=-.08).mean()) if len(rr) else None,'tail10_count':int((rr>=.1).sum()),'tail10_positive_pnl_share':float(tailpnl/pos) if pos>0 else None,'calmar':float(z['cagr252']/abs(z['mdd'])) if z['mdd']<0 else None}
+                  emit('RANK_RESULT',v)
+                  results.append({k:val for k,val in v.items() if k not in ('counters','annual','top_two')})
+                  stem=f'{period}_{mode}_{bps}_{name}'
+                  pd.DataFrame(tr).to_csv(f'rank01/{stem}_trades.csv',index=False)
+                  pd.DataFrame({'date':[str(dates[k].date()) for k in range(beg,end+1)],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'rank01/{stem}_nav.csv',index=False)
+                  with open(f'rank01/{stem}_ledger.json','w') as f:json.dump({'ledger':z['ledger'],'terminal':z['terminal'],'budget_log':z['budget_log']},f,default=str)
+          pd.DataFrame(results).to_csv('rank01/summary.csv',index=False)
+          emit('RANK_COMPLETE',{'accounts':len(results),'status':'development account comparison only; no promotion','baseline':F})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'rank01','exec')
+          Path('rank01/experiment.py').write_text(final)
+          print('RANK_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run frozen rank-only account comparison
+        run: python -u rank01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rank01
+          path: rank01/
