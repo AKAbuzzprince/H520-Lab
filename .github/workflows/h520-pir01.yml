@@ -215,7 +215,7 @@ jobs:
           assert (A.loc[A.cooled==1,'F60'].notna()).all()
           assert A.loc[A.cooled==0,'F60'].isna().all()
           A['F60']=A.F60.fillna(0).astype(int)
-          emit('PIR01_QA',{'reference_parity':len(q),'clean_events':len(A),'industry_window_known':int(A.industry_return.notna().sum()),'cooled_known':int(((A.cooled==1)&A.industry_return.notna()).sum()),'F60_clean':int(A.F60.sum()),'F60_known':int(((A.F60==1)&A.industry_return.notna()).sum())})
+          emit('PIR01_QA',{'reference_parity':len(q),'clean_events':len(A),'cooled_clean':int(A.cooled.sum()),'F60_clean':int(A.F60.sum()),'directional_scores_known':int(A[['down_improve','up_improve']].notna().all(axis=1).sum()),'F60_directional_scores_known':int(((A.F60==1)&A[['down_improve','up_improve']].notna().all(axis=1)).sum())})
           A.to_csv('pir01/events.csv.gz',index=False,compression='gzip')
           dates=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0]).dt.strftime('%Y-%m-%d').tolist()
           N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(A.date)<=set(ix)
