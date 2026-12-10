@@ -1,0 +1,203 @@
+name: H520-ECO06 cross-industry co-movement groups
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-eco06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ecology:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: Build point-in-time cross-industry peer groups
+        run: |
+          mkdir -p eco06
+          cat > eco06/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(tag,obj):print(tag,json.dumps(obj,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          import hashlib
+          emit('ECO06_PROTOCOL',{'scope':'historical 2017-2026 mainboard, frozen CORE12 candidates. Exploratory hypothesis from user: recurring cross-industry co-movement rather than fixed industry label. Not actual thematic membership or quant holdings. No independent holdout, no promotion.','graph':'monthly frozen graph; for each target use 60 complete relative daily returns ending previous trading session; eligible peers must have 60 valid relative returns, known previous-session PIT industry distinct from target, positive training correlation. Top20 by Pearson correlation, code tie-break; random20 from same eligible cross-industry universe matched on training volatility quintile counts (without replacement, seeded), no future info. Target excluded. Graph may include common risk exposures, not thematic causation.','phase':'equal-weight peer relative daily log return, require >=16/20 valid observations each day. Prior40 (t-59..t-20) positive, drawdown at t-5 vs max local path t-20..t-5 negative, last5 positive; attention mean peer log change in own market amount share over recent20 vs previous40 positive, at least16 valid peers. Same definition for graph and placebo. All data through t only.','primary':'six date-equal tests with 5000 circular60-session bootstrap and Bonferroni6: (1) future5 target-peer standardized cross-product minus placebo, using training volatility only; (2) F60 graph phase vs nonphase net and industry excess; (3) F60 minus rejected B02 within graph phase net and industry excess; (4) graph phase vs nonphase difference in peer forward5 relative return. All same-date contrasts require all compared outcomes valid; graph-placebo common eligible sample. Placebo phase tests descriptive; no fixed holding/ranking changes. Future peer relative return is close-close diagnostic, not executable alpha.'})
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          c.execute("SET threads=2")
+          c.execute("SET memory_limit='3GB'")
+          cal=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2015-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          query="""
+          WITH d AS (
+             SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+             WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2015-01-01' AND DATE '2026-09-24'
+          ), scope AS (
+             SELECT security_id,baostock_code,list_date,delist_date FROM security_master
+             WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2015-01-01')
+             AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          ), b AS (
+             SELECT b.security_id,s.baostock_code,b.trade_date,d.k,b.close,b.preclose,b.amount,b.tradestatus,b.isST
+             FROM bars b JOIN scope s USING(security_id) JOIN d ON d.calendar_date=b.trade_date
+             WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+          ), x AS (
+             SELECT b.*,coalesce(f.back_factor,1.) fac,b.close*coalesce(f.back_factor,1.) ac
+             FROM b ASOF LEFT JOIN adj_factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+          ), y AS (
+             SELECT x.*,ind.industry FROM x ASOF LEFT JOIN industry ind ON x.security_id=ind.security_id AND x.trade_date>ind.snap_date
+          ), z AS (
+             SELECT *,CASE WHEN k-lag(k) OVER w=1 AND tradestatus=1 AND lag(tradestatus) OVER w=1
+               AND isST=0 AND lag(isST) OVER w=0 AND amount>0 AND ac>0 AND lag(ac) OVER w>0 AND preclose>0
+               AND abs(preclose*fac/lag(ac) OVER w-1)<=.005 THEN ln(ac/lag(ac) OVER w) END r
+             FROM y WINDOW w AS(PARTITION BY security_id ORDER BY k)
+          )
+          SELECT baostock_code code,trade_date,r,
+            CASE WHEN tradestatus=1 AND isST=0 AND amount>0 THEN amount END amount,
+            CASE WHEN industry IS NOT NULL THEN dense_rank() OVER(ORDER BY industry) END industry_id
+          FROM z
+          """
+          b=c.execute(query).df();c.close()
+          assert not b.duplicated(['trade_date','code']).any()
+          codes=sorted(b.code.unique());ci={x:i for i,x in enumerate(codes)}
+          def matrix(col):
+              return b.pivot(index='trade_date',columns='code',values=col).reindex(index=cal,columns=codes).to_numpy(dtype=np.float32)
+          R=matrix('r');A=matrix('amount');I=matrix('industry_id')
+          del b
+          n=np.isfinite(R).sum(axis=1);market=np.nansum(R,axis=1)/np.maximum(n,1)
+          R-=market[:,None];R[n<100,:]=np.nan
+          total=np.nansum(A,axis=1);A/=np.where(total>0,total,np.nan)[:,None]
+          emit('ECO06_DATA',{'dates':len(cal),'codes':len(codes),'return_rows':int(np.isfinite(R).sum()),'industry_known':int(np.isfinite(I).sum())})
+          paths=list(Path('prior').rglob('events.csv'));assert len(paths)==1
+          e=pd.read_csv(paths[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          for block,(n,m) in expected.items():assert (int((B.block==block).sum()),int((F.block==block).sum()))==(n,m)
+          assert len(B)==8865 and not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          di={str(t.date()):i for i,t in enumerate(cal)}
+          assert set(B.code)<=set(ci) and set(B.date)<=set(di)
+          B['month']=B.date.str.slice(0,7)
+          months={str(m):int(np.flatnonzero(cal.to_period('M')==m)[0]) for m in cal.to_period('M').unique()}
+          def mean(v):return float(v.mean()) if v.notna().any() else None
+          def phase(t,peers,train_sd,target):
+              r=R[t-59:t+1][:,peers].astype(float)
+              valid=np.isfinite(r).sum(axis=1)>=16
+              if not valid.all():return None
+              pr=np.nanmean(r,axis=1)
+              a=A[t-59:t+1][:,peers].astype(float)
+              n0=np.isfinite(a[:40]).sum(axis=0);n1=np.isfinite(a[40:]).sum(axis=0)
+              a0=np.nansum(a[:40],axis=0)/np.maximum(n0,1);a1=np.nansum(a[40:],axis=0)/np.maximum(n1,1)
+              ok=(n0>=32)&(n1>=16)&(a0>0)&(a1>0)
+              if ok.sum()<16:return None
+              attention=float(np.log(a1[ok]/a0[ok]).mean())
+              prior=float(pr[:40].sum());path=np.r_[0.,np.cumsum(pr[40:55])]
+              dd=float(path[-1]-path.max());repair=float(pr[55:].sum())
+              future=cross=np.nan
+              if t+5<len(cal):
+                  f=R[t+1:t+6][:,peers].astype(float);tgt=R[t+1:t+6,target].astype(float)
+                  if (np.isfinite(f).sum(axis=1)>=16).all():
+                      future=float(np.nanmean(f,axis=1).sum())
+                      if np.isfinite(tgt).all():
+                          cross=float(np.mean((tgt/train_sd[target])*np.nanmean(f/train_sd[peers],axis=1)))
+              return {'phase':int(prior>0 and dd<0 and repair>0 and attention>0),'prior40':prior,'dd15':dd,'repair5':repair,'attention':attention,'future_rel':future,'cross':cross}
+          results=[];members=[];missing={}
+          def miss(reason):missing[reason]=missing.get(reason,0)+1
+          for month,g in B.groupby('month',sort=True):
+              emit('ECO06_PROGRESS',{'month':month,'events':len(g),'graphs_so_far':len(members)})
+              m=months[month];assert m>=60
+              train=R[m-60:m].astype(float)
+              valid=np.isfinite(train).all(axis=0)&np.isfinite(I[m-1])
+              sd=np.full(len(codes),np.nan);sd[valid]=train[:,valid].std(axis=0,ddof=1)
+              valid&=np.isfinite(sd)&(sd>1e-8)
+              eligible=np.flatnonzero(valid)
+              assert len(eligible)>=100
+              Z=(train[:,eligible]-train[:,eligible].mean(axis=0))/sd[eligible]
+              volq=np.searchsorted(np.quantile(sd[eligible],[.2,.4,.6,.8]),sd[eligible],side='right')
+              for code,w in g.groupby('code',sort=True):
+                  t0=ci[code];idx=np.searchsorted(eligible,t0)
+                  if idx>=len(eligible) or eligible[idx]!=t0:miss('target_training');continue
+                  corr=Z[:,idx]@Z/59
+                  allowed=(I[m-1,eligible]!=I[m-1,t0])
+                  # Graph positive correlation only; placebo uses same complete cross-industry pool,
+                  # excluding graph peers to avoid mechanical overlap.
+                  pool=np.flatnonzero(allowed&(corr>0))
+                  if len(pool)<20:miss('graph_pool');continue
+                  order=np.lexsort((eligible[pool],-corr[pool]));top=pool[order[:20]];peers=eligible[top]
+                  control_pool=np.flatnonzero(allowed&~np.isin(np.arange(len(eligible)),top))
+                  seed=int.from_bytes(hashlib.sha256((month+'|'+code).encode()).digest()[:8],'little')
+                  rng=np.random.default_rng(seed);controls=[]
+                  for bin in range(5):
+                      need=int((volq[top]==bin).sum())
+                      p=control_pool[volq[control_pool]==bin]
+                      if len(p)<need:break
+                      controls.extend(rng.choice(p,size=need,replace=False).tolist())
+                  if len(controls)!=20:miss('placebo_pool');continue
+                  control=eligible[np.array(controls,int)]
+                  assert len(set(peers)&set(control))==0 and t0 not in peers and t0 not in control
+                  assert np.all(I[m-1,peers]!=I[m-1,t0]) and np.all(I[m-1,control]!=I[m-1,t0])
+                  members.append({'month':month,'code':code,'training_end':str(cal[m-1].date()),'graph':'|'.join(codes[p] for p in peers),'placebo':'|'.join(codes[p] for p in control),'graph_corr':float(corr[top].mean()),'placebo_corr':float(corr[controls].mean())})
+                  for _,row in w.iterrows():
+                      t=di[row.date];assert t>=m
+                      v=phase(t,peers,sd,t0);p=phase(t,control,sd,t0)
+                      if v is None or p is None:miss('phase_coverage');continue
+                      results.append({'date':row.date,'code':code,**{'g_'+k:x for k,x in v.items()},**{'p_'+k:x for k,x in p.items()}})
+          members=pd.DataFrame(members);members.to_csv('eco06/graph_membership.csv',index=False)
+          Q=pd.DataFrame(results);assert not Q.duplicated(['date','code']).any()
+          B=B.merge(Q,on=['date','code'],how='left',validate='one_to_one')
+          assert len(B)==8865
+          emit('ECO06_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'graphs':len(members),'graph_training_corr':mean(members.graph_corr),'placebo_training_corr':mean(members.placebo_corr),'classified':len(Q),'classified_F60':int(B.loc[B['flag']==1,'g_phase'].notna().sum()),'graph_phase_F60':int(((B['flag']==1)&(B.g_phase==1)).sum()),'missing':missing})
+          B.to_csv('eco06/events.csv.gz',index=False,compression='gzip')
+          def contrast(g,flag,outcome):
+              a=g[g[flag]==1];b=g[g[flag]==0]
+              if min(len(a),len(b))==0 or not a[outcome].notna().all() or not b[outcome].notna().all():return np.nan
+              return float(a[outcome].mean()-b[outcome].mean())
+          known=B[B.g_phase.notna()&B.p_phase.notna()].copy()
+          for label in ('g','p'):
+              for (flag,phase0),g in known.groupby(['flag',label+'_phase']):
+                  emit('ECO06_CELL',{'group':label,'flag':int(flag),'phase':int(phase0),'events':len(g),'valid':int(g.net.notna().sum()),'net':mean(g.net),'iexc':mean(g.iexc),'day_net':mean(g.groupby('date').net.mean()),'peer_future_rel':mean(g[label+'_future_rel'])})
+          rows=[]
+          for date,g in known.groupby('date'):
+              f=g[g['flag']==1]
+              row={'date':date}
+              v=g.dropna(subset=['g_cross','p_cross'])
+              row['cross_diff']=mean(v.g_cross-v.p_cross)
+              for label in ('g','p'):
+                  p0=g[g[label+'_phase']==1]
+                  row[label+'_peer_future']=contrast(g,label+'_phase',label+'_future_rel')
+                  for n in ('net','iexc'):
+                      row[label+'_f60_phase_'+n]=contrast(f,label+'_phase',n)
+                      row[label+'_increment_'+n]=contrast(p0,'flag',n)
+              rows.append(row)
+          day=pd.DataFrame(rows);day.to_csv('eco06/day_contrasts.csv',index=False)
+          dates=[str(d.date()) for d in cal if d>=pd.Timestamp('2017-01-01')];ix={t:i for i,t in enumerate(dates)};N=len(dates);assert N==2364
+          rng=np.random.default_rng(52006);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          def test(col,primary=True):
+              w=day.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+              if primary and len(w)>=20:
+                  for j in draws:
+                      z=v[j];z=z[np.isfinite(z)]
+                      if len(z)>=20:bs.append(float(z.mean()))
+              periods={}
+              for label,(start,end) in {'2017-18':('2017','2019'),'2019-20':('2019','2021'),'2021-22':('2021','2023'),'2023-24':('2023','2025'),'2025-26':('2025','2027')}.items():
+                  g=w[(w.date>=start)&(w.date<end)];periods[label]={'n':len(g),'effect':mean(g[col])}
+              emit('ECO06_PRIMARY' if primary else 'ECO06_PLACEBO',{'metric':col,'n':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods})
+          for n in ('cross_diff','g_peer_future','g_f60_phase_net','g_f60_phase_iexc','g_increment_net','g_increment_iexc'):test(n)
+          for n in ('p_peer_future','p_f60_phase_net','p_f60_phase_iexc','p_increment_net','p_increment_iexc'):test(n,False)
+          emit('ECO06_COMPLETE',{'events':len(B),'classified':len(Q),'graphs':len(members),'days':len(day),'primary_tests':6,'status':'historical exploratory, no promotion'})
+          PY
+          python -m py_compile eco06/experiment.py
+          python -u eco06/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-eco06
+          path: eco06/
