@@ -1,0 +1,104 @@
+name: H520-HBP04 frozen breakout incremental selection value
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-hbp04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  selection:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start01
+          run-id: 48565879356
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp02
+          run-id: 48584458562
+          github-token: ${{ github.token }}
+          path: breakout_ref
+      - name: Frozen F60 breakout priority shadow picks
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p hbp04
+          cat > hbp04/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('HBP04_PROTOCOL',{'scope':'historical incremental breakout value diagnostic, frozen original F60 candidates and 20-session B02 cooldown; B=any close breakout of prior20 intraday adjusted high during sessions21..40 before signal; no volume gate. Use all1624 F60 events including31 lacking historical industry mean because price-based breakout remains known. No parameter search. Baseline daily top ATR descending, tie turn20 descending, amount20 descending, code ascending. Challenger same order but prioritize B when present, otherwise exact baseline. Both choose before outcome availability. Daily hypothetical picks only, overlapping five-session exposures, no account or executable return claim. No forced screening, no position or exit change.','primary':'paired equal-date net and industry log excess difference on dates both picks have known endpoint. Count endpoint missing and differing availability. Same pick with known endpoint delta exactly zero. Full 2364-session calendar circular block bootstrap length60, 5000 draws, Bonferroni2. Min100 complete dates and report changed date count; separate changed-only descriptive support, period and leave-block-out; zero best two positive incremental date contributions. Unchanged original 50bps per side next open to signal+5 close. Previously explored history, no independent holdout.','secondary':'changed selection counts, raw returns and launch/fail diagnostics, exact breakout coverage, compare 2025-26 without claiming holdout; no additional breakout tuning afterward.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0]);assert len(B)==8865 and int(B['flag'].sum())==1624 and not B.duplicated(['date','code']).any()
+          F=B[B['flag']==1].copy()
+          p=list(Path('breakout_ref').rglob('events.csv.gz'));assert len(p)==1
+          H=pd.read_csv(p[0]);assert len(H)==12558 and int(H.F60.sum())==1624
+          H=H[H.F60==1][['date','code','break_count','breakout','net','iexc','atr','turn20','amount20']]
+          assert not H.duplicated(['date','code']).any() and H.break_count.notna().all()
+          F=F.merge(H,on=['date','code'],validate='one_to_one',suffixes=('','_ref'));assert len(F)==1624
+          for k in ('net','iexc','atr','turn20','amount20'):
+              assert np.allclose(F[k],F[k+'_ref'],atol=1e-10,rtol=0,equal_nan=True),k
+          assert ((F.break_count>0)==(F.breakout>0)).all()
+          F['B']=F.break_count>0
+          emit('HBP04_PARITY',{'events':len(F),'breakout_events':int(F.B.sum()),'status':'exact F60 reference parity; industry history missing does not affect breakout measurement'})
+          assert F[['atr','turn20','amount20']].notna().all().all()
+          assert F.date.nunique()==1093
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(F.date)<=set(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          keys=['atr','turn20','amount20','code'];asc=[False,False,False,True]
+          rows=[]
+          for date,g in F.groupby('date'):
+              g=g.sort_values(keys,ascending=asc,kind='stable')
+              b=g.iloc[0];u=g[g.B];a=u.iloc[0] if len(u) else b
+              changed=bool(a.code!=b.code)
+              assert not changed or (bool(a.B) and not bool(b.B))
+              row={'date':date,'block':b.block,'candidate_count':len(g),'B_count':len(u),'baseline_code':b.code,'challenger_code':a.code,'baseline_B':bool(b.B),'challenger_B':bool(a.B),'changed':changed}
+              for y in ('net','iexc','LAUNCH','FAIL'):
+                  row['baseline_'+y]=b[y];row['challenger_'+y]=a[y]
+                  row['delta_'+y]=a[y]-b[y] if pd.notna(a[y]) and pd.notna(b[y]) else np.nan
+              rows.append(row)
+          D=pd.DataFrame(rows);assert len(D)==1093 and not D.duplicated('date').any()
+          D.to_csv('hbp04/picks.csv',index=False)
+          emit('HBP04_QA',{'F60_events':len(F),'dates':len(D),'B_events':int(F.B.sum()),'B_days':int((D.B_count>0).sum()),'changed_days':int(D.changed.sum()),'baseline_B_days':int(D.baseline_B.sum()),'challenger_B_days':int(D.challenger_B.sum())})
+          rng=np.random.default_rng(520721)
+          draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          result=[]
+          for y in ('net','iexc','LAUNCH','FAIL'):
+              col='delta_'+y;w=D.dropna(subset=[col]);v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col]
+              assert (w.loc[~w.changed,col]==0).all()
+              bs=[]
+              if y in ('net','iexc') and len(w)>=100:
+                  for j in draws:
+                      z=v[j];z=z[np.isfinite(z)]
+                      if len(z)>=100:bs.append(float(z.mean()))
+              def stats(q):
+                  return {'days':len(q),'changed_days':int(q.changed.sum()),'baseline':mean(q['baseline_'+y]),'challenger':mean(q['challenger_'+y]),'delta':mean(q[col]),'changed_delta':mean(q.loc[q.changed,col])}
+              stress=w[col].copy();stress.loc[stress[stress>0].nlargest(2).index]=0
+              row={'endpoint':y,**stats(w),'baseline_only_known':int((D['baseline_'+y].notna()&D['challenger_'+y].isna()).sum()),'challenger_only_known':int((D['challenger_'+y].notna()&D['baseline_'+y].isna()).sum()),'both_unknown':int((D['baseline_'+y].isna()&D['challenger_'+y].isna()).sum()),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/2,1-.025/2]).tolist() if len(bs)>=2500 else None,'zero_best_two':mean(stress),'periods':{b:stats(w[w.block==b]) for b in blocks},'leave_block_out':{b:stats(w[w.block!=b]) for b in blocks}}
+              result.append(row);emit('HBP04_PRIMARY' if y in ('net','iexc') else 'HBP04_SECONDARY',row)
+          pd.json_normalize(result).to_csv('hbp04/effects.csv',index=False)
+          emit('HBP04_COMPLETE',{'primary_tests':2,'status':'historical shadow selection diagnostic; no promotion or account replay'})
+          PY
+          python -m py_compile hbp04/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u hbp04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-hbp04
+          path: hbp04/
