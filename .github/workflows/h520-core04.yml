@@ -1,0 +1,236 @@
+name: H520-CORE04 convergence transmission audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-core04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p core04
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('core04',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('core04/results.jsonl','w')")
+          extra=r'''
+          emit('CORE04_PROTOCOL',{'scope':'exact CORE03 baseline and priority ledger reproduction; development only; fixed 20k, 50bps primary and 20bps sensitivity','audit':'reconstruct every trade including terminal mark, reconcile total PnL to equity; separate shared entry/code, same-date different stock, unique entry dates; compare 16 theoretical changed tops and actual decisions, affordability and frozen-budget isolated original STOP8 execution. No future-known substitution','intervention':'identify ALL days with changed complete ordering before affordability, including unchanged top; exact replay with priority enabled on chosen subset of dates; chronological and reverse telescoping, one-day addition and removal. Sum contributions must reconcile to total account delta; path dependence/order dependence reported, not causal or deployable','limits':'same historical development snapshot; no threshold tuning, no strategy change; isolated context ex post diagnostic, not portfolio replay; no statistical inference from small number of changed decisions'})
+          old_pool=conditional_pool;old_sort=sort_key
+          # Reconstruct exactly CORE02 feature from original adjusted price arrays.
+          phase={}
+          for si in set(S.tolist()):
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              ma20=holding_ma20[si]
+              gap=np.log(ma5/ma20);conv=gap-lag(gap,5)
+              clean=normal&~bridge&np.isfinite(ac/lag(ac,1)-1)&np.isfinite(holding_turn[si])&(holding_turn[si]>0)
+              ok=(rolling(clean.astype(float),30)==1)&np.isfinite(gap)&np.isfinite(conv)&np.isfinite(conv-lag(conv,5))
+              phase[si]=(gap,conv,ok)
+          pg=np.array([phase[int(si)][0][int(k)] for si,k in zip(S,I)])
+          pc=np.array([phase[int(si)][1][int(k)] for si,k in zip(S,I)])
+          known=np.array([phase[int(si)][2][int(k)] for si,k in zip(S,I)],bool)
+          flag=known&(pg>=-.01)&(pg<0)&(pc>0)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          origin=defaultdict(list)
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in old_pool(ids,F)],int)
+          assert len(B)==2651 and len(Fids)==573
+          assert known[Fids].all()
+          # Reproduce previous endpoint panel exactly, including direction and attrition.
+          valid=[]
+          for e in Fids:
+              st,net=panel_value(int(e),50,last)
+              if st=='ok':valid.append((int(e),net))
+          assert len(valid)==559
+          near=[(e,v) for e,v in valid if pg[e]>=-.01 and pg[e]<0]
+          yes=[v for e,v in near if flag[e]];no=[v for e,v in near if not flag[e]]
+          assert len(yes)==53 and len(no)==106,(len(yes),len(no))
+          assert abs(np.mean(yes)-.013657497384511413)<1e-10 and abs(np.mean(no)-(-.003408665249811899))<1e-10
+          emit('CORE03_PANEL_PARITY',{'F_events':len(Fids),'valid':len(valid),'near_converging_valid':len(yes),'near_not_converging_valid':len(no),'near_converging_mean':float(np.mean(yes)),'near_not_converging_mean':float(np.mean(no))})
+          PR='NEAR_PRIORITY';FI='NEAR_FILTER';RP='RAND_PRIORITY';RF='RAND_FILTER'
+          for name in (PR,FI,RP,RF):conditional[name]=('H',None,name)
+          randomflag=np.zeros(len(A),bool)
+          def conditional_pool(candidates,r):
+              if r not in (PR,FI,RP,RF):return old_pool(candidates,r)
+              ids=np.asarray(old_pool(candidates,F),int)
+              if r==FI:ids=ids[flag[ids]]
+              if r==RF:
+                  n=int(flag[ids].sum())
+                  ids=ids[randomflag[ids]]
+                  assert len(ids)==n,(r,len(ids),n)
+              return ids.tolist()
+          def sort_key(e,r):
+              if r not in (PR,FI,RP,RF):return old_sort(e,r)
+              priority=int(flag[e]) if r==PR else int(randomflag[e]) if r==RP else 0
+              return (-priority,-volatility[e],-A[e,2],-A[e,3],codes[int(S[e])])
+          # All actual priority changes in the full ranking, not merely top choice.
+          groups={k:np.asarray(old_pool(g,F),int) for k,g in origin.items()}
+          groups={k:g for k,g in groups.items() if len(g)}
+          def ranked(ids,priority):
+              return sorted(map(int,ids),key=lambda e:(-int(flag[e]),*old_sort(e,'HIGH_ATR')) if priority else old_sort(e,'HIGH_ATR'))
+          changed=sorted(k for k,g in groups.items() if ranked(g,False)!=ranked(g,True))
+          tops=sorted(k for k in changed if ranked(groups[k],False)[0]!=ranked(groups[k],True)[0])
+          assert len(tops)==16
+          active_days=set()
+          HY='HYBRID';conditional[HY]=('H',None,HY)
+          def conditional_pool(candidates,r):
+              return old_pool(candidates,F if r==HY else r)
+          def sort_key(e,r):
+              if r!=HY:return old_sort(e,r)
+              return (-int(flag[e] and int(I[e]) in active_days),*old_sort(e,'HIGH_ATR'))
+          def replay(bps,enabled,track=False):
+              global initial,cost_floor,budget_policy,active_days
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              active_days=set(enabled)
+              try:return run('520',q,'CORE04',gg,1,'STOP8',HY,5.,True,True,first,last,0,True,'original',False,False,None,1,None,None,5,False,track)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          def compact(z):
+              return {'return':z['return'],'mdd':z['mdd'],'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'hash':z['ledger_hash'],'final':z['final']}
+          def day(k):return str(dates[int(k)].date())
+          def trade_rows(z):
+              buys={(int(k),code):(int(qty),float(v),float(charge)) for k,phase,side,code,qty,px,v,charge,cash in z['ledger'] if side=='BUY'}
+              assert len(buys)==z['buys']
+              rows={}
+              for t in z['trades']:
+                  key=(int(t['entry']),t['code'])
+                  qty,v,fee0=buys[key]
+                  rows[key]={**t,'qty':qty,'cost':v+fee0,'entry_date':day(t['entry']),'exit_date':day(t['exit']),'terminal':False}
+              for t in z['terminal']:
+                  k=int(np.flatnonzero(dates==pd.Timestamp(t['entry']))[0]);key=(k,t['code'])
+                  qty,v,fee0=buys[key];cost=v+fee0
+                  rows[key]={'entry':k,'code':t['code'],'entry_date':day(k),'exit':last,'exit_date':day(last),'qty':qty,'cost':cost,'pnl':float(t['mark']-cost),'ret':float(t['mark']/cost-1),'reason':'terminal_mark','terminal':True}
+              assert set(rows)==set(buys)
+              assert abs(sum(t['pnl'] for t in rows.values())-(z['final']-z['initial']))<1e-5
+              return rows
+          def contexts(z):return {int(x['k']):x for x in z['order_context']}
+          def order_event(ctx):return int(ctx['orders'][0][0]) if ctx else None
+          def affordable(ids,cash,bps):
+              global cost_floor
+              cost_floor=bps/10000
+              try:
+                  for e in ids:
+                      lim=math.floor(A[e,14]*1.10*100+.50000001)/100
+                      if quantity(min(cash,20000.),lim,5.)>0:return int(e)
+                  return None
+              finally:cost_floor=0.
+          def isolated(e,k,bps,cash):
+              global select,initial,cost_floor,budget_policy
+              if e is None:return None
+              initial=float(cash);cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:20000.
+              select=lambda *args,**kwargs:np.asarray([e],int)
+              try:
+                  z=run('520',q,'CORE04_ISO',gg,1,'STOP8','HIGH_ATR',5.,True,True,k,last,0,True,'original',False,False,None,1,None,None,5,False,False)
+                  tr=trade_rows(z)
+                  return {'e':int(e),'code':codes[int(S[e])],'filled':bool(z['buys']),'pnl':float(z['final']-cash),'trade':next(iter(tr.values())) if tr else None,'counters':z['counters']}
+              finally:select=original_select;initial=20000.;cost_floor=0.;budget_policy=None
+          all_delta=[];all_pair=[];all_context=[];all_ledger=[];all_nav=[];all_interventions=[]
+          expected={50:('b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3','7c61e8b1b76ef7000b8dabbcf001c1a2aad8416d9796b55803adf98d52aef9ec'),20:('91a4baffe3a45d88cda82f8f184167b6f34725c0243c1d417508b274ba80485f','139d3a6c83bc2d84c97a1e726aa46246742412af47e2534129a9b7c7c12e6f4d')}
+          for bps in (50,20):
+              base=replay(bps,[],True);prior=replay(bps,changed,True)
+              assert (base['ledger_hash'],prior['ledger_hash'])==expected[bps]
+              emit('CORE04_PARITY',{'bps':bps,'base':compact(base),'priority':compact(prior),'changed_rank_dates':len(changed),'changed_top_dates':len(tops)})
+              bt=trade_rows(base);pt=trade_rows(prior);bc=contexts(base);pcx=contexts(prior)
+              bd=dict(base['decisions']);pd0=dict(prior['decisions'])
+              for name,z,tr in [('BASE',base,bt),('PRIORITY',prior,pt)]:
+                  for v in tr.values():all_ledger.append({'bps':bps,'account':name,**v})
+                  for i,k in enumerate(range(first,last+1)):
+                      all_nav.append({'bps':bps,'account':name,'date':day(k),'nav':z['nav'][i+1],'exposure':z['daily_exposures'][i]})
+              # Exact PnL partition by entry day and code. Shared trade may differ in lot size or exit.
+              allentry=sorted({k for k,c in bt}|{k for k,c in pt});cats=defaultdict(list)
+              for k in allentry:
+                  x=[v for (i,c),v in bt.items() if i==k];y=[v for (i,c),v in pt.items() if i==k]
+                  assert len(x)<=1 and len(y)<=1
+                  x=x[0] if x else None;y=y[0] if y else None
+                  cat=('SHARED_CODE' if x['code']==y['code'] else 'SAME_DATE_SWITCH') if x and y else 'PRIORITY_ONLY' if y else 'BASE_ONLY'
+                  delta=(y['pnl'] if y else 0)-(x['pnl'] if x else 0)
+                  row={'bps':bps,'entry_date':day(k),'category':cat,'base':x,'priority':y,'delta_pnl':float(delta)}
+                  cats[cat].append(row);all_delta.append(row)
+              delta=float(prior['final']-base['final'])
+              assert abs(sum(x['delta_pnl'] for v in cats.values() for x in v)-delta)<1e-5
+              emit('CORE04_PNL_PARTITION',{'bps':bps,'delta_pnl':delta,'delta_return':delta/20000,'categories':{n:{'dates':len(v),'delta_pnl':sum(x['delta_pnl'] for x in v),'base_pnl':sum(x['base']['pnl'] for x in v if x['base']),'priority_pnl':sum(x['priority']['pnl'] for x in v if x['priority'])} for n,v in cats.items()}})
+              for row in sorted([x for v in cats.values() for x in v if x['category']!='SHARED_CODE' or abs(x['delta_pnl'])>1e-7],key=lambda x:-abs(x['delta_pnl'])):
+                  emit('CORE04_TRADE_DELTA',row)
+              # Theoretical ranking change dates: distinguish occupied, lot/cash, actual order changes.
+              for k in changed:
+                  ids=groups[k];a=ranked(ids,False)[0];b=ranked(ids,True)[0]
+                  sa,ra=panel_value(a,bps,last);sb,rb=panel_value(b,bps,last)
+                  ce=order_event(bc.get(k));de=order_event(pcx.get(k))
+                  row={'bps':bps,'date':day(k),'n':len(ids),'top_changed':a!=b,'base_top':codes[int(S[a])],'priority_top':codes[int(S[b])],'base_top_status':sa,'priority_top_status':sb,'base_top_net':ra,'priority_top_net':rb,'theory_delta':rb-ra if ra is not None and rb is not None else None,'base_order':codes[int(S[ce])] if ce is not None else None,'priority_order':codes[int(S[de])] if de is not None else None,'base_top_decision':bd[a],'priority_top_decision':pd0[b],'base_pool_decisions':dict(Counter(bd[e] for e in ids)),'priority_pool_decisions':dict(Counter(pd0[e] for e in ids))}
+                  all_pair.append(row);emit('CORE04_DATE',row)
+              # Fixed actual baseline or priority budget on each account's own order calendar.
+              for label,ctx,actual in [('BASE',bc,bt),('PRIORITY',pcx,pt)]:
+                  results=[]
+                  for k,con in ctx.items():
+                      if k not in changed:continue
+                      cash=float(con['cash']);a=affordable(ranked(groups[k],False),cash,bps);b=affordable(ranked(groups[k],True),cash,bps)
+                      selected=order_event(con)
+                      assert selected==(a if label=='BASE' else b)
+                      if a==b:continue
+                      x=isolated(a,k,bps,cash);y=isolated(b,k,bps,cash)
+                      assert x is not None and y is not None
+                      ref=x if label=='BASE' else y
+                      key=(k+1,ref['code'])
+                      if ref['filled']:
+                          assert key in actual
+                          assert abs(ref['pnl']-actual[key]['pnl'])<1e-5,(label,k,ref,actual[key])
+                      else:assert key not in actual
+                      row={'bps':bps,'context':label,'date':day(k),'cash':cash,'base':x,'priority':y,'delta_pnl':y['pnl']-x['pnl']}
+                      results.append(row);all_context.append(row);emit('CORE04_CONTEXT',row)
+                  emit('CORE04_CONTEXT_SUMMARY',{'bps':bps,'context':label,'changed_affordable_orders':len(results),'delta_pnl':sum(x['delta_pnl'] for x in results),'delta_return_equivalent':sum(x['delta_pnl'] for x in results)/20000,'note':'isolated historical order contexts, non-additive to full account'})
+              # Exact path attribution by sequential interventions and one-at-a-time perturbation.
+              cache={frozenset():base,frozenset(changed):prior}
+              def get(ks):
+                  f=frozenset(ks)
+                  if f not in cache:cache[f]=replay(bps,f)
+                  return cache[f]
+              for ordername,order in [('CHRONO',changed),('REVERSE',list(reversed(changed)))]:
+                  enabled=set();prev=base['final'];parts=[]
+                  for k in order:
+                      enabled.add(k);z=get(enabled);d0=z['final']-prev;prev=z['final']
+                      row={'bps':bps,'mode':ordername,'date':day(k),'delta_pnl':float(d0),'return':z['return'],'hash':z['ledger_hash']}
+                      parts.append(row);all_interventions.append(row);emit('CORE04_INTERVENTION',row)
+                  assert abs(sum(x['delta_pnl'] for x in parts)-delta)<1e-5
+              for k in changed:
+                  add=get([k]);remove=get(set(changed)-{k})
+                  row={'bps':bps,'mode':'MARGINAL','date':day(k),'add_to_base_pnl':float(add['final']-base['final']),'remove_from_priority_pnl':float(prior['final']-remove['final']),'add_hash':add['ledger_hash'],'remove_hash':remove['ledger_hash']}
+                  all_interventions.append(row);emit('CORE04_INTERVENTION',row)
+              emit('CORE04_SUMMARY',{'bps':bps,'delta_pnl':delta,'delta_return':delta/20000,'unique_replays':len(cache),'changed_dates':len(changed),'top_dates':len(tops),'first_nav_difference':next((day(first+i) for i,(x,y) in enumerate(zip(base['nav'][1:],prior['nav'][1:])) if abs(x-y)>1e-7),None)})
+          for name,rows in [('trade_delta',all_delta),('rank_dates',all_pair),('isolated_contexts',all_context),('trades',all_ledger),('nav',all_nav),('interventions',all_interventions)]:
+              pd.DataFrame(rows).to_json(f'core04/{name}.jsonl',orient='records',lines=True,force_ascii=False)
+          emit('CORE04_COMPLETE',{'status':'historical transmission audit only; no rule promotion'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'core04','exec')
+          Path('core04/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run convergence transmission audit
+        run: python -u core04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-core04
+          path: core04/
