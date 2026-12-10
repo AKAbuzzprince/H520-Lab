@@ -1,0 +1,143 @@
+name: H520-XS01 cross-sectional return distribution attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  cross_section:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Frozen cross-sectional factor attribution
+        run: |
+          python -m pip install --disable-pip-version-check pandas numpy
+          mkdir -p xs01
+          cat > xs01/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if len(v) else None
+          emit('XS01_PROTOCOL',{'scope':'2017-2026 through Sep24 CORE12 frozen B02 and F60; five-session net outcome 50bps per side, not account simulation. No market regime, emotion proxy or new stock filters. Historical exploratory, no promotion.','factors':'within each full signal-date B02 cohort, average-tie percentile ranks of turn20, negative room60, normalized ATR14 (CORE12 atr), oriented as F60 preferences. Use all eligible names before outcomes. Rank=(rank-1)/(n-1), center within date. Primary only days with >=2 candidates, all factors and net endpoint finite. Equal total weight per date. Three jointly estimated slopes, interpreted per +0.5 rank (not causal); no intercept after within-date centering.','primary':'3 factors x3 outcomes: net return, probability net>=10%, probability net<=-8%. Bonferroni9 over pooled historical estimates, 5000 circular 60-session blocks using full exchange calendar; >=100 days and full-rank Gram matrix. Five blocks descriptive. Report complete-day attrition, coefficients and leave-period-out sensitivities.','descriptive':'F60-minus-rejected same-day net split into central clipped[-8%,10%], positive excess above10%, negative excess below-8%; exact additive identity; tail probabilities, industry excess on separately complete paired dates. Compare equal-day primary vs all-valid sensitivity; no fitting or selection.'})
+          p=list(Path('input').rglob('events.csv'));assert len(p)==1
+          e=pd.read_csv(p[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          req={'block','date','code','flag','turn20','room60','atr','net','iexc'}
+          assert req<=set(B.columns),req-set(B.columns)
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          for block,(n,m) in expected.items():assert (int((B.block==block).sum()),int((F.block==block).sum()))==(n,m)
+          assert not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          assert len(B)==8865 and B['flag'].sum()==1624
+          pp=list(Path('calendar').rglob('market_states.csv'));assert len(pp)==1
+          cal=pd.read_csv(pp[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(B.date)<=set(ix)
+          B['room_pref']=-B.room60
+          raw=['turn20','room_pref','atr'];rank=['rank_turn','rank_room','rank_atr']
+          B[rank]=np.nan
+          for _,g in B.groupby('date'):
+              if len(g)>=2 and np.isfinite(g[raw].to_numpy(float)).all():
+                  B.loc[g.index,rank]=(g[raw].rank(method='average').to_numpy()-1)/(len(g)-1)
+          valid=np.isfinite(B.net.to_numpy(float))
+          B['up_tail']=np.where(valid,(B.net>=.10).astype(float),np.nan)
+          B['down_tail']=np.where(valid,(B.net<=-.08).astype(float),np.nan)
+          B['center']=B.net.clip(-.08,.10)
+          B['upper_excess']=(B.net-.10).clip(lower=0)
+          B['lower_excess']=(B.net+.08).clip(upper=0)
+          assert np.allclose(B.loc[valid,'net'],B.loc[valid,['center','upper_excess','lower_excess']].sum(axis=1),atol=1e-12)
+          B.to_csv('xs01/events.csv.gz',index=False,compression='gzip')
+          ys=['net','up_tail','down_tail']
+          G=np.zeros((N,3,3));H=np.zeros((N,3,3));counts=np.zeros(N,int)
+          GS=np.zeros_like(G);HS=np.zeros_like(H);cs=np.zeros(N,int)
+          rows=[];attr=[]
+          def sufficient(g):
+              X=g[rank].to_numpy(float);Y=g[ys].to_numpy(float)
+              X=X-X.mean(axis=0);Y=Y-Y.mean(axis=0)
+              return X.T@X/len(g),X.T@Y/len(g)
+          def diff(g,col,complete):
+              a=g[g['flag']==1][col];b=g[g['flag']==0][col]
+              if not len(a) or not len(b):return np.nan
+              if complete and (not np.isfinite(a).all() or not np.isfinite(b).all()):return np.nan
+              a=a[np.isfinite(a)];b=b[np.isfinite(b)]
+              return float(a.mean()-b.mean()) if len(a) and len(b) else np.nan
+          for date,g in B.groupby('date'):
+              j=ix[date];known=np.isfinite(g[rank].to_numpy(float)).all()
+              ok=known and len(g)>=2 and np.isfinite(g[ys].to_numpy(float)).all()
+              v=g[np.isfinite(g.net)]
+              if ok:
+                  G[j],H[j]=sufficient(g);counts[j]=len(g)
+              if known and len(v)>=2:
+                  GS[j],HS[j]=sufficient(v);cs[j]=len(v)
+              rows.append({'date':date,'block':g.block.iloc[0],'candidates':len(g),'valid':len(v),'primary':bool(ok),'sensitivity':bool(cs[j])})
+              if g['flag'].nunique()==2:
+                  row={'date':date,'block':g.block.iloc[0]}
+                  for col in ('net','up_tail','down_tail','center','upper_excess','lower_excess','iexc'):
+                      row[col]=diff(g,col,True)
+                      row[col+'_available']=diff(g,col,False)
+                  if np.isfinite(row['net']):
+                      assert abs(row['net']-sum(row[k] for k in ('center','upper_excess','lower_excess')))<1e-12
+                  attr.append(row)
+          day=pd.DataFrame(rows);d=pd.DataFrame(attr)
+          day.to_csv('xs01/coverage.csv',index=False);d.to_csv('xs01/f60_attribution.csv',index=False)
+          emit('XS01_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'valid_net':int(valid.sum()),'primary_days':int((counts>0).sum()),'primary_events':int(counts.sum()),'sensitivity_days':int((cs>0).sum()),'sensitivity_events':int(cs.sum()),'f60_complete_pair_days':int(d.net.notna().sum()),'missing_rank':int(B[rank].isna().any(axis=1).sum())})
+          block_arr=np.array([next((b for b in expected if int(t[:4]) in (int(b[:4]),int(b[:4])+1)),None) for t in dates],object)
+          def fit(g,h,w):
+              gram=np.einsum('i,ijk->jk',w,g);rhs=np.einsum('i,ijk->jk',w,h)
+              if np.linalg.matrix_rank(gram)<3 or np.linalg.cond(gram)>1e6:return None
+              return np.linalg.solve(gram,rhs)*.5
+          primary=fit(G,H,np.ones(N));assert primary is not None and (counts>0).sum()>=100
+          sensitivity=fit(GS,HS,np.ones(N))
+          rng=np.random.default_rng(520701);boots=[]
+          for _ in range(5000):
+              starts=rng.integers(0,N,size=int(np.ceil(N/60)))
+              jj=(starts[:,None]+np.arange(60)).reshape(-1)[:N]%N
+              w=np.bincount(jj,minlength=N)
+              if np.count_nonzero((counts>0)&(w>0))<100:continue
+              est=fit(G,H,w)
+              if est is not None:boots.append(est)
+          assert len(boots)>=2500
+          lo,hi=np.quantile(np.asarray(boots),[.025/9,1-.025/9],axis=0)
+          outputs=[]
+          for i,factor in enumerate(rank):
+              for j,outcome in enumerate(ys):
+                  periods={};loo={}
+                  for block in expected:
+                      w=(block_arr==block).astype(float);m=fit(G,H,w);v=fit(G,H,1-w)
+                      periods[block]={'days':int(((counts>0)&(w>0)).sum()),'effect':float(m[i,j]) if m is not None else None}
+                      loo[block]=float(v[i,j]) if v is not None else None
+                  row={'factor':factor,'outcome':outcome,'effect_per_half_rank':float(primary[i,j]),'ci_adjusted':[float(lo[i,j]),float(hi[i,j])],'available_case_effect':float(sensitivity[i,j]) if sensitivity is not None else None,'periods':periods,'leave_block_out':loo}
+                  outputs.append(row);emit('XS01_PRIMARY',row)
+          pd.DataFrame(outputs).to_csv('xs01/factor_effects.csv',index=False)
+          for block in ['ALL',*expected]:
+              g=d if block=='ALL' else d[d.block==block]
+              for mode in ('complete','available'):
+                  suf='' if mode=='complete' else '_available'
+                  cs0=['net','up_tail','down_tail','center','upper_excess','lower_excess']
+                  z=g.dropna(subset=[c+suf for c in cs0])
+                  res={c:mean(z[c+suf]) for c in cs0}
+                  if len(z):assert abs(res['net']-sum(res[k] for k in ('center','upper_excess','lower_excess')))<1e-12
+                  emit('XS01_F60_ATTRIBUTION',{'block':block,'mode':mode,'days':len(z),**res,'iexc_days':int(g['iexc'+suf].notna().sum()),'iexc':mean(g['iexc'+suf].dropna())})
+          emit('XS01_COMPLETE',{'bootstrap_valid':len(boots),'primary_tests':9,'status':'historical cross-sectional diagnostic only; no rule promotion'})
+          PY
+          python -m py_compile xs01/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs01
+          path: xs01/
