@@ -1,0 +1,147 @@
+name: H520-START08 anchor timing placebo
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start08.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  placebo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start07
+          run-id: 48573703493
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas==3.1.2 numpy==2.5.5
+      - name: Test observed anchor against deterministic shifted dates
+        run: |
+          mkdir -p start08
+          cat > start08/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              v=np.asarray(v,float);v=v[np.isfinite(v)]
+              return float(v.mean()) if len(v) else None
+          emit('START08_PROTOCOL',{'scope':'historical placebo diagnostic, frozen START07 RAW latest large upward move anchor (limit or close gain>=7%), exact event parity; common actual age20..55 so shifts +/-5 maintain age15..60. No threshold optimization or trading promotion.','placebo':'shift anchor 5 trading sessions earlier or later; compute E first5 after chosen anchor, M all days between E and last5, L identical last5. Original and placebo share same stock, signal, outcome, actual age/window and controls. No requirement placebo date itself is not a large move; report contamination. This tests anchor timing information, not randomizing market shocks.','primary':'same common feature/endpoint-complete date support, identical controls, three separate date-centered regressions (ACTUAL, EARLY, LATE). U and DOWN indicator main effects and interactions with fixed actual age21..40, other shapes reference, include age, log ATR/turn/amount, ROOM60, prior15, g5, actual anchor return/turnover, limit flag and large60 count. Contrast U-DOWN window interaction for ACTUAL, and ACTUAL minus average EARLY/LATE, net and industry log excess (4 tests Bonferroni4). Date equal weighted OLS, all shapes retained, all three models same dates/rows, 5000 circular60-session calendar bootstrap. Min100 dates, >=20 dates in U/DOWN x window cells per model, condition guard. Different shape estimand from START06 and START07; no direct numerical parity of effects expected.','secondary':'individual inside/outside effects, shape agreement, period and leave-block-out. COOLED descriptive same protocol. Overlapping turnover windows and actual anchor selection limit interpretation. Previously explored history; no independent holdout.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0]);assert A.anchor.value_counts().to_dict()=={'REFERENCE':6442,'LIMIT':4560,'LARGE_NONLIMIT':2165}
+          A=A[(A.anchor!='REFERENCE')&A.age.between(20,55)].copy().reset_index(drop=True)
+          assert not A.duplicated(['date','code']).any()
+          A['event_id']=np.arange(len(A))
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2');c.execute("SET memory_limit='3GB'")
+          c.register('wanted',A[['event_id','code','date','age','hit_date']])
+          q=c.execute("""
+          WITH d AS (
+            SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+            WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'
+          ), w AS (
+            SELECT w.event_id,w.code,w.age,d2.calendar_date trade_date,d2.k-d.k+CAST(w.age AS INTEGER) j
+            FROM wanted w JOIN d ON d.calendar_date=CAST(w.date AS DATE)
+            JOIN d d2 ON d2.k BETWEEN d.k-CAST(w.age AS INTEGER)-5 AND d.k
+          )
+          SELECT w.*,b.turn,b.close,b.preclose,b.tradestatus,b.isST FROM w
+          JOIN security_master s ON w.code=s.baostock_code AND w.trade_date>=s.list_date AND (s.delist_date IS NULL OR w.trade_date<=s.delist_date)
+          LEFT JOIN bars b ON b.security_id=s.security_id AND b.trade_date=w.trade_date
+          ORDER BY event_id,j
+          """).df()
+          dates=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0]).dt.strftime('%Y-%m-%d').tolist();c.close()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(A.date)<=set(ix)
+          assert not q.duplicated(['event_id','j']).any()
+          rows=[]
+          def shape(e,m,l):
+              return ('U' if l>=m else 'DOWN') if m<e else ('UP' if l>=m else 'INVERTED_U')
+          for i,g in q.groupby('event_id',sort=False):
+              age=int(g.age.iloc[0]);assert np.array_equal(g.j.to_numpy(),np.arange(-5,age+1))
+              x=g.turn.to_numpy(float);assert np.isfinite(x).all() and (x>0).all()
+              row={'event_id':i}
+              for mode,shift in [('ACTUAL',0),('EARLY',-5),('LATE',5)]:
+                  j=5+shift
+                  E=x[j+1:j+6].mean();M=x[j+6:-5].mean();L=x[-5:].mean()
+                  assert len(x[j+6:-5])==age-shift-10 and len(x[j+1:j+6])==5
+                  row[mode]=shape(E,M,L)
+                  if mode=='ACTUAL':row.update(compression_check=M/E,recovery_check=L/M,anchor_date_check=str(pd.Timestamp(g.trade_date.iloc[j]).date()))
+                  else:
+                      close=float(g.close.iloc[j]);pre=float(g.preclose.iloc[j])
+                      assert close>0 and pre>0
+                      upper=np.floor(pre*1.10*100+.50000001)/100
+                      row[mode+'_large']=int(close/pre-1>=.07 or close>=upper-1e-8)
+              rows.append(row)
+          R=pd.DataFrame(rows);assert len(R)==len(A)
+          A=A.merge(R,on='event_id',validate='one_to_one')
+          assert (A.ACTUAL==A['shape']).all() and (A.anchor_date_check==A.hit_date).all()
+          assert np.allclose(A.compression,A.compression_check,atol=1e-10,rtol=0)
+          assert np.allclose(A.recovery,A.recovery_check,atol=1e-10,rtol=0)
+          emit('START08_QA',{'events':len(A),'cooled':int(A.cooled.sum()),'actual_shape_parity':True,'early_shape_agreement':mean(A.ACTUAL==A.EARLY),'late_shape_agreement':mean(A.ACTUAL==A.LATE),'early_large_contamination':mean(A.EARLY_large),'late_large_contamination':mean(A.LATE_large)})
+          A.to_csv('start08/events.csv.gz',index=False,compression='gzip')
+          A['W']=A.age.between(21,40).astype(float);A['limit_flag']=(A.anchor=='LIMIT').astype(float)
+          for col in ('atr','turn20','amount20','anchor_turn'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          controls=['age','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','ln_anchor_turn','anchor_return','limit_flag','large60']
+          A=A[np.isfinite(A[controls].to_numpy(float)).all(axis=1)].copy()
+          mu=A[controls].mean();sd=A[controls].std(ddof=0).replace(0,1)
+          modes=['ACTUAL','EARLY','LATE'];K=5+len(controls)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          def design(p,y):
+              ds={m:(np.zeros((N,K,K)),np.zeros((N,K)),np.zeros(N,int),np.zeros((N,4),bool)) for m in modes}
+              for date,g in p.groupby('date'):
+                  if len(g)<2 or not np.isfinite(g[y]).all():continue
+                  # identical support: retain all shapes and do not drop dates according to any particular anchor.
+                  v=g[y].to_numpy(float);v=v-v.mean();j=ix[date];w=g.W.to_numpy(float)
+                  Z=((g[controls]-mu)/sd).to_numpy(float)
+                  for m,(G,H,cnt,cell) in ds.items():
+                      u=(g[m]=='U').to_numpy(float);d=(g[m]=='DOWN').to_numpy(float)
+                      X=np.column_stack((u,d,w,u*w,d*w,Z));X=X-X.mean(axis=0)
+                      G[j]=X.T@X/len(g);H[j]=X.T@v/len(g);cnt[j]=len(g)
+                      for k,z in enumerate((u*(1-w),u*w,d*(1-w),d*w)):cell[j,k]=bool(z.any())
+              assert all(np.array_equal(ds[m][2],ds['ACTUAL'][2]) for m in modes)
+              return ds
+          def fit(des,w,minimum=100):
+              G,H,cnt,cell=des;active=(cnt>0)&(w>0)
+              if active.sum()<minimum or np.any(cell[active].sum(axis=0)<max(5,minimum//5)):return None
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=K or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          def values(ds,w,minimum=100):
+              b={m:fit(ds[m],w,minimum) for m in modes}
+              if any(v is None for v in b.values()):return None
+              inter={m:float(v[3]-v[4]) for m,v in b.items()}
+              return {'interactions':inter,'actual':inter['ACTUAL'],'actual_minus_placebo':inter['ACTUAL']-.5*(inter['EARLY']+inter['LATE']),'outside':{m:float(v[0]-v[1]) for m,v in b.items()},'inside':{m:float(v[0]-v[1]+v[3]-v[4]) for m,v in b.items()}}
+          rng=np.random.default_rng(520717)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          result=[]
+          for pool,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for y in ('net','iexc'):
+                  ds=design(p,y);point=values(ds,np.ones(N));bs=[]
+                  if pool=='RAW' and point is not None:
+                      for w in draws:
+                          z=values(ds,w)
+                          if z is not None:bs.append([z['actual'],z['actual_minus_placebo']])
+                  periods={};loo={}
+                  for b in blocks:
+                      w=(block_id==b).astype(float);periods[b]=values(ds,w,20);loo[b]=values(ds,1-w)
+                  intervals={k:np.quantile(np.asarray(bs)[:,i],[.025/4,1-.025/4]).tolist() if len(bs)>=2500 else None for i,k in enumerate(('actual','actual_minus_placebo'))}
+                  row={'pool':pool,'endpoint':y,'days':int((ds['ACTUAL'][2]>0).sum()),'events':int(ds['ACTUAL'][2].sum()),'cell_days':{m:ds[m][3].sum(axis=0).tolist() for m in modes},'point':point,'ci_adjusted':intervals,'bootstrap_valid':len(bs),'periods':periods,'leave_block_out':loo}
+                  result.append(row);emit('START08_PRIMARY' if pool=='RAW' else 'START08_SECONDARY',row)
+          pd.json_normalize(result).to_csv('start08/effects.csv',index=False)
+          emit('START08_COMPLETE',{'events':len(A),'primary_tests':4,'status':'historical anchor timing diagnostic; no promotion'})
+          PY
+          python -m py_compile start08/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start08/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start08
+          path: start08/
