@@ -1,0 +1,117 @@
+name: H520-ECO03 healthy sector idiosyncratic repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-eco03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco02
+          run-id: 48543285862
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: state
+      - name: Test healthy-sector repair and stock-specific reversal
+        run: |
+          python -m pip install --disable-pip-version-check pandas numpy
+          mkdir -p eco03
+          cat > eco03/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if v.notna().any() else None
+          emit('ECO03_PROTOCOL',{'scope':'reused historical 2017-2026 mainboard frozen CORE12 candidates, no parameter optimization or rule promotion. Motivated by ECO02 descriptive result, exploratory rather than confirmatory.','definitions':'healthy industry = prior15 industry rank >25th percentile and recent5 >= median as ECO02; stock-specific prior15 decline = s15<0 from CORE11 stock minus leave-one-out industry log return, requires historical classification stability. High rotation = ECO01 lagged rolling median rule. No forward variables in classification.','primary':'four date-level comparisons, each net and industry log excess (Bonferroni8): A high-minus-low rotation of healthy minus nonhealthy within F60, B healthy minus nonhealthy within high rotation F60, C stock residual decline minus nondecline within high rotation healthy F60, D F60 vs rejected B02 matched exactly on date/industry and stock-specific decline class within high rotation healthy. All endpoint contrasts use complete valid outcomes in compared cell, no replacement. D compares mean of all stocks per date-sector-decline cell, equal cells per date; not causal. Guard >=20 days in each group. Report raw cells, period results and benchmark decomposition. 5000 circular60-session bootstrap on full exchange calendar.','limits':'industry ranks contain own stock, peers for excess exclude own; conditionally complete outcome samples and overlapping windows; date-sector matches may be sparse. No causal identification of quant trading.'})
+          p=list(Path('input').rglob('stock_events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0])
+          req={'block','code','date','flag','sector','weak','sector_repair','rot_high','s15','net','iexc','mexc','atr','turn20','room60','amount20','cap'}
+          assert req<=set(B.columns),req-set(B.columns)
+          assert len(B)==8865 and B['flag'].sum()==1624 and not B.duplicated(['block','code','date']).any()
+          F=B[B['flag']==1].copy()
+          assert int(B.weak.notna().sum())==8450 and int(F.weak.notna().sum())==1556
+          qa=B.weak.notna()&B.sector_repair.notna()
+          B['healthy']=np.where(qa,((B.weak==0)&(B.sector_repair==1)).astype(float),np.nan)
+          B['decline']=np.where(B.s15.notna(),(B.s15<0).astype(float),np.nan)
+          F=B[B['flag']==1].copy()
+          pp=list(Path('state').rglob('market_states.csv'));assert len(pp)==1
+          cal=pd.read_csv(pp[0]);cal=cal[cal.year>=2017];dates=cal.date.tolist();ix={t:i for i,t in enumerate(dates)}
+          assert len(ix)==2364 and set(B.date)<=set(ix)
+          raw=F[(F.healthy==1)&(F.rot_high==1)]
+          assert int(raw.net.notna().sum())==356
+          assert abs(raw.net.mean()-.009186130775817742)<1e-10
+          emit('ECO03_PARITY',{'B02':len(B),'F60':len(F),'healthy_highrot_F60':len(raw),'valid':int(raw.net.notna().sum()),'mean_net':float(raw.net.mean()),'stock_residual_known':int(B.decline.notna().sum())})
+          # Industry log benchmark = stock net log return less industry log excess, using identical complete rows.
+          B['industry_log']=np.log1p(B.net)-B.iexc
+          B['market_log']=np.log1p(B.net)-B.mexc
+          F=B[B['flag']==1].copy()
+          for (flag,health,rot,dec),g in B.dropna(subset=['healthy','rot_high','decline']).groupby(['flag','healthy','rot_high','decline']):
+              z=g.dropna(subset=['net','iexc','mexc'])
+              emit('ECO03_CELL',{'flag':int(flag),'healthy':int(health),'rot_high':int(rot),'decline':int(dec),'events':len(g),'complete':len(z),'dates':int(z.date.nunique()),'net':mean(z.net),'iexc':mean(z.iexc),'mexc':mean(z.mexc),'industry_log':mean(z.industry_log),'market_log':mean(z.market_log),'day_net':mean(z.groupby('date').net.mean()),'day_iexc':mean(z.groupby('date').iexc.mean()),'atr':mean(g.atr),'turn20':mean(g.turn20),'room60':mean(g.room60)})
+          def contrast(g,flag,outcome):
+              # Require outcome completeness for the actual comparison groups, never rank by future returns.
+              on=g[g[flag]==1];off=g[g[flag]==0]
+              if min(len(on),len(off))==0 or not on[outcome].notna().all() or not off[outcome].notna().all():return np.nan
+              return float(on[outcome].mean()-off[outcome].mean())
+          rows=[]
+          for date,g in B.groupby('date'):
+              assert g.rot_high.dropna().nunique()<=1
+              h=g.rot_high.dropna()
+              row={'date':date,'block':g.block.iloc[0],'rot_high':float(h.iloc[0]) if len(h) else np.nan}
+              f=g[(g['flag']==1)&g.healthy.notna()]
+              healthy=f[f.healthy==1]
+              for outcome in ('net','iexc','mexc'):
+                  row['sector_'+outcome]=contrast(f,'healthy',outcome)
+                  row['decline_'+outcome]=contrast(healthy[healthy.decline.notna()],'decline',outcome)
+                  w=g[(g.healthy==1)&g.decline.notna()&g.sector.notna()]
+                  cells=[]
+                  for _,q in w.groupby(['sector','decline']):
+                      v=contrast(q,'flag',outcome)
+                      if np.isfinite(v):cells.append(v)
+                  row['matched_'+outcome]=float(np.mean(cells)) if cells else np.nan
+                  row['matched_'+outcome+'_cells']=len(cells)
+              rows.append(row)
+          day=pd.DataFrame(rows);day.to_csv('eco03/daily_contrasts.csv',index=False)
+          N=len(dates);rng=np.random.default_rng(52003);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          def infer(col,mode,period=None):
+              w=day if period is None else day[day.block==period]
+              w=w.dropna(subset=[col,'rot_high'])
+              if mode=='HIGH_ONLY':w=w[w.rot_high==1]
+              v=np.full(N,np.nan);h=np.full(N,np.nan);ii=[ix[t] for t in w.date];v[ii]=w[col];h[ii]=w.rot_high
+              def effect(v,h):
+                  a=v[(h==1)&np.isfinite(v)];b=v[(h==0)&np.isfinite(v)]
+                  if mode=='HIGH_ONLY':return float(a.mean()) if len(a)>=20 else None
+                  return float(a.mean()-b.mean()) if min(len(a),len(b))>=20 else None
+              p=effect(v,h);bs=[]
+              if period is None and p is not None:
+                  for j in draws:
+                      t=effect(v[j],h[j])
+                      if t is not None:bs.append(t)
+              return {'metric':col,'mode':mode,'block':period or 'ALL','high_n':int((w.rot_high==1).sum()),'low_n':int((w.rot_high==0).sum()),'high_mean':mean(w[w.rot_high==1][col]),'low_mean':mean(w[w.rot_high==0][col]),'effect':p,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/8,1-.025/8]).tolist() if len(bs)>=2500 else None}
+          out=[]
+          for col,mode in [('sector','HIGH_LOW'),('sector','HIGH_ONLY'),('decline','HIGH_ONLY'),('matched','HIGH_ONLY')]:
+              for endpoint in ('net','iexc','mexc'):
+                  for block in [None,'2017-18','2019-20','2021-22','2023-24','2025-26']:
+                      row=infer(col+'_'+endpoint,mode,block);out.append(row)
+                      if block is None:emit('ECO03_PRIMARY' if endpoint!='mexc' else 'ECO03_SECONDARY',row)
+          pd.DataFrame(out).to_csv('eco03/contrasts.csv',index=False)
+          emit('ECO03_COMPLETE',{'events':len(B),'dates':len(day),'primary_tests':8,'status':'historical diagnostic, no promotion'})
+          PY
+          python -m py_compile eco03/experiment.py
+          python -u eco03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-eco03
+          path: eco03/
