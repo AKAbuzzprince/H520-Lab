@@ -1,0 +1,193 @@
+name: H520-START03 post-limit turnover structure
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  limit_history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start01
+          run-id: 48565879356
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Repair period sensitivity and test same-day U versus DOWN
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p start03
+          cat > start03/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(x):
+              v=np.asarray(x,float);v=v[np.isfinite(v)];return float(v.mean()) if len(v) else None
+          emit('START02_PROTOCOL',{'scope':'frozen START01 B02/F60 paths, no new trading rule or optimized cutoff. F60 primary; B02 descriptive sensitivity. Prior history already studied.','exposures':'A any prior60 close-limit hit vs none; B additional hit among names with >=1 prior hit, controlling last-hit age; C U vs DOWN post-hit turnover shapes as already defined in CORE12, last hit age21..40 inclusive, controlling hit count and age. U=middle turnover below early and recent>=middle; DOWN=middle below early and recent<middle.','outcomes':'first-touch LAUNCH (+10%) and FAIL (-8%) as START01, ambiguous retained as neither; fixed signal+5 net, separately endpoint-complete. Path outcomes not executable returns.','adjustment':'event-level date-equal weighted linear regression with intercept, two-year block fixed effects, log ATR fraction, log turn20, log amount20, ROOM60, prior15 log return, g5. Add age/20 for B, age/20 and limit60 for C. Exposure coefficient descriptive conditional association, not causal. No contemporaneous future returns as predictors. Complete features and endpoint sample; >=100 dates and >=20 exposed/nonexposed observations for binary contrasts, and at least20 dates per binary class. Condition-number guard. Date-block bootstrap 5000 circular60 sessions Bonferroni9 on 3x3 F60 tests. Weights calculated on complete endpoint dates, not investment weights. Report uncontrolled cells, adjusted effects, period and leave-block-out. Same-date raw pair contrasts descriptive on dates with both binary groups.','limits':'conditioning on F60 and observed future path may create selection; coarse block FE not same-day FE. ATR adjustment does not prove independent causal signal. C subgroup may be insufficient. No promotion.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          B=pd.read_csv(p[0]);F=B[B['flag']==1].copy()
+          assert len(B)==8865 and len(F)==1624 and not B.duplicated(['date','code']).any()
+          assert B.path.value_counts().to_dict()=={'NO_TOUCH':4992,'FAIL':2190,'LAUNCH':1528,'MISSING':135,'ENTRY_BLOCK':19,'AMBIG':1}
+          assert F.path.value_counts().to_dict()=={'NO_TOUCH':865,'FAIL':411,'LAUNCH':314,'MISSING':28,'ENTRY_BLOCK':6}
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and set(B.date)<=set(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          for col in ('atr','turn20','amount20'):
+              B['ln_'+col]=np.log(B[col].where(B[col]>0))
+          B['any_hit']=np.where(B.limit60.notna(),(B.limit60>0).astype(float),np.nan)
+          B['age20']=B.age/20
+          B['is_U']=(B['shape']=='U').astype(float)
+          B['g5_fraction']=B.g5/100
+          controls=['ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction']
+          endpoints=['LAUNCH','FAIL','net']
+          rng=np.random.default_rng(520711)
+          draw=[]
+          for _ in range(5000):
+              j=(rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N
+              draw.append(np.bincount(j,minlength=N))
+          draws=np.asarray(draw,float)
+          def fit(G,H,w):
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)<len(rhs) or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          def cell(w):
+              return {'events':len(w),'known_paths':int(w.path_net.notna().sum()),'valid_net':int(w.net.notna().sum()),'launch':mean(w.LAUNCH),'failure':mean(w.FAIL),'net':mean(w.net),'atr':mean(w.atr)}
+          results=[]
+          for label,pool in [('F60',B[B['flag']==1]),('B02',B)]:
+              known=pool[pool.limit60.notna()].copy()
+              assert (known.limit60>=0).all()
+              for block in ['ALL',*blocks]:
+                  g=known if block=='ALL' else known[known.block==block]
+                  for k,w in [('0',g[g.limit60==0]),('1',g[g.limit60==1]),('2',g[g.limit60==2]),('3PLUS',g[g.limit60>=3])]:
+                      emit('START02_COUNT',{'pool':label,'block':block,'count':k,**cell(w)})
+                  for k,w in [('1-5',g[g.age.between(1,5)]),('6-20',g[g.age.between(6,20)]),('21-40',g[g.age.between(21,40)]),('41-60',g[g.age.between(41,60)])]:
+                      emit('START02_AGE',{'pool':label,'block':block,'age':k,**cell(w)})
+              for key,p,exposure,extras,binary in [('ANY',known,'any_hit',[],True),('COUNT',known[known.limit60>=1],'limit60',['age20'],False),('SHAPE',known[known.age.between(21,40)&known['shape'].isin(['U','DOWN'])],'is_U',['age20','limit60'],True)]:
+                  for y in endpoints:
+                      cols=[exposure,*controls,*extras]
+                      g=p[np.isfinite(p[cols+[y]].to_numpy(float)).all(axis=1)].copy()
+                      n=g.date.nunique()
+                      class_ok=(g[exposure].nunique()>=2)
+                      if binary:class_ok=class_ok and all(int((g[exposure]==k).sum())>=20 and g.loc[g[exposure]==k,'date'].nunique()>=20 for k in (0,1))
+                      # Center and scale nuisance variables only; exposure retains original units.
+                      if len(g):
+                          X=g[cols].to_numpy(float,copy=True)
+                          mu=X[:,1:].mean(axis=0);sd=X[:,1:].std(axis=0)
+                          X[:,1:]=(X[:,1:]-mu)/np.where(sd>0,sd,1)
+                          D=np.column_stack((np.ones(len(g)),X,*[(g.block==b).to_numpy(float) for b in blocks[1:]]))
+                          # Drop constant columns, except intercept/exposure, for subgroup regressions.
+                          keep=np.r_[True,True,D[:,2:].std(axis=0)>1e-12]
+                          D=D[:,keep];K=D.shape[1]
+                          G=np.zeros((N,K,K));H=np.zeros((N,K));counts=np.zeros(N,int)
+                          for date,ids in g.groupby('date').indices.items():
+                              z=D[ids];v=g[y].to_numpy(float)[ids];j=ix[date]
+                              G[j]=z.T@z/len(ids);H[j]=z.T@v/len(ids);counts[j]=len(ids)
+                          point=fit(G,H,np.ones(N)) if n>=100 and class_ok else None
+                          boots=[]
+                          if label=='F60' and point is not None:
+                              for w in draws:
+                                  if np.count_nonzero((counts>0)&(w>0))<100:continue
+                                  beta=fit(G,H,w)
+                                  if beta is not None:boots.append(float(beta[1]))
+                          loo={}
+                          if point is not None:
+                              for b in blocks:
+                                  w=np.array([not (int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates],float)
+                                  gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+                                  # Refit with a remaining block as reference, preserving exposure coefficient.
+                                  active=(counts>0)&(w>0)
+                                  kept=[v for v in blocks if any(active[j] and int(t[:4]) in (int(v[:4]),int(v[:4])+1) for j,t in enumerate(dates))]
+                                  if len(kept)==0:loo[b]=None;continue
+                                  q=g[g.block!=b].copy()
+                                  if q.date.nunique()<100 or q[exposure].nunique()<2:loo[b]=None;continue
+                                  # Same original transformed continuous variables; rebuild only block dummies.
+                                  ixq=np.flatnonzero((g.block!=b).to_numpy())
+                                  Z=np.column_stack((np.ones(len(q)),X[ixq],*[(q.block==v).to_numpy(float) for v in kept[1:]]))
+                                  keepq=np.r_[True,True,Z[:,2:].std(axis=0)>1e-12];Z=Z[:,keepq]
+                                  ww=(1/q.groupby('date').date.transform('size')).to_numpy(float)
+                                  gm=Z.T@(Z*ww[:,None]);rh=Z.T@(q[y].to_numpy(float)*ww)
+                                  z=np.linalg.solve(gm,rh) if np.linalg.matrix_rank(gm)==len(rh) and np.linalg.cond(gm)<1e9 else None
+                                  loo[b]=float(z[1]) if z is not None else None
+                      else:
+                          point=None;boots=[];loo={}
+                      raw={}
+                      if binary:
+                          for k in (0,1):raw[str(k)]=cell(g[g[exposure]==k])
+                          diffs=[]
+                          for date,w in g.groupby('date'):
+                              a=w[w[exposure]==1][y];b=w[w[exposure]==0][y]
+                              if len(a) and len(b):diffs.append(float(a.mean()-b.mean()))
+                      else:diffs=[]
+                      row={'pool':label,'contrast':key,'endpoint':y,'events':len(g),'days':int(n),'effect':float(point[1]) if point is not None else None,'bootstrap_valid':len(boots),'ci_adjusted':np.quantile(boots,[.025/9,1-.025/9]).tolist() if len(boots)>=2500 else None,'leave_block_out':loo,'raw':raw,'same_day_pair_days':len(diffs),'same_day_raw':mean(diffs)}
+                      results.append(row);emit('START02_PRIMARY' if label=='F60' else 'START02_SECONDARY',row)
+          # START03: restrict to pre-existing 21-40 day U/DOWN subgroup, not new discovery search.
+          emit('START03_PROTOCOL',{'primary':'B02 within-date U minus DOWN for launch, failure and net. Same endpoint and frozen feature definitions as START02. Only dates with both groups, all compared features and endpoint known before centering; missing outcomes excluded symmetrically at date level among feature-eligible events. Equal-date weighted within-date regression with ATR, turnover, amount, room60, prior15, g5, hit count and age. F60 secondary, minimum100 days for inference; no forced widening. 5000 circular60-session bootstrap Bonferroni3 for B02, raw same-day paired differences descriptive. Refit after dropping each two-year block; report period effects when >=20 days and full rank. START02 leave-one-block-out corrected by rebuilding fixed-effect dummies, original point estimates unchanged. Historical already-explored sample, no causal claim or promotion.'})
+          # Check original full-sample estimates unchanged before running additional tests.
+          expected={('ANY','LAUNCH'):.04007252483146932,('ANY','FAIL'):.06836548723432176,('ANY','net'):-.00035485489142342644,('COUNT','LAUNCH'):.006923566988005228,('COUNT','FAIL'):.015825641962534238,('COUNT','net'):.0006958803193421082,('SHAPE','LAUNCH'):.12189909393234107,('SHAPE','FAIL'):.0579816975710694,('SHAPE','net'):.02259386657359974}
+          for z in results:
+              if z['pool']=='F60':assert abs(z['effect']-expected[z['contrast'],z['endpoint']])<1e-10
+          emit('START03_PARITY',{'original_F60_effects':9,'status':'exact START02 parity'})
+          shape=B[B.age.between(21,40)&B['shape'].isin(['U','DOWN'])].copy()
+          cov=['is_U',*controls,'age20','limit60']
+          rng=np.random.default_rng(520712)
+          # Reuse full calendar draw weights, fresh fixed seed.
+          bootw=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          block_id=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          out=[];daily=[]
+          for label,p in [('B02',shape),('F60',shape[shape['flag']==1])]:
+              for y in endpoints:
+                  eligible=p[np.isfinite(p[cov].to_numpy(float)).all(axis=1)].copy()
+                  K=len(cov);G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int);raw_delta=np.full(N,np.nan);raw_a=np.full(N,np.nan);raw_b=np.full(N,np.nan)
+                  # Scale nuisance columns once on feature-known rows, not on outcomes.
+                  mu=eligible[cov[1:]].mean();sd=eligible[cov[1:]].std(ddof=0).replace(0,1)
+                  for date,g in eligible.groupby('date'):
+                      if g.is_U.nunique()!=2 or not np.isfinite(g[y]).all():continue
+                      X=np.column_stack([g.is_U.to_numpy(float),((g[cov[1:]]-mu)/sd).to_numpy(float)])
+                      X=X-X.mean(axis=0)
+                      z=g[y].to_numpy(float);Y=z-z.mean();j=ix[date]
+                      G[j]=X.T@X/len(g);H[j]=X.T@Y/len(g);cnt[j]=len(g)
+                      a=g[g.is_U==1][y];b=g[g.is_U==0][y]
+                      raw_a[j]=a.mean();raw_b[j]=b.mean();raw_delta[j]=a.mean()-b.mean()
+                      daily.append({'pool':label,'endpoint':y,'date':date,'block':g.block.iloc[0],'events':len(g),'U':len(a),'DOWN':len(b),'raw_U':float(a.mean()),'raw_DOWN':float(b.mean()),'raw_difference':float(raw_delta[j])})
+                  n=int((cnt>0).sum())
+                  point=fit(G,H,np.ones(N)) if n>=100 else None
+                  bs=[]
+                  if label=='B02' and point is not None:
+                      for w in bootw:
+                          if np.count_nonzero((cnt>0)&(w>0))<100:continue
+                          z=fit(G,H,w)
+                          if z is not None:bs.append(float(z[0]))
+                  periods={};loo={}
+                  for block in blocks:
+                      w=(block_id==block).astype(float);n0=int(np.count_nonzero((cnt>0)&(w>0)))
+                      z=fit(G,H,w) if n0>=20 else None
+                      periods[block]={'days':n0,'raw_effect':mean(raw_delta[w>0]),'adjusted_effect':float(z[0]) if z is not None else None}
+                      z=fit(G,H,1-w) if np.count_nonzero((cnt>0)&(w==0))>=100 else None
+                      loo[block]=float(z[0]) if z is not None else None
+                  row={'pool':label,'endpoint':y,'eligible_events':len(eligible),'paired_days':n,'paired_events':int(cnt.sum()),'raw_U':mean(raw_a),'raw_DOWN':mean(raw_b),'raw_difference':mean(raw_delta),'adjusted_effect':float(point[0]) if point is not None else None,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/3,1-.025/3]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo}
+                  out.append(row);emit('START03_PRIMARY' if label=='B02' else 'START03_SECONDARY',row)
+          pd.DataFrame(out).to_csv('start03/same_date_effects.csv',index=False)
+          pd.DataFrame(daily).to_csv('start03/same_date_pairs.csv',index=False)
+          emit('START03_COMPLETE',{'original_tests_repaired':9,'new_primary_tests':3,'status':'historical subgroup diagnostic; no promotion'})
+          pd.DataFrame(results).to_csv('start03/effects.csv',index=False)
+          emit('START02_COMPLETE',{'events':len(B),'F60':len(F),'primary_tests':9,'status':'historical conditional association only; no promotion'})
+          PY
+          python -m py_compile start03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start03
+          path: start03/
