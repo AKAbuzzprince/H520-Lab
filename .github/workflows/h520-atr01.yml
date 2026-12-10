@@ -1,0 +1,201 @@
+name: H520-ATR01 conditional ATR mechanism
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-atr01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi04
+          run-id: 48607647112
+          github-token: ${{ github.token }}
+          path: rsi04_reference
+      - name: Prepare isolated account replay
+        run: |
+          mkdir -p atr01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          def replace_once(old,new):
+              global code
+              assert code.count(old)==1,old
+              code=code.replace(old,new)
+          replace_once('for si,code in enumerate(codes):', '''rsi_by_si={}
+          def rsi60_exact(ac):
+              delta=np.diff(ac)
+              gain=np.maximum(delta,0);loss=np.maximum(-delta,0)
+              z=np.full((6,len(ac)),np.nan)
+              if len(delta)<60:return z
+              G=np.lib.stride_tricks.sliding_window_view(gain,60)
+              L=np.lib.stride_tricks.sliding_window_view(loss,60)
+              a=np.ascontiguousarray(G[:,:14]).mean(axis=1)
+              b=np.ascontiguousarray(L[:,:14]).mean(axis=1)
+              for j in range(14,60):
+                  a=(13*a+G[:,j])/14;b=(13*b+L[:,j])/14
+                  if j>=54:
+                      den=a+b
+                      v=np.divide(100*a,den,out=np.full_like(a,50.),where=den>0)
+                      v[~np.isfinite(den)]=np.nan
+                      z[59-j,60:]=v
+              return z
+          for si,code in enumerate(codes):''')
+          replace_once('    for i in np.flatnonzero(mask):\n        vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]', '''    # Extend feature rows only; original masks and original account engine untouched.
+              rsi_a=np.zeros(len(dates),bool);rsi_b=rsi_a.copy()
+              if mainboard[si]:
+                  z=rsi60_exact(ac)
+                  clean=normal&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+                  rsi_elig=window&(rolling(clean.astype(float),61)==1)&np.isfinite(z).all(axis=0)
+                  liquid=(t>=4)&(vr520>=.8)
+                  rsi_a=rsi_elig&liquid&(z[1]<30)&(z[0]>=30)
+                  rsi_b=rsi_elig&liquid&(np.min(z[1:],axis=0)<30)&(z[0]>z[1])
+              rsi_by_si[si]=(rsi_a,rsi_b)
+              mask|=rsi_a|rsi_b
+              for i in np.flatnonzero(mask):
+                  vals=[t[i],a[i],vr[i],vr520[i],g5[i],g20[i]]''')
+          replace_once("os.makedirs('rd36',exist_ok=True)","os.makedirs('atr01',exist_ok=True)")
+          replace_once("open('rd36/results.jsonl','w')","open('atr01/results.jsonl','w')")
+          extra=r'''
+          # RSI05: retain original F60 and match RSI04 standalone active candidate calendars.
+          from pathlib import Path
+          rsi_masks={name:np.asarray([rsi_by_si[int(si)][j][int(k)] for si,k in zip(S,I)],bool)
+                     for j,name in enumerate(('A_ACTIVE','B_ACTIVE'))}
+          assert all(np.isfinite(volatility[m]).all() for m in rsi_masks.values())
+          p=list(Path('rsi04_reference').rglob('daily.csv'));assert len(p)==1
+          daily=pd.read_csv(p[0])
+          for name,m in rsi_masks.items():
+              sel=cooldown(m&(I>=first)&(I<last))
+              expected=daily[(daily.arm==name)&(daily.date>='2025-01-01')]
+              actual=pd.Series(I[sel]).value_counts().sort_index()
+              got={str(dates[int(k)].date()):int(n) for k,n in actual.items()}
+              ref=dict(zip(expected.date,expected.events.astype(int)))
+              assert got==ref,(name,len(sel),sum(ref.values()),[(k,got.get(k),ref.get(k)) for k in sorted(set(got)|set(ref)) if got.get(k)!=ref.get(k)][:15])
+              emit('RSI05_POOL_QA',{'arm':name,'events':len(sel),'dates':len(got),'daily_count_exact':True})
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          fp={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(map(len,fp.values()))==573 and sum(bool(x) for x in fp.values())==311
+          specs={'B02_TURN':(None,'turn'),'B02_ATR':(None,'HIGH_ATR'),'F60':(None,F),
+                 'A_ATR':('A_ACTIVE','HIGH_ATR'),'B_ATR':('B_ACTIVE','HIGH_ATR'),
+                 'A_FSTYLE':('A_ACTIVE',F),'B_FSTYLE':('B_ACTIVE',F)}
+          emit('RSI05_PROTOCOL',{'scope':'2025-01-02 to 2026-09-24 development only; original pinned RD36 engine and RSI04 candidate definitions','arms':specs,'selection':'RSI independent cooldown before any structural gate, no MA condition; F-style top turnover half then ROOM60 strictly below within-half median, require at least 2 valid room observations; same ATR descending, turnover/amount/code ties. No threshold optimization.','execution':'same single-slot 20k account, 100-share lot, close-known rank and size, next-open, STOP8, signal+5 close, no same-open sale funding, no rotation. Fixed notional primary at 50bps side, 20bps sensitivity, compound full-period sensitivity, yearly resets. Minimum commissions and fee floor identical.','limitations':'historical price proxy, no real fills; periods already explored; candidate count parity is daily aggregate, not identity proof against RSI04. No promotion or prospective rule modification.'})
+          def replay05(arm,mode,beg,end,bps):
+              global select,initial,cost_floor,budget_policy
+              src,rank=specs[arm]
+              group=gg if src is None else rsi_masks[src]
+              select=original_select if src is None else (lambda p,strict=False,group=None:cooldown(group))
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('RSI05',q,'RSI05',group,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+                  sel=select(q,False,group&(I>=beg)&(I<end))
+                  byday=defaultdict(list)
+                  for e in sel:byday[int(I[e])].append(int(e))
+                  admitted=[conditional_pool(ids,rank) for ids in byday.values()]
+                  return z,len(sel),sum(map(len,admitted)),sum(bool(x) for x in admitted)
+              finally:
+                  select=original_select;initial=20000.;cost_floor=0.;budget_policy=None
+          # ATR01 uses the same candidate engine and endpoint arithmetic, not account-path proxies.
+          emit('ATR01_PROTOCOL',{'scope':'historical 2025-01-02..2026-09-24 only, same RSI05 and F60 candidate definitions; no new data windows or threshold tuning','primary':'compare high ATR half (>=median) vs low half (<median) within each date in B02, RSI-A-active and RSI-B-active. Full cohort endpoints must be valid; at least one in each half. Test net, >=10% net and <=-8% net. Main interaction B02 minus each RSI effect on common qualifying dates, 6 comparisons jointly Bonferroni, >=100 common dates, 5000 circular 60-session bootstrap full calendar. Other panels descriptive.','secondary':'F60 vs B02 and high-turnover complementary high ROOM60; same high/low ATR split separately, descriptive. Report date counts and coverage. No causal claims or new account rules.','cost':'50bps each side, signal+1 open to signal+5 close, no STOP8 for event panels; same panel_value as original RD31.'})
+          pools={}
+          for name,m in [('B02',gg),('RSI_A',rsi_masks['A_ACTIVE']),('RSI_B',rsi_masks['B_ACTIVE'])]:
+              ids=original_select(q,False,m&(I>=first)&(I<last)) if name=='B02' else cooldown(m&(I>=first)&(I<last))
+              by=defaultdict(list)
+              for e in ids:by[int(I[e])].append(int(e))
+              pools[name]=dict(by)
+          pools['F60']={k:conditional_pool(ids,F) for k,ids in pools['B02'].items()}
+          pools['H_HIGHROOM']={k:conditional_pool(ids,'C_HIGHATR') for k,ids in pools['B02'].items()}
+          assert sum(map(len,pools['F60'].values()))==573
+          assert sum(map(len,pools['B02'].values()))==2651
+          assert sum(map(len,pools['RSI_A'].values()))==620 and sum(map(len,pools['RSI_B'].values()))==954
+          # Reproduce fixed F60 account before testing event panels.
+          z,_,_,_=replay05('F60','FIXED',first,last,50)
+          assert abs(z['return']-1.5232678550344922)<1e-8 and z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+          emit('ATR01_QA',{'F60_account_parity':True,'candidate_counts':{k:sum(map(len,v.values())) for k,v in pools.items()}})
+          def split_atr(ids,vol):
+              ids=np.asarray(ids,int)
+              if len(ids)<2 or not np.isfinite(vol[ids]).all():return [],[]
+              mid=np.median(vol[ids])
+              return ids[vol[ids]>=mid].tolist(),ids[vol[ids]<mid].tolist()
+          assert split_atr([0,1,2,3],np.array([1.,2.,2.,3.]))==([1,2,3],[0])
+          assert split_atr([0,1],np.array([2.,2.]))==([0,1],[])
+          fields=['net','tail10','loss8']
+          def vec(values):
+              a=np.asarray(values,float)
+              return np.array([a.mean(),(a>=.10).mean(),(a<=-.08).mean()])
+          daily05={};rows=[]
+          for name,by in pools.items():
+              counts=Counter();effects={}
+              for k,ids in sorted(by.items()):
+                  if not ids:continue
+                  counts['signal_dates']+=1;counts['events']+=len(ids)
+                  hi,lo=split_atr(ids,volatility)
+                  if not hi or not lo:counts['no_split']+=1;continue
+                  counts['split_dates']+=1
+                  vals={e:panel_value(e,50,last)[1] for e in ids}
+                  if any(v is None for v in vals.values()):counts['incomplete_dates']+=1;continue
+                  h=vec([vals[e] for e in hi]);l=vec([vals[e] for e in lo]);delta=h-l
+                  effects[k]=delta;counts['complete_dates']+=1;counts['complete_events']+=len(ids)
+                  rows.append({'pool':name,'date':str(dates[k].date()),'high_n':len(hi),'low_n':len(lo),'high_atr':float(volatility[hi].mean()),'low_atr':float(volatility[lo].mean()),**{'high_'+f:float(h[j]) for j,f in enumerate(fields)},**{'low_'+f:float(l[j]) for j,f in enumerate(fields)},**{'delta_'+f:float(delta[j]) for j,f in enumerate(fields)}})
+              daily05[name]=effects
+              sub=[r for r in rows if r['pool']==name]
+              emit('ATR01_PANEL',{'pool':name,'qa':dict(counts),'mean_high':{f:float(np.mean([r['high_'+f] for r in sub])) if sub else None for f in fields},'mean_low':{f:float(np.mean([r['low_'+f] for r in sub])) if sub else None for f in fields},'effect':{f:float(np.mean([r['delta_'+f] for r in sub])) if sub else None for f in fields}})
+          # Full-calendar circular bootstrap, fixed draws shared for all six contrasts.
+          N=last-first+1;rng=np.random.default_rng(520801)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          for other in ('RSI_A','RSI_B'):
+              days=sorted(set(daily05['B02'])&set(daily05[other]))
+              D=np.zeros((N,3));present=np.zeros(N)
+              for k in days:
+                  D[k-first]=daily05['B02'][k]-daily05[other][k];present[k-first]=1
+              n=len(days);den=W@present;ok=den>0
+              boot=(W@D)[ok]/den[ok,None]
+              for j,f in enumerate(fields):
+                  effect=float(D[:,j].sum()/n) if n else None
+                  ci=np.quantile(boot[:,j],[.025/6,1-.025/6]).tolist() if n>=100 and ok.sum()>=2500 else None
+                  emit('ATR01_INTERACTION',{'other':other,'endpoint':f,'common_complete_dates':n,'B02_effect':float(np.mean([daily05['B02'][k][j] for k in days])) if n else None,'RSI_effect':float(np.mean([daily05[other][k][j] for k in days])) if n else None,'difference':effect,'adjusted_ci':ci,'bootstrap_valid':int(ok.sum()),'status':'INFERENCE_ELIGIBLE' if ci is not None else 'DESCRIPTIVE_ONLY'})
+          # Secondary structural comparison on identical dates, no independent inference.
+          for other in ('F60','H_HIGHROOM'):
+              days=sorted(set(daily05['B02'])&set(daily05[other]))
+              emit('ATR01_STRUCTURE',{'pool':other,'common_dates':len(days),'B02_effect':{f:float(np.mean([daily05['B02'][k][j] for k in days])) if days else None for j,f in enumerate(fields)},'structural_effect':{f:float(np.mean([daily05[other][k][j] for k in days])) if days else None for j,f in enumerate(fields)}})
+          pd.DataFrame(rows).to_csv('atr01/daily.csv',index=False)
+          emit('ATR01_COMPLETE',{'status':'historical mechanism diagnostic only; no promotion','panels':len(pools),'daily_rows':len(rows)})
+          out.close()
+          '''
+          # Indentation of injected loop body must be identical to the parent loop.
+          code+=textwrap.dedent(extra)
+          compile(code,'rsi05_embedded','exec')
+          Path('atr01/experiment.py').write_text(code)
+          print('RSI05_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay frozen account engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u atr01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-atr01
+          path: atr01/
