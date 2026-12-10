@@ -1,0 +1,205 @@
+name: H520-GRID10 ten-year frozen-grid re-estimation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-grid10.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        block:
+          - {label: '2025-26', warm: '2024-09-01', begin: '2025-01-01', end: '2026-09-24'}
+          - {label: '2017-18', warm: '2016-09-01', begin: '2017-01-01', end: '2018-12-31'}
+          - {label: '2019-20', warm: '2018-09-01', begin: '2019-01-01', end: '2020-12-31'}
+          - {label: '2021-22', warm: '2020-09-01', begin: '2021-01-01', end: '2022-12-31'}
+          - {label: '2023-24', warm: '2022-09-01', begin: '2023-01-01', end: '2024-12-31'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        env:
+          GRID10_BLOCK: ${{ matrix.block.label }}
+          GRID10_WARM: ${{ matrix.block.warm }}
+          GRID10_BEGIN: ${{ matrix.block.begin }}
+          GRID10_END: ${{ matrix.block.end }}
+        run: |
+          mkdir -p grid10
+          python - "$GRID10_BLOCK" "$GRID10_WARM" "$GRID10_BEGIN" "$GRID10_END" <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('grid10',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('grid10/results.jsonl','w')")
+          import sys
+          label,warm,begin,end=sys.argv[1:]
+          if label!='2025-26':
+              # Historical extension: F60 is full-mainboard, independent of CSI1000 membership.
+              # Keep execution engine unchanged; omit irrelevant survivor-sample and index-membership setup.
+              a=code.index('pool=c.execute(');b=code.index('def get_index(',a)
+              setup=f"""from collections import defaultdict
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '{warm}' AND DATE '{end}' ORDER BY 1").df().iloc[:,0]
+          dates=pd.DatetimeIndex(cal);assert dates.is_unique
+          window=(dates>=pd.Timestamp('{begin}'))
+          extra=c.execute("SELECT DISTINCT baostock_code FROM security_master WHERE list_date<=DATE '{end}' AND (delist_date IS NULL OR delist_date>=DATE '{begin}') AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{{3}}')").fetchall()
+          codes=sorted(r[0] for r in extra)
+          mainboard=np.ones(len(codes),bool);new=np.ones(len(codes),bool);index_members={{}}
+          c.register('requested',pd.DataFrame({{'baostock_code':codes}}))
+          c.execute("CREATE TEMP TABLE scope AS SELECT s.security_id,s.baostock_code,s.list_date,s.delist_date FROM security_master s JOIN requested r USING(baostock_code) WHERE s.list_date<=DATE '{end}' AND (s.delist_date IS NULL OR s.delist_date>=DATE '{warm}')")
+          assert c.execute('SELECT count(DISTINCT baostock_code) FROM scope').fetchone()[0]==len(codes)
+          """
+              code=code[:a]+setup+code[b:]
+              code=code.replace("2024-09-01",warm).replace("2026-09-24",end).replace("2025-01-01",begin).replace("20240901",warm.replace('-','')).replace("20260924",end.replace('-',''))
+              code=code.replace("split=int(np.flatnonzero(dates>=pd.Timestamp('2026-01-01'))[0])","split=last")
+              for old,new in [('assert len(sel)==648','assert len(sel)>=0'),('assert len(select(q,False,fullcore))==2651','assert len(select(q,False,fullcore))>0'),('assert len(select(q,False,ordinaryfull))==5838','assert len(select(q,False,ordinaryfull))>0'),('assert len(es)==2651 and','assert len(es)>0 and')]:
+                  assert old in code;code=code.replace(old,new)
+          # Stop before RD36; existing RD32 alternatives remain defined but unused.
+          extra=r'''
+          import os,itertools
+          label=os.environ['GRID10_BLOCK']
+          emit('GRID10_PROTOCOL',{'period':label,'scope':'2017-2026 five historical two-year reset blocks, same parameter grid every block. All historical data reused or potentially seen; no independent holdout. 2026 ends Sep24. No parameter promotion','grid_selection':'4 turnover thresholds [2,3,4,5] x 3 g5 ceilings [2,3,5] x 3 5/20 volume ratios [.8,1,1.2] x 3 average amount thresholds [0,2,5] CNY100m x 3 candidate pools [B02,HT,F60] x2 ranks [ATR,TURN]. Fixed no market gate, horizon5, STOP8. All require frozen MA5<MA20, g5>0, close>MA5, nonST mainboard; 20 session cooldown before pool gates. MA5 upward redundant with g5>0.','grid_execution':'frozen parent (turn4,g5<3,vr>=.8,amount>=0), 3 pools x2 ranks x4 gates (NONE,IDX,BREADTH,BOTH) x4 horizons (3,5,10,20) x3 exits (TIME,STOP8,STOP12), union with selection grid, duplicate configs removed. This staged grid is not Cartesian across every selection and execution parameter. Cost50bps per side primary, original F60 20bps sensitivity only; all 20k fixed nominal 1 seat. Keep actual historical engine, next open and blocked handling.','inference':'report all configs, per-block results and five-block robustness; 2017-20 choose using mean cumulative return minus mean absolute MDD, at least 20 closed trades each training block; test 2021-22, expanding train to test 2023-24 and 2025-26. All choices defined before new results, retrospective only. No stitching of reset account returns into actual ten-year NAV. No independent statistical significance from grid maxima. No tuning based on later blocks.'})
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          assert (len(B),len(Fids))==expected[label]
+          # Existing rank implementation: high-turnover half and F60's low ROOM60 half.
+          conditional['GRID_HT_ATR']=('H',None,'HIGH_ATR')
+          conditional['GRID_HT_TURN']=('H',None,'turn')
+          conditional['GRID_F_TURN']=('H',None,'turn');audit_rules['GRID_F_TURN']=f60
+          ranks={('B02','ATR'):'HIGH_ATR',('B02','TURN'):'turn',('HT','ATR'):'GRID_HT_ATR',('HT','TURN'):'GRID_HT_TURN',('F60','ATR'):F,('F60','TURN'):'GRID_F_TURN'}
+          mk=pd.concat(market_rows,ignore_index=True).groupby('k')[['n','n20','above20']].sum().reindex(np.arange(len(dates)))
+          valid=(mk.n20>=100)&(mk.n20/mk.n>=.9)
+          breadth=(mk.above20/mk.n20).where(valid).to_numpy(float)
+          ic=idx.close.to_numpy(float);ma30=rolling(ic,30)
+          ixok=np.isfinite(ma30)&(ic>ma30);br_ok=np.isfinite(breadth)&(breadth>=.5)
+          gates={'NONE':None,'IDX':ixok,'BREADTH':br_ok,'BOTH':ixok&br_ok}
+          def replay(cfg,bps=50):
+              global initial,cost_floor,budget_policy,fixed_notional
+              t,g,v,a,pool,rank,gate,horizon,rule=cfg
+              params=(t,a,'avg5_20',v,g,100000)
+              initial=20000.;cost_floor=bps/10000;fixed_notional=True;budget_policy=lambda k,eq,cap:cap
+              try:return run('520',params,'GRID10',gg,1,rule,ranks[(pool,rank)],5.,True,True,first,last,0,True,'original',False,False,gates[gate],1,None,None,horizon,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None;fixed_notional=False
+          baseline=(4,3,.8,0,'F60','ATR','NONE',5,'STOP8')
+          base=replay(baseline)
+          prev={'2017-18':-.7223885973744761,'2019-20':.41777999999999915,'2021-22':-.24959169774399903,'2023-24':-.14559724999999857,'2025-26':1.5232678550344922}
+          assert abs(base['return']-prev[label])<1e-10
+          if label=='2025-26':assert base['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+          emit('GRID10_PARITY',{'period':label,'return':base['return'],'hash':base['ledger_hash'],'B02':len(B),'F60':len(Fids)})
+          # Sanity check the direct B02 arm has precisely the original cooled parent.
+          sel=original_select((4,0,'avg5_20',.8,3,100000),False,gg&(I>=first)&(I<last))
+          assert np.array_equal(sel,B)
+          select_grid={(t,g,v,a,p,r,'NONE',5,'STOP8') for t,g,v,a,p,r in itertools.product((2,3,4,5),(2,3,5),(.8,1.,1.2),(0,2,5),('B02','HT','F60'),('ATR','TURN'))}
+          exec_grid={(4,3,.8,0,p,r,m,h,x) for p,r,m,h,x in itertools.product(('B02','HT','F60'),('ATR','TURN'),('NONE','IDX','BREADTH','BOTH'),(3,5,10,20),('TIME20','STOP8','STOP12'))}
+          configs=sorted(select_grid|exec_grid)
+          assert len(select_grid)==648 and len(exec_grid)==288 and len(configs)==930
+          fields=['turn','g5max','vr','amount100m','pool','rank','gate','horizon','rule']
+          def compact(cfg,z,bps):
+              return {'period':label,'id':'|'.join(map(str,cfg)),**dict(zip(fields,cfg)),'bps':bps,'selection_grid':cfg in select_grid,'execution_grid':cfg in exec_grid,'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'sells':z['sells'],'buys':z['buys'],'exposure':z['avg_exposure'],'win':z['trade_win'],'payoff':z['trade_payoff'],'without_top2':z['without_top_two_pnl_return'],'stress_return':z['stress_return'],'index_proxy':z['lagged_exposure_index_return'],'fees':z['fees'],'hash':z['ledger_hash']}
+          rows=[]
+          for j,cfg in enumerate(configs):
+              z=base if cfg==baseline else replay(cfg)
+              rows.append(compact(cfg,z,50))
+              if (j+1)%100==0:
+                  pd.DataFrame(rows).to_csv(f'grid10/{label}_partial.csv',index=False)
+                  emit('GRID10_PROGRESS',{'period':label,'finished':j+1,'total':len(configs)})
+          rows.append(compact(baseline,replay(baseline,20),20))
+          df=pd.DataFrame(rows);assert len(df)==931 and not df.duplicated(['id','bps']).any()
+          df.to_csv(f'grid10/{label}_accounts.csv',index=False)
+          emit('GRID10_COMPLETE',{'period':label,'accounts':len(df),'selection':len(select_grid),'execution':len(exec_grid),'unique_primary':len(configs),'status':'historical grid only'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'grid10','exec')
+          Path('grid10/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run selection and execution grids
+        env:
+          GRID10_BLOCK: ${{ matrix.block.label }}
+        run: python -u grid10/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-grid10-${{ matrix.block.label }}
+          path: grid10/
+  aggregate:
+    needs: mechanism
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-grid10-*
+          path: inputs
+      - name: Aggregate all historical blocks and chronological selection
+        run: |
+          mkdir -p summary
+          python -m pip install --disable-pip-version-check pandas numpy
+          python - <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          periods=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          paths=list(Path('inputs').rglob('*_accounts.csv'))
+          assert len(paths)==5,paths
+          a=pd.concat([pd.read_csv(x) for x in paths],ignore_index=True)
+          assert len(a)==4655 and not a.duplicated(['period','id','bps']).any()
+          assert set(a.period)==set(periods)
+          d=a[a.bps==50].copy();assert len(d)==4650 and (d.groupby('id').period.nunique()==5).all()
+          a.to_csv('summary/all_accounts.csv',index=False)
+          base='4|3|0.8|0|F60|ATR|NONE|5|STOP8'
+          assert base in set(d.id)
+          def summarize(x):
+              r=x.groupby('id',sort=True).agg(mean_return=('return','mean'),median_return=('return','median'),worst_return=('return','min'),mean_mdd=('mdd','mean'),worst_mdd=('mdd','min'),mean_cagr=('cagr','mean'),positive_blocks=('return',lambda y:int((y>0).sum())),min_closed=('sells','min'),mean_exposure=('exposure','mean'),mean_without_top2=('without_top2','mean'),worst_without_top2=('without_top2','min')).reset_index()
+              r['score']=r.mean_return+r.mean_mdd
+              r['eligible']=r.min_closed>=20
+              return r.sort_values(['eligible','score','worst_return','id'],ascending=[False,False,False,True])
+          def emit(tag,obj):
+              print(tag,json.dumps(obj,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o)),flush=True)
+          agg=summarize(d)
+          agg.to_csv('summary/grid_robustness.csv',index=False)
+          emit('GRID10_ROBUST_TOP',{'scope':'all historical blocks, descriptive only','rows':agg[agg.eligible].head(20).to_dict('records')})
+          emit('GRID10_BASELINE',{'rows':agg[agg.id==base].to_dict('records')})
+          for family,flag in [('SELECTION','selection_grid'),('EXECUTION','execution_grid')]:
+              q=d[d[flag]==True]
+              tab=summarize(q);emit('GRID10_FAMILY_TOP',{'family':family,'rows':tab[tab.eligible].head(10).to_dict('records')})
+          walk=[]
+          for i in range(2,5):
+              train=periods[:i];test=periods[i]
+              for family,flag in [('UNION',None),('SELECTION','selection_grid'),('EXECUTION','execution_grid')]:
+                  q=d if flag is None else d[d[flag]==True]
+                  ranking=summarize(q[q.period.isin(train)])
+                  eligible=ranking[ranking.eligible]
+                  assert len(eligible)>0,(family,train)
+                  best=eligible.iloc[0]
+                  z=q[(q.period==test)&(q.id==best.id)].iloc[0]
+                  b=d[(d.period==test)&(d.id==base)].iloc[0]
+                  row={'family':family,'train':train,'test':test,'chosen':best.id,'train_score':float(best.score),'train_worst':float(best.worst_return),'test_return':float(z['return']),'test_mdd':float(z.mdd),'test_closed':int(z.sells),'test_without_top2':float(z.without_top2),'base_return':float(b['return']),'base_mdd':float(b.mdd),'delta':float(z['return']-b['return'])}
+                  walk.append(row);emit('GRID10_WALK_FORWARD',row)
+          pd.DataFrame(walk).to_csv('summary/walk_forward.csv',index=False)
+          emit('GRID10_AGG_COMPLETE',{'accounts':len(a),'primary_configs':len(agg),'eligible_all_blocks':int(agg.eligible.sum()),'walk_forward_cases':len(walk),'status':'retrospective validation only; no strategy promotion'})
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h520-grid10-summary
+          path: summary/
