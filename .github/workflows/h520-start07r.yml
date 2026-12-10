@@ -1,0 +1,123 @@
+name: H520-START07R anchor specificity regression repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-start07r.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start07
+          run-id: 48573703493
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start06
+          run-id: 48572855089
+          github-token: ${{ github.token }}
+          path: reference
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Reuse verified anchor events and repair column access
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p start07r
+          cat > start07r/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):
+              a=np.asarray(v,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('START07_PROTOCOL',{'scope':'test whether the 21..40-day U-turnover effect is specific to a close-limit hit or shared by large upward shocks. Frozen raw B02 signal eligibility, no cooldown in primary, same snapshot, same costs. Reference exact START06 raw rows; new comparator uses latest prior close gain >=7% or rounded close-limit hit in preceding60 sessions, whichever latest; anchor must be 15..60 days old, no later large close gain before signal. Distinguish LIMIT vs LARGE_NONLIMIT by original hit definition. Neither compare overlapping anchor types within an event nor pick windows from returns. Ordinary large close gain is not necessarily a candlestick body.','primary':'two triple-interaction contrasts (LIMIT minus NONLIMIT in U x 21..40 interaction), net and industry log excess, Bonferroni2, same-date centered OLS on mixed anchor dates with U/DOWN represented and complete outcomes on feature-eligible cohort. Include all lower-order terms, age, log ATR/turn/amount, room60, prior15, g5, log anchor turnover, anchor raw close gain, count of large moves prior60. Need >=100 dates and >=20 dates each of eight cells; condition guard. 5000 circular60-session full calendar bootstrap. Distinct anchor cohorts and imperfect overlap of gain sizes: association only, not causal effect of limit status.','secondary':'each anchor separately, age-bin profiles, leave-one-block-out and periods, original cooled signals descriptive, anchor return ranges and coverage. Full history explored; no promotion.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0]);assert A.anchor.value_counts().to_dict()=={'REFERENCE':6442,'LIMIT':4560,'LARGE_NONLIMIT':2165}
+          assert not A.duplicated(['date','code','anchor']).any()
+          p=list(Path('reference').rglob('events.csv.gz'));assert len(p)==1
+          ref=pd.read_csv(p[0]);C=A[A.anchor=='REFERENCE'];assert len(ref)==len(C)==6442
+          q=C.merge(ref,on=['date','code'],validate='one_to_one',suffixes=('_new','_old'));assert len(q)==6442
+          for col in ('cooled','age','limit60','compression','recovery','turn20','atr','room60','amount20','prior15','g5','net','iexc'):
+              assert np.allclose(q[col+'_new'],q[col+'_old'],atol=1e-10,rtol=0,equal_nan=True),col
+          assert (q.shape_new==q.shape_old).all() and (q.status_new==q.status_old).all()
+          emit('START07R_PARITY',{'reference_events':len(q),'limit':4560,'nonlimit':2165,'status':'cached data exact START06 parity, unchanged sample'})
+          A=A[A.anchor!='REFERENCE'].copy();assert not A.duplicated(['date','code']).any()
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364
+          block_names=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in block_names if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          for anchor,g in A.groupby('anchor'):
+              emit('START07_COVERAGE',{'anchor':anchor,'events':len(g),'dates':int(g.date.nunique()),'return_min':float(g.anchor_return.min()),'return_median':float(g.anchor_return.median()),'return_max':float(g.anchor_return.max()),'known_net':int(g.net.notna().sum()),'prior_limit_count_mean':mean(g.limit60)})
+              for lo,hi in [(15,20),(21,25),(26,30),(31,35),(36,40),(41,45),(46,50),(51,55),(56,60)]:
+                  w=g[g.age.between(lo,hi)]
+                  def cell(h):
+                      z=h.groupby('date').net.agg(['size','count','mean'])
+                      return {'events':len(h),'days':int((z['size']==z['count']).sum()),'net':mean(z.loc[z['size']==z['count'],'mean'])}
+                  emit('START07_AGE',{'anchor':anchor,'lo':lo,'hi':hi,'U':cell(w[w['shape']=='U']),'DOWN':cell(w[w['shape']=='DOWN'])})
+          A=A[A['shape'].isin(['U','DOWN'])].copy()
+          A['U']=(A['shape']=='U').astype(float);A['W']=A.age.between(21,40).astype(float);A['T']=(A.anchor=='LIMIT').astype(float)
+          A['UW']=A.U*A.W;A['UT']=A.U*A['T'];A['WT']=A.W*A['T'];A['UWT']=A.U*A.W*A['T']
+          for col in ('atr','turn20','amount20','anchor_turn'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          main=['U','W','T','UW','UT','WT','UWT'];controls=['age','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','ln_anchor_turn','anchor_return','large60']
+          cov=main+controls
+          A=A[np.isfinite(A[cov].to_numpy(float)).all(axis=1)].copy()
+          mu=A[controls].mean();sd=A[controls].std(ddof=0).replace(0,1)
+          K=len(cov)
+          def design(p,y):
+              G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int);cell=np.zeros((N,8),bool)
+              for date,g in p.groupby('date'):
+                  if g['T'].nunique()!=2 or g.U.nunique()!=2 or not np.isfinite(g[y]).all():continue
+                  X=np.column_stack((g[main].to_numpy(float),((g[controls]-mu)/sd).to_numpy(float)))
+                  X=X-X.mean(axis=0);v=g[y].to_numpy(float);v=v-v.mean();j=ix[date]
+                  G[j]=X.T@X/len(g);H[j]=X.T@v/len(g);cnt[j]=len(g)
+                  for u in (0,1):
+                      for w in (0,1):
+                          for t in (0,1):cell[j,4*u+2*w+t]=bool(((g.U==u)&(g.W==w)&(g['T']==t)).any())
+              return G,H,cnt,cell
+          def fit(des,w,minimum=100):
+              G,H,cnt,cell=des;active=(cnt>0)&(w>0)
+              if active.sum()<minimum or np.any(cell[active].sum(axis=0)<max(5,minimum//5)):return None
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=K or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          rng=np.random.default_rng(520716)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          result=[]
+          for mode,p in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              for y in ('net','iexc'):
+                  des=design(p,y);v=fit(des,np.ones(N));bs=[]
+                  if mode=='RAW' and v is not None:
+                      for w in draws:
+                          z=fit(des,w)
+                          if z is not None:bs.append(float(z[6]))
+                  periods={};loo={}
+                  for b in block_names:
+                      w=(block_id==b).astype(float);z=fit(des,w,20);periods[b]=float(z[6]) if z is not None else None
+                      z=fit(des,1-w);loo[b]=float(z[6]) if z is not None else None
+                  row={'mode':mode,'endpoint':y,'days':int((des[2]>0).sum()),'events':int(des[2].sum()),'cell_days':des[3].sum(axis=0).tolist(),'nonlimit_window_effect':float(v[3]) if v is not None else None,'limit_window_effect':float(v[3]+v[6]) if v is not None else None,'difference':float(v[6]) if v is not None else None,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/2,1-.025/2]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo}
+                  result.append(row);emit('START07_PRIMARY' if mode=='RAW' else 'START07_SECONDARY',row)
+          pd.json_normalize(result).to_csv('start07r/effects.csv',index=False)
+          emit('START07_COMPLETE',{'shape_events':len(A),'primary_tests':2,'status':'historical anchor specificity diagnostic; no promotion'})
+
+
+          PY
+          python -m py_compile start07r/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u start07r/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-start07r
+          path: start07r/
