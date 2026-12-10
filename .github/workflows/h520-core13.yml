@@ -1,0 +1,167 @@
+name: H520-CORE13 historical account attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-core13.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        block:
+          - {label: '2025-26', warm: '2024-09-01', begin: '2025-01-01', end: '2026-09-24'}
+          - {label: '2017-18', warm: '2016-09-01', begin: '2017-01-01', end: '2018-12-31'}
+          - {label: '2019-20', warm: '2018-09-01', begin: '2019-01-01', end: '2020-12-31'}
+          - {label: '2021-22', warm: '2020-09-01', begin: '2021-01-01', end: '2022-12-31'}
+          - {label: '2023-24', warm: '2022-09-01', begin: '2023-01-01', end: '2024-12-31'}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        env:
+          CORE13_BLOCK: ${{ matrix.block.label }}
+          CORE13_WARM: ${{ matrix.block.warm }}
+          CORE13_BEGIN: ${{ matrix.block.begin }}
+          CORE13_END: ${{ matrix.block.end }}
+        run: |
+          mkdir -p core13
+          python - "$CORE13_BLOCK" "$CORE13_WARM" "$CORE13_BEGIN" "$CORE13_END" <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('core13',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('core13/results.jsonl','w')")
+          import sys
+          label,warm,begin,end=sys.argv[1:]
+          if label!='2025-26':
+              # Historical extension: F60 is full-mainboard, independent of CSI1000 membership.
+              # Keep execution engine unchanged; omit irrelevant survivor-sample and index-membership setup.
+              a=code.index('pool=c.execute(');b=code.index('def get_index(',a)
+              setup=f"""from collections import defaultdict
+          cal=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '{warm}' AND DATE '{end}' ORDER BY 1").df().iloc[:,0]
+          dates=pd.DatetimeIndex(cal);assert dates.is_unique
+          window=(dates>=pd.Timestamp('{begin}'))
+          extra=c.execute("SELECT DISTINCT baostock_code FROM security_master WHERE list_date<=DATE '{end}' AND (delist_date IS NULL OR delist_date>=DATE '{begin}') AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{{3}}')").fetchall()
+          codes=sorted(r[0] for r in extra)
+          mainboard=np.ones(len(codes),bool);new=np.ones(len(codes),bool);index_members={{}}
+          c.register('requested',pd.DataFrame({{'baostock_code':codes}}))
+          c.execute("CREATE TEMP TABLE scope AS SELECT s.security_id,s.baostock_code,s.list_date,s.delist_date FROM security_master s JOIN requested r USING(baostock_code) WHERE s.list_date<=DATE '{end}' AND (s.delist_date IS NULL OR s.delist_date>=DATE '{warm}')")
+          assert c.execute('SELECT count(DISTINCT baostock_code) FROM scope').fetchone()[0]==len(codes)
+          """
+              code=code[:a]+setup+code[b:]
+              code=code.replace("2024-09-01",warm).replace("2026-09-24",end).replace("2025-01-01",begin).replace("20240901",warm.replace('-','')).replace("20260924",end.replace('-',''))
+              code=code.replace("split=int(np.flatnonzero(dates>=pd.Timestamp('2026-01-01'))[0])","split=last")
+              for old,new in [('assert len(sel)==648','assert len(sel)>=0'),('assert len(select(q,False,fullcore))==2651','assert len(select(q,False,fullcore))>0'),('assert len(select(q,False,ordinaryfull))==5838','assert len(select(q,False,ordinaryfull))>0'),('assert len(es)==2651 and','assert len(es)>0 and')]:
+                  assert old in code;code=code.replace(old,new)
+          # Stop before RD36; existing RD32 alternatives remain defined but unused.
+          extra=r'''
+          import os
+          label=os.environ['CORE13_BLOCK']
+          emit('CORE13_PROTOCOL',{'period':label,'scope':'independent two-year reset accounts; not a stitched or uninterrupted ten-year equity curve; 2017-2024 retrospective, potentially previously seen','rules':'frozen F60, 1 seat, fixed nominal CNY20k, original next-open reserve, STOP8 or time-only signal+5; same engine as exact 2025-26 baseline. No rotation or same-open sale funding. Rank ATR or 100 predeclared random scores within F60. Primary 50bps each side; 20bps sensitivity 30 random seeds and ATR. Two-seat STOP8 sensitivity fixed total20k, 30 random seeds and ATR. Fee floor and current fee schedule proxy kept constant across history, not exact historical charges. End marks not forced liquidation. No new rules','attribution':'paired seed comparisons for stop and rank; capital path endogenous, not causal. Ex-post remove top two stocks and cap winners 10/15/20% with original holdings fixed, not executable. Compare actual fills vs missed candidates, same endpoint proxy. Exposure index is approximate. No promotion.'})
+          origin=defaultdict(list)
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          for e in B:origin[int(I[e])].append(int(e))
+          Fids=np.asarray([e for ids in origin.values() for e in conditional_pool(ids,F)],int)
+          expected={'2017-18':(1468,187),'2019-20':(1577,291),'2021-22':(1619,287),'2023-24':(1550,286),'2025-26':(2651,573)}
+          actual=(len(B),len(Fids))
+          emit('CORE13_POOL',{'period':label,'actual':actual,'expected':expected[label],'dates':len(set(I[Fids])),'note':'CORE12 event-engine counts; discrepancy must be resolved before inference'})
+          assert actual==expected[label],(label,actual,expected[label])
+          def replay(rank,rule,bps,seed,slots=1,track=False):
+              global initial,cost_floor,budget_policy,fixed_notional
+              initial=20000.;cost_floor=bps/10000;fixed_notional=True
+              budget_policy=(lambda k,eq,cap:cap) if slots==1 else None
+              if rank==R:rank_scores['RANDOM_SCORE']=np.random.default_rng(520031+seed).random(len(A))
+              try:return run('520',q,'CORE13',gg,slots,rule,rank,5.,True,True,first,last,0,True,'original',False,False,None,slots,None,None,5,False,track)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None;fixed_notional=False
+          base=replay(F,'STOP8',50,0,track=True)
+          if label=='2025-26':
+              assert base['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(base['trades'])==76
+              emit('CORE13_BASE_PARITY',{'hash':base['ledger_hash'],'return':base['return'],'closed':len(base['trades'])})
+          def compact(z):
+              tr=z['trades'];rr=np.asarray([t['ret'] for t in tr],float);pp=np.asarray([t['pnl'] for t in tr],float)
+              pos=float(pp[pp>0].sum())
+              return {'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'mean_trade':float(rr.mean()) if len(rr) else None,'win':z['trade_win'],'tail10':int((rr>=.1).sum()),'loss8':int((rr<=-.08).sum()),'without_top2':z['without_top_two_pnl_return'],'index_proxy':z['lagged_exposure_index_return'],'fees':z['fees'],'terminal_mark':z['open_mark'],'stress_return':z['stress_return'],'blocked_stress':z['blocked_only_stress_return'],'hash':z['ledger_hash'],'cap10':float(z['return']-sum(t['pnl']*(1-.10/t['ret']) for t in tr if t['ret']>.10)/20000),'positive_tail_share':float(pp[rr>=.1].sum()/pos) if pos else None}
+          def dist(v):
+              x=np.asarray(v,float);x=x[np.isfinite(x)]
+              return {'n':len(x),'mean':float(x.mean()),'q05':float(np.quantile(x,.05)),'median':float(np.median(x)),'q95':float(np.quantile(x,.95))} if len(x) else None
+          emit('CORE13_BASE',{'period':label,**compact(base),'annual':base['annual'],'reasons':dict(Counter(t['reason'] for t in base['trades'])),'terminal':base['terminal']})
+          decisions=dict(base['decisions']);assert set(Fids)<=set(decisions)
+          rows=[]
+          for e in Fids:
+              status,net=panel_value(int(e),50,last)
+              rows.append({'e':int(e),'date':str(dates[int(I[e])].date()),'code':codes[int(S[e])],'decision':decisions[int(e)],'status':status,'net':net})
+          d=pd.DataFrame(rows);d.to_csv(f'core13/{label}_decisions.csv',index=False)
+          for name,g in d.groupby('decision'):
+              v=g.net.dropna()
+              emit('CORE13_DECISION',{'period':label,'decision':name,'n':len(g),'valid':len(v),'net':float(v.mean()) if len(v) else None,'tail10':float((v>=.1).mean()) if len(v) else None,'loss8':float((v<=-.08).mean()) if len(v) else None})
+          ordermap={(codes[int(S[e])],int(I[e])+1):int(e) for e in Fids if decisions[int(e)]=='filled'}
+          tr=[]
+          for x in base['trades']:
+              e=ordermap[(x['code'],x['entry'])];status,net=panel_value(e,50,last)
+              tr.append({**x,'e':e,'time5_status':status,'time5_proxy':net,'actual_minus_proxy':x['ret']-net if net is not None else None})
+          tr=pd.DataFrame(tr);tr.to_csv(f'core13/{label}_trades.csv',index=False)
+          if len(tr):
+              for name,g in tr.groupby('reason'):
+                  v=g.dropna(subset=['time5_proxy'])
+                  emit('CORE13_EXIT',{'period':label,'reason':name,'n':len(g),'paired':len(v),'pnl':float(g.pnl.sum()),'actual_ret':float(g.ret.mean()),'proxy':float(v.time5_proxy.mean()) if len(v) else None,'delta':float(v.actual_minus_proxy.mean()) if len(v) else None})
+          for h in (.10,.15,.20):
+              trades=base['trades'];pp=sum(t['pnl'] for t in trades if t['pnl']>0)
+              hit=[t for t in trades if t['ret']>=h]
+              emit('CORE13_TAIL',{'period':label,'threshold':h,'hits':len(hit),'share_positive':sum(t['pnl'] for t in hit)/pp if pp else None,'capped_return':base['return']-sum(t['pnl']*(1-h/t['ret']) for t in trades if t['ret']>h)/20000})
+          pd.DataFrame({'date':[str(dates[k].date()) for k in range(first,last+1)],'nav':base['nav'][1:],'exposure':base['daily_exposures']}).to_csv(f'core13/{label}_nav.csv',index=False)
+          rows=[];lookup={}
+          for slots,bps,rule,nseed in [(1,50,'STOP8',100),(1,50,'TIME20',100),(1,20,'STOP8',30),(1,20,'TIME20',30),(2,50,'STOP8',30)]:
+              for rank,seeds in [(F,[0]),(R,range(nseed))]:
+                  for seed in seeds:
+                      z=base if (slots,bps,rule,rank)==(1,50,'STOP8',F) else replay(rank,rule,bps,seed,slots)
+                      v={'period':label,'slots':slots,'bps':bps,'rule':rule,'rank':rank,'seed':seed,**compact(z)}
+                      rows.append(v);lookup[(slots,bps,rule,rank,seed)]=v
+          df=pd.DataFrame(rows);df.to_csv(f'core13/{label}_accounts.csv',index=False)
+          for key,g in df.groupby(['slots','bps','rule']):
+              a=g[g['rank']==F].iloc[0];r=g[g['rank']==R]
+              fields=['return','mdd','cagr','sells','exposure','mean_trade','tail10','loss8','without_top2','index_proxy','cap10','stress_return']
+              emit('CORE13_CELL',{'period':label,'slots':int(key[0]),'bps':int(key[1]),'rule':key[2],'ATR':{k:float(a[k]) if pd.notna(a[k]) else None for k in fields},'random':{k:dist(r[k]) for k in fields},'ATR_percentile':float((r['return']<a['return']).mean()),'ATR_minus_random':dist(a['return']-r['return'])})
+          for bps,nseed in [(50,100),(20,30)]:
+              for rank in (F,R):
+                  seeds=[0] if rank==F else range(nseed)
+                  delta=[lookup[(1,bps,'STOP8',rank,i)]['return']-lookup[(1,bps,'TIME20',rank,i)]['return'] for i in seeds]
+                  emit('CORE13_STOP',{'period':label,'bps':bps,'rank':rank,'delta':dist(delta)})
+          for rank in (F,R):
+              seeds=[0] if rank==F else range(30)
+              delta=[lookup[(2,50,'STOP8',rank,i)]['return']-lookup[(1,50,'STOP8',rank,i)]['return'] for i in seeds]
+              emit('CORE13_CAPACITY',{'period':label,'rank':rank,'delta':dist(delta)})
+          emit('CORE13_COMPLETE',{'period':label,'accounts':len(df),'status':'historical reset only; no promotion'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'core13','exec')
+          Path('core13/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run factorial account and path attribution
+        env:
+          CORE13_BLOCK: ${{ matrix.block.label }}
+        run: python -u core13/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-core13-${{ matrix.block.label }}
+          path: core13/
