@@ -1,0 +1,137 @@
+name: H520-XS02 chronological cross-sectional ranking
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-xs02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ranking:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Chronological frozen cross-sectional rank models
+        run: |
+          python -m pip install --disable-pip-version-check pandas numpy
+          mkdir -p xs02
+          cat > xs02/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(v):return float(v.mean()) if len(v) else None
+          emit('XS02_PROTOCOL',{'scope':'historical chronological replay on frozen CORE12 B02/F60 signals, no new signal/threshold, no market regime, no account replay. All history previously researched; not pristine OOS.','models':'BASE3 = rank turn20,-room60,atr; EXT9 adds gap,convergence,prior15,vr,limit60,amount20. These are previously defined observable fields; no new feature search. Each rank computed on entire signal-date B02 pool before forward endpoints. Average-tie rank centered within date, all nine fields finite for all candidates or date excluded in both models. Fixed ridge lambda=.01 on equal-date weighted within-date centered net return, no hyperparameter tuning. Models refit only at start of each two-year test block; training only earlier blocks ending >=60 trading sessions before first test session. Min100 complete training dates; insufficient training skip.','test':'2019-20,2021-22,2023-24,2025-26 chronological test blocks. Select single top score of each model or ATR (ties turn20,amount20 descending then code ascending) from same B02 cohort; uniform mean comparator exact expectation, not realized account. Evaluate selection only after fixing ranks. Primary six paired tests: EXT9 vs ATR, EXT9 vs BASE3, EXT9 vs uniform, net and industry log excess. All endpoints complete on full comparison cohort for primary; report attrition and absolute performance. F60 restricted same models secondary, >=2 members. 5000 circular60-session full calendar bootstrap, Bonferroni6, equal date. Also report per-block effects and leave-block-out sensitivity, no rule promotion.'})
+          paths=list(Path('input').rglob('events.csv'));assert len(paths)==1
+          e=pd.read_csv(paths[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60'].copy()
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          expected=dict(zip(blocks,[(1468,187),(1577,291),(1619,287),(1550,286),(2651,573)]))
+          for b,(n,m) in expected.items():assert (int((B.block==b).sum()),int((F.block==b).sum()))==(n,m)
+          assert not B.duplicated(['date','code']).any()
+          B=B.merge(F[['block','date','code']].assign(f60check=1),on=['block','date','code'],how='left',validate='one_to_one',sort=False)
+          assert np.array_equal(B['flag'].astype(int).to_numpy(),B.f60check.fillna(0).astype(int).to_numpy())
+          assert len(B)==8865 and B['flag'].sum()==1624
+          pp=list(Path('calendar').rglob('market_states.csv'));assert len(pp)==1
+          cal=pd.read_csv(pp[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(B.date)<=set(ix)
+          B['room_pref']=-B.room60
+          raw=['turn20','room_pref','atr','gap','convergence','prior15','vr','limit60','amount20']
+          assert set(raw+['net','iexc'])<=set(B.columns)
+          rank=['r_'+n for n in raw]
+          B[rank]=np.nan
+          group={}
+          G=np.zeros((N,9,9));H=np.zeros((N,9));train=np.zeros(N,bool)
+          cov=[]
+          for date,g in B.groupby('date',sort=True):
+              j=ix[date]
+              ok=len(g)>=2 and np.isfinite(g[raw].to_numpy(float)).all()
+              netok=bool(np.isfinite(g.net).all())
+              cov.append({'date':date,'block':g.block.iloc[0],'n':len(g),'feature_ok':bool(ok),'net_complete':netok})
+              if not ok:continue
+              X=(g[raw].rank(method='average').to_numpy(float)-1)/(len(g)-1)-.5
+              assert np.allclose(X.mean(axis=0),0)
+              B.loc[g.index,rank]=X
+              group[date]=g.index.to_numpy()
+              if netok:
+                  y=g.net.to_numpy(float);y=y-y.mean()
+                  G[j]=X.T@X/len(g);H[j]=X.T@y/len(g);train[j]=True
+          coverage=pd.DataFrame(cov);coverage.to_csv('xs02/coverage.csv',index=False)
+          emit('XS02_QA',{'B02':len(B),'F60':int(B['flag'].sum()),'feature_complete_days':len(group),'training_eligible_days':int(train.sum()),'excluded_days':int((~coverage.feature_ok).sum())})
+          def fit(mask,d):
+              n=int(mask.sum())
+              gram=G[mask,:d,:d].sum(axis=0)/n
+              rhs=H[mask,:d].sum(axis=0)/n
+              return np.linalg.solve(gram+.01*np.eye(d),rhs)
+          rows=[];picks=[];weights=[]
+          def ordered(g,score):
+              return g.sort_values([score,'turn20','amount20','code'],ascending=[False,False,False,True],kind='mergesort').iloc[0]
+          for block in blocks[1:]:
+              first=next(i for i,t in enumerate(dates) if t[:4]==block[:4])
+              cutoff=first-60
+              mask=train&(np.arange(N)<cutoff)
+              n=int(mask.sum())
+              if n<100:
+                  emit('XS02_TRAIN_SKIP',{'block':block,'train_days':n,'cutoff':dates[cutoff]});continue
+              b3=fit(mask,3);b9=fit(mask,9)
+              for model,beta in [('BASE3',b3),('EXT9',b9)]:
+                  row={'block':block,'model':model,'train_days':n,'train_last':dates[int(np.flatnonzero(mask)[-1])],'test_first':dates[first],'weights':dict(zip(raw[:len(beta)],beta.tolist()))}
+                  weights.append(row);emit('XS02_WEIGHTS',row)
+              for date,ids in group.items():
+                  g=B.loc[ids].copy()
+                  if g.block.iloc[0]!=block:continue
+                  g['BASE3']=g[rank[:3]].to_numpy(float)@b3;g['EXT9']=g[rank].to_numpy(float)@b9
+                  for label,w in [('B02',g),('F60',g[g['flag']==1])]:
+                      if len(w)<2:continue
+                      selected={name:ordered(w,col) for name,col in [('BASE3','BASE3'),('EXT9','EXT9'),('ATR','atr')]}
+                      row={'block':block,'date':date,'pool':label,'n':len(w),'ext_atr_same':bool(selected['EXT9'].code==selected['ATR'].code),'ext_base_same':bool(selected['EXT9'].code==selected['BASE3'].code)}
+                      # Each selection is fixed before checking any forward endpoint; no re-ranking missing outcomes.
+                      for name,p in selected.items():
+                          picks.append({'block':block,'date':date,'pool':label,'model':name,'code':p.code,'net':p.net,'iexc':p.iexc})
+                      for endpoint in ('net','iexc'):
+                          complete=bool(np.isfinite(w[endpoint]).all());row[endpoint+'_complete']=complete
+                          for name,p in selected.items():row[name+'_'+endpoint]=float(p[endpoint]) if complete else np.nan
+                          row['UNIFORM_'+endpoint]=float(w[endpoint].mean()) if complete else np.nan
+                          for other in ('ATR','BASE3','UNIFORM'):
+                              row['EXT9_vs_'+other+'_'+endpoint]=row['EXT9_'+endpoint]-row[other+'_'+endpoint]
+                      rows.append(row)
+          pd.DataFrame(weights).to_csv('xs02/weights.csv',index=False)
+          pd.DataFrame(picks).to_csv('xs02/picks.csv',index=False)
+          d=pd.DataFrame(rows);assert len(d) and not d.duplicated(['pool','date']).any()
+          d.to_csv('xs02/day_returns.csv',index=False)
+          rng=np.random.default_rng(520702);draws=(rng.integers(0,N,size=(5000,int(np.ceil(N/60)),1))+np.arange(60)).reshape(5000,-1)[:,:N]%N
+          for label,g in d.groupby('pool'):
+              for block in ['ALL',*blocks[1:]]:
+                  w=g if block=='ALL' else g[g.block==block]
+                  emit('XS02_PERFORMANCE',{'pool':label,'block':block,'eligible_days':len(w),'net_days':int(w.net_complete.sum()),'iexc_days':int(w.iexc_complete.sum()),'same_as_atr':mean(w.ext_atr_same),'same_as_base':mean(w.ext_base_same),'returns':{n+'_'+y:mean(w[n+'_'+y].dropna()) for n in ('EXT9','BASE3','ATR','UNIFORM') for y in ('net','iexc')}})
+              for other in ('ATR','BASE3','UNIFORM'):
+                  for endpoint in ('net','iexc'):
+                      col='EXT9_vs_'+other+'_'+endpoint;w=g.dropna(subset=[col])
+                      v=np.full(N,np.nan);v[[ix[t] for t in w.date]]=w[col];bs=[]
+                      if label=='B02' and len(w)>=100:
+                          for j in draws:
+                              z=v[j];z=z[np.isfinite(z)]
+                              if len(z)>=100:bs.append(float(z.mean()))
+                      periods={b:{'n':int((w.block==b).sum()),'effect':mean(w.loc[w.block==b,col])} for b in blocks[1:]}
+                      loo={b:mean(w.loc[w.block!=b,col]) for b in blocks[1:]}
+                      emit('XS02_PRIMARY' if label=='B02' else 'XS02_SECONDARY',{'pool':label,'contrast':col,'days':len(w),'effect':mean(w[col]),'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/6,1-.025/6]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo})
+          emit('XS02_COMPLETE',{'prediction_rows':len(d),'B02_days':int((d.pool=='B02').sum()),'F60_days':int((d.pool=='F60').sum()),'trained_blocks':int(len(weights)/2),'primary_tests':6,'status':'historical chronological diagnostic only; no rule promotion'})
+          PY
+          python -m py_compile xs02/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u xs02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-xs02
+          path: xs02/
