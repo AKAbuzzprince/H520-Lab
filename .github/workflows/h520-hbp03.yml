@@ -1,0 +1,110 @@
+name: H520-HBP03 historical breakout independent value
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-hbp03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  breakout:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-hbp02
+          run-id: 48584458562
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-eco01r
+          run-id: 48540268465
+          github-token: ${{ github.token }}
+          path: calendar
+      - name: Test standalone historical breakout on frozen event pool
+        run: |
+          python -m pip install --disable-pip-version-check pandas==3.1.2 numpy==2.5.5
+          mkdir -p hbp03
+          cat > hbp03/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          def mean(x):
+              a=np.asarray(x,float);a=a[np.isfinite(a)]
+              return float(a.mean()) if len(a) else None
+          emit('HBP03_PROTOCOL',{'scope':'historical diagnostic prompted by HBP02 descriptive F60 result. Reuse unchanged HBP02 raw B02 and F60 cohort, clean61, historical sessions21..40, prior20 adjusted intraday high strictly before each historical event. Binary any close breakout vs no breakout. No volume or new threshold gate. HBP02 tested incremental volume confirmation conditional on breakout, not breakout itself.','primary':'binary ANY breakout, net and industry log excess, RAW B02 and F60 separately (4 tests Bonferroni4). Date-centered date-equal OLS on dates with both groups, full endpoint coverage in finite-feature cohort. Controls total positive and negative log return intensity, industry mean, mean relative turnover, event-window volatility, event mean turnover, signal ATR, turn20, amount20, ROOM60, prior15, g5, recent/window/old limit counts and window touch count, independent turnover shape. Min100 dates, rank and condition guard. 5000 circular60-session full calendar bootstrap. Shared previously explored history, no independent validation.','secondary':'continuous breakout distance per pooled SD and cooled binary descriptive, nonlimit breakout sensitivity not possible from cached HBP02 total breakout field alone (nonlimit confirmed is not total nonlimit breakout). Report raw paired means, periods, leave-block-out and remove two largest positive coefficient-influence dates. No parameter tuning or trading strategy.'})
+          p=list(Path('input').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0]);assert len(A)==12558 and not A.duplicated(['date','code']).any()
+          assert int(A.F60.sum())==1624
+          A=A[A.industry_return.notna()].copy()
+          assert len(A)==12245 and int(A.F60.sum())==1593 and int(A.cooled.sum())==8011
+          assert ((A.break_count>0)==(A.breakout>0)).all()
+          A['ANY']=(A.break_count>0).astype(float)
+          assert A.loc[A.F60==1,'ANY'].value_counts().to_dict()=={1.:1038,0.:555}
+          for z in ('U','UP','INVERTED_U'):A['s_'+z]=(A['shape']==z).astype(float)
+          for col in ('atr','turn20','amount20','event_turn'):A['ln_'+col]=np.log(A[col].where(A[col]>0))
+          A['g5_fraction']=A.g5/100
+          controls=['positive','negative','industry_return','mean_turn_ratio','event_vol','ln_event_turn','ln_atr','ln_turn20','ln_amount20','room60','prior15','g5_fraction','recent_limit','window_limit','old_limit','window_touch','s_U','s_UP','s_INVERTED_U']
+          cols=['breakout']+controls
+          A=A[np.isfinite(A[cols].to_numpy(float)).all(axis=1)].copy()
+          mu=A[cols].mean();sd=A[cols].std(ddof=0).replace(0,1)
+          emit('HBP03_QA',{'events':len(A),'F60':int(A.F60.sum()),'cooled':int(A.cooled.sum()),'breakout_sd':float(sd.breakout),'any_count':int(A.ANY.sum())})
+          p=list(Path('calendar').rglob('market_states.csv'));assert len(p)==1
+          cal=pd.read_csv(p[0]);dates=cal.loc[cal.year>=2017,'date'].tolist()
+          N=len(dates);ix={t:i for i,t in enumerate(dates)};assert N==2364 and len(ix)==N and set(A.date)<=set(ix)
+          blocks=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          block_id=np.array([next(b for b in blocks if int(t[:4]) in (int(b[:4]),int(b[:4])+1)) for t in dates])
+          K=1+len(controls)
+          def design(p,y,score):
+              G=np.zeros((N,K,K));H=np.zeros((N,K));cnt=np.zeros(N,int);raw=np.full(N,np.nan)
+              for date,g in p.groupby('date'):
+                  if g.ANY.nunique()!=2 or not np.isfinite(g[y]).all():continue
+                  x=g.ANY.to_numpy(float) if score=='ANY' else ((g.breakout-mu.breakout)/sd.breakout).to_numpy(float)
+                  X=np.column_stack((x,((g[controls]-mu[controls])/sd[controls]).to_numpy(float)))
+                  X=X-X.mean(axis=0);v=g[y].to_numpy(float);v=v-v.mean();j=ix[date]
+                  G[j]=X.T@X/len(g);H[j]=X.T@v/len(g);cnt[j]=len(g)
+                  raw[j]=g.loc[g.ANY==1,y].mean()-g.loc[g.ANY==0,y].mean()
+              return G,H,cnt,raw
+          def fit(des,w,minimum=100):
+              G,H,cnt,raw=des;active=(cnt>0)&(w>0)
+              if active.sum()<minimum:return None
+              gram=np.einsum('i,ijk->jk',w,G);rhs=np.einsum('i,ij->j',w,H)
+              if np.linalg.matrix_rank(gram)!=K or np.linalg.cond(gram)>1e9:return None
+              return np.linalg.solve(gram,rhs)
+          rng=np.random.default_rng(520723)
+          draws=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).reshape(-1)[:N]%N,minlength=N) for _ in range(5000)],float)
+          result=[]
+          for mode,p in [('RAW',A),('F60',A[A.F60==1]),('COOLED',A[A.cooled==1])]:
+              for score in ('ANY','breakout'):
+                  for y in ('net','iexc'):
+                      primary=mode in ('RAW','F60') and score=='ANY'
+                      des=design(p,y,score);G,H,cnt,raw=des;v=fit(des,np.ones(N));bs=[]
+                      if primary and v is not None:
+                          for w in draws:
+                              z=fit(des,w)
+                              if z is not None:bs.append(float(z[0]))
+                      periods={};loo={}
+                      for b in blocks:
+                          w=(block_id==b).astype(float);z=fit(des,w,20);periods[b]=float(z[0]) if z is not None else None
+                          z=fit(des,1-w);loo[b]=float(z[0]) if z is not None else None
+                      stress=None;removed=[]
+                      if v is not None:
+                          influence=np.linalg.solve(G.sum(axis=0),(H-np.einsum('ijk,k->ij',G,v)).T)[0]
+                          eligible=np.flatnonzero((cnt>0)&(influence>0));top=eligible[np.argsort(influence[eligible])[-2:]]
+                          w=np.ones(N);w[top]=0;z=fit(des,w)
+                          stress=float(z[0]) if z is not None else None;removed=[dates[j] for j in top]
+                      row={'mode':mode,'score':score,'endpoint':y,'days':int((cnt>0).sum()),'events':int(cnt.sum()),'raw_any_paired':mean(raw),'effect':float(v[0]) if v is not None else None,'bootstrap_valid':len(bs),'ci_adjusted':np.quantile(bs,[.025/4,1-.025/4]).tolist() if len(bs)>=2500 else None,'periods':periods,'leave_block_out':loo,'remove_top_two_influence':stress,'removed_dates':removed}
+                      result.append(row);emit('HBP03_PRIMARY' if primary else 'HBP03_SECONDARY',row)
+          pd.json_normalize(result).to_csv('hbp03/effects.csv',index=False)
+          emit('HBP03_COMPLETE',{'primary_tests':4,'status':'historical breakout-only diagnostic; no promotion'})
+          PY
+          python -m py_compile hbp03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u hbp03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-hbp03
+          path: hbp03/
