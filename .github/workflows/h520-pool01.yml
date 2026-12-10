@@ -1,0 +1,152 @@
+name: H520-POOL01 candidate pool factorial ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-pool01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Build immutable baseline mechanism study
+        run: |
+          mkdir -p pool01
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap,hashlib
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('pool01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('pool01/results.jsonl','w')")
+          extra=r'''
+          import itertools
+          emit('POOL_PROTOCOL',{'scope':'frozen RD36 engine, 2025-01 to 2026-09 development only; exact F60 parity; eight factorial combinations, no threshold tuning','shape':'on=MA5<MA20 B02; off=raw B02 union ordinary MA5>=MA20 before common 20-session cooldown; all other core conditions including turnover>=4% unchanged','turn':'on=retain daily turnover>=median of current cooled cohort; off=all; not removal of absolute 4% floor','room':'on=ROOM60 finite then strict below median of current retained cohort, require at least two finite candidates; off=all; medians recomputed per arm, interaction reflects gate order and changing cohort','rank':'ATR descending or 100 random fixed seeds shared across arms; all single-seat fixed nominal 20k, STOP8 and signal+5 exit, same costs and execution; 50bps primary, 20bps and separate year resets sensitivity','attribution':'paired random seed factorial Shapley from ungated to F60, and ATR deterministic Shapley separately; all historical shared sample, no independent inference; counts and day-weighted event returns separate from account returns; missing and blocked endpoints not silently substituted','limitations':'shape-off includes ordinary, not ordinary alone; no claim of causal mechanism; conditional gates affect eligible days, opportunity density and ranking pool together; no promotion'})
+          combos=list(itertools.product((0,1),repeat=3))
+          arms={x:('F60' if x==(1,1,1) else 'P'+''.join(map(str,x))) for x in combos}
+          old_pool=conditional_pool;old_sort=sort_key
+          arm_info={}
+          for x,n in arms.items():
+              for rank in ('ATR','RAND'):
+                  name=n if rank=='ATR' else n+'_RAND'
+                  arm_info[name]=(x,rank)
+                  if name!=F:conditional[name]=('H',None,name)
+          def conditional_pool(candidates,r):
+              if r not in arm_info or r==F:return old_pool(candidates,r)
+              x,rank=arm_info[r];ids=np.asarray(candidates,int)
+              if not len(ids):return []
+              if x[1]:ids=ids[A[ids,2]>=np.median(A[ids,2])]
+              if x[2]:
+                  ids=ids[np.isfinite(A[ids,43])]
+                  ids=ids[A[ids,43]<np.median(A[ids,43])] if len(ids)>=2 else ids[:0]
+              return ids.tolist()
+          def sort_key(e,r):
+              if r not in arm_info or r==F:return old_sort(e,r)
+              x,rank=arm_info[r]
+              return (-(volatility[e] if rank=='ATR' else rank_scores['RANDOM_SCORE'][e]),-A[e,2],-A[e,3],codes[int(S[e])])
+          union=fullcore|ordinaryfull
+          assert not np.any(fullcore&ordinaryfull)
+          # Raw shape ablation before cooldown, preserve arm-specific period reset.
+          B=original_select(q,False,gg&(I>=first)&(I<last))
+          assert len(B)==2651
+          def replay(x,rank,beg,end,bps,seed):
+              global initial,cost_floor,budget_policy
+              n=arms[x] if rank=='ATR' else arms[x]+'_RAND'
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              if rank=='RAND':rank_scores['RANDOM_SCORE']=np.random.default_rng(520031+seed).random(len(A))
+              try:return run('520',q,'POOL',gg if x[0] else union,1,'STOP8',n,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          base=replay((1,1,1),'ATR',first,last,50,0)
+          assert base['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3' and len(base['trades'])==76
+          emit('POOL_PARITY',{'hash':base['ledger_hash'],'return':base['return'],'closed':len(base['trades'])})
+          def dist(v):
+              x=np.asarray(v,float);x=x[np.isfinite(x)]
+              if not len(x):return None
+              return {'n':len(x),'mean':float(x.mean()),'q05':float(np.quantile(x,.05)),'median':float(np.median(x)),'q95':float(np.quantile(x,.95)),'min':float(x.min()),'max':float(x.max())}
+          def compact(z):
+              tr=z['trades'];rr=np.array([t['ret'] for t in tr],float)
+              return {'return':z['return'],'mdd':z['mdd'],'calmar':float(z['cagr252']/abs(z['mdd'])) if z['mdd']<0 else None,'buys':z['buys'],'sells':z['sells'],'exposure':z['avg_exposure'],'mean_trade':float(rr.mean()) if len(rr) else None,'tail10':int((rr>=.1).sum()),'loss8':int((rr<=-.08).sum()),'without_top2':z['without_top_two_pnl_return'],'index_proxy':z['lagged_exposure_index_return'],'hash':z['ledger_hash']}
+          rows=[];lookup={};panels=[]
+          cases=[('FULL',first,last,50,100),('FULL',first,last,20,100),('2025',first,split-1,50,50),('2026',split,last,50,50)]
+          for period,beg,end,bps,seeds in cases:
+              for x in combos:
+                  n=arms[x];origin=defaultdict(list)
+                  es=original_select(q,False,(gg if x[0] else union)&(I>=beg)&(I<end))
+                  for e in es:origin[int(I[e])].append(int(e))
+                  ids=[int(e) for k,g in origin.items() for e in conditional_pool(g,n)]
+                  if x==(1,1,1) and period=='FULL':assert len(ids)==573 and len({int(I[e]) for e in ids})==311
+                  v=[]
+                  for e in ids:
+                      st,net=panel_value(e,bps,end)
+                      v.append({'period':period,'bps':bps,'arm':n,'e':e,'k':int(I[e]),'code':codes[int(S[e])],'status':st,'net':net})
+                  panels.extend(v)
+                  w=pd.DataFrame(v);valid=w[w.status=='ok'] if len(w) else w
+                  emit('POOL_PANEL',{'period':period,'bps':bps,'arm':n,'flags':list(x),'parent_events':len(es),'events':len(ids),'dates':len({int(I[e]) for e in ids}),'valid':len(valid),'net':float(valid.net.mean()) if len(valid) else None,'day_net':float(valid.groupby('k').net.mean().mean()) if len(valid) else None,'tail10':float((valid.net>=.1).mean()) if len(valid) else None,'loss8':float((valid.net<=-.08).mean()) if len(valid) else None,'statuses':w.status.value_counts().to_dict() if len(w) else {}})
+                  for rank in ('ATR','RAND'):
+                      for seed in ([0] if rank=='ATR' else range(seeds)):
+                          z=replay(x,rank,beg,end,bps,seed)
+                          vv={'period':period,'bps':bps,'arm':n,'shape':x[0],'turn':x[1],'room':x[2],'rank':rank,'seed':seed,**compact(z)}
+                          rows.append(vv);lookup[(period,bps,x,rank,seed)]=vv
+                  atr=lookup[(period,bps,x,'ATR',0)]
+                  ran=[lookup[(period,bps,x,'RAND',i)] for i in range(seeds)]
+                  metrics=['return','mdd','calmar','sells','exposure','mean_trade','tail10','loss8','without_top2']
+                  emit('POOL_ACCOUNT',{'period':period,'bps':bps,'arm':n,'flags':list(x),'ATR':{k:atr[k] for k in metrics},'random':{k:dist([a[k] for a in ran if a[k] is not None]) for k in metrics},'ATR_percentile':float(np.mean([a['return']<atr['return'] for a in ran]))})
+              # Paired removal of one gate in full context, separately for each rank.
+              for rank in ('ATR','RAND'):
+                  ix=[0] if rank=='ATR' else range(seeds)
+                  for k,name in enumerate(('shape','turn','room')):
+                      removed=tuple(0 if i==k else 1 for i in range(3))
+                      a=[lookup[(period,bps,(1,1,1),rank,i)]['return']-lookup[(period,bps,removed,rank,i)]['return'] for i in ix]
+                      emit('POOL_REMOVE',{'period':period,'bps':bps,'rank':rank,'gate':name,'delta':dist(a)})
+              for rank in ('ATR','RAND'):
+                  shap=[]
+                  for seed in ([0] if rank=='ATR' else range(seeds)):
+                      def value(x):return lookup[(period,bps,tuple(x),rank,seed)]['return']
+                      eff=np.zeros(3)
+                      for perm in itertools.permutations(range(3)):
+                          x=[0,0,0]
+                          for k in perm:
+                              before=value(x);x[k]=1;eff[k]+=value(x)-before
+                      eff/=6
+                      ref=value((0,0,0));target=value((1,1,1))
+                      assert abs(ref+eff.sum()-target)<1e-10
+                      shap.append({'seed':seed,'reference':ref,'target':target,'shape':float(eff[0]),'turn':float(eff[1]),'room':float(eff[2])})
+                  pd.DataFrame(shap).to_csv(f'pool01/shapley_{period}_{bps}_{rank}.csv',index=False)
+                  emit('POOL_SHAPLEY',{'period':period,'bps':bps,'rank':rank,'effects':{k:dist([x[k] for x in shap]) for k in ('reference','target','shape','turn','room')}})
+          pd.DataFrame(rows).to_csv('pool01/accounts.csv',index=False)
+          pd.DataFrame(panels).to_csv('pool01/events.csv',index=False)
+          # Regression to previous random F60 ensemble with identical seed generation.
+          full=[lookup[('FULL',50,(1,1,1),'RAND',i)]['return'] for i in range(100)]
+          assert abs(np.mean(full)-.9560161293022766)<1e-10
+          emit('POOL_RANDOM_PARITY',{'mean':float(np.mean(full)),'seeds':100})
+          emit('POOL_COMPLETE',{'accounts':len(rows),'arms':len(combos),'status':'historical pool attribution only; no promotion'})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'pool01','exec')
+          Path('pool01/experiment.py').write_text(final)
+          print('RECENT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run candidate pool ablation and paired random replay
+        run: python -u pool01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-pool01
+          path: pool01/
