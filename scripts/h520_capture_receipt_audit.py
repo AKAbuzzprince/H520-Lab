@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import tempfile
@@ -45,11 +46,36 @@ def inspect_file(path):
     bar_ids=[v['code'] for v in bars if PAT.fullmatch(v['code'])]
     if len(ids)<2500 or len(ids)!=len(set(ids)) or len(bar_ids)!=len(set(bar_ids)) or set(ids)!=set(bar_ids):raise ValueError('roster mismatch')
     if not bars or any(v['date']!=d or str(v['adjustflag'])!='3' for v in bars):raise ValueError('bar scope')
-    if any(v['dividOperateDate']!=d for v in rows(p,'daily_factors')):raise ValueError('factor scope')
+    required={'code','date','open','high','low','close','preclose','volume','amount','turn','tradestatus','isST','adjustflag'}
+    if not required<=set(p['daily_bars']['fields']):raise ValueError('missing bar fields')
+    keys=[(v['code'],v['date']) for v in bars]
+    if len(keys)!=len(set(keys)):raise ValueError('duplicate full-market key')
+    active=0
+    for v in bars:
+        if not PAT.fullmatch(v['code']):continue
+        if str(v['tradestatus']) not in ('0','1') or str(v['isST']) not in ('0','1'):raise ValueError('unknown status')
+        if str(v['tradestatus'])=='0':continue
+        active+=1
+        x={k:float(v[k]) for k in ('open','high','low','close','preclose','volume','amount','turn')}
+        if not all(math.isfinite(a) for a in x.values()):raise ValueError('nonfinite active values')
+        if min(x[k] for k in ('open','high','low','close','preclose','volume','amount'))<=0 or not 0<=x['turn']<=100:raise ValueError('invalid active values')
+        if x['high']<max(x['open'],x['close']) or x['low']>min(x['open'],x['close']):raise ValueError('invalid OHLC')
+    if active==0:raise ValueError('no active mainboard')
+    fields={'code','dividOperateDate','backAdjustFactor','foreAdjustFactor','adjustFactor'}
+    if not fields<=set(p['daily_factors']['fields']):raise ValueError('factor schema')
+    factors=rows(p,'daily_factors')
+    keys=[(v['code'],v['dividOperateDate']) for v in factors]
+    if len(keys)!=len(set(keys)):raise ValueError('duplicate factor')
+    if any(v['dividOperateDate']!=d for v in factors):raise ValueError('factor scope')
+    for v in factors:
+        x=[float(v[k]) for k in ('backAdjustFactor','foreAdjustFactor','adjustFactor')]
+        if not all(math.isfinite(a) and a>0 for a in x):raise ValueError('invalid factor')
     for code in BENCH:
         q=rows(p,code)
         if len(q)!=1 or q[0]['date']!=d or q[0]['code']!=code:raise ValueError('benchmark scope')
-    return {'date':d,'capture_sha256':digest(raw),'mainboard_rows':len(ids),'status':'RAW_QA_ONLY','prospective_credit':False}
+        x={k:float(q[0][k]) for k in ('open','high','low','close','preclose','volume','amount')}
+        if not all(math.isfinite(a) and a>0 for a in x.values()) or x['high']<max(x['open'],x['close']) or x['low']>min(x['open'],x['close']):raise ValueError('invalid benchmark')
+    return {'date':d,'capture_sha256':digest(raw),'mainboard_rows':len(ids),'active_rows':active,'factor_rows':len(factors),'status':'RAW_QA_ONLY','prospective_credit':False}
 def audit(root):
     p=Path(root).expanduser().resolve()
     if not p.is_dir():raise ValueError('archive directory not found')
@@ -71,9 +97,9 @@ def fixture():
     def pack(fields,rs):return {'fields':fields,'rows':[dict(zip(fields,v)) for v in rs]}
     p={'calendar':pack(['calendar_date','is_trading_day'],[[d,'1']]),
        'roster':pack(['code'],[[x] for x in ids]),
-       'daily_bars':pack(['date','code','adjustflag'],[[d,x,'3'] for x in ids]),
-       'daily_factors':pack(['dividOperateDate'],[])}
-    for x in BENCH:p[x]=pack(['date','code'],[[d,x]])
+       'daily_bars':pack(['date','code','adjustflag','open','high','low','close','preclose','volume','amount','turn','tradestatus','isST'],[[d,x,'3','10','11','9','10','10','1000','10000','4','1','0'] for x in ids]),
+       'daily_factors':pack(['code','dividOperateDate','backAdjustFactor','foreAdjustFactor','adjustFactor'],[])}
+    for x in BENCH:p[x]=pack(['date','code','open','high','low','close','preclose','volume','amount'],[[d,x,'10','11','9','10','10','1000','10000']])
     return {'target_date':d,'source':'BaoStock 0.9.4','started_at':d+'T20:00:00+08:00','observed_at':d+'T12:01:00+00:00','status':'raw_captured_not_admitted','payloads':p,'sample_role':'unclassified_pending_admission','prospective_credit':False}
 class Tests(unittest.TestCase):
     def test_valid_and_nonadmission(self):
@@ -97,6 +123,17 @@ class Tests(unittest.TestCase):
                 else:rs.pop()
                 p.write_text(json.dumps(b))
                 self.assertEqual(audit(tmp)['raw_qa_pass_days'],0)
+    def test_numeric_and_factor_rejection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'2026-12-10.json'
+            for key,val in [('high','8'),('turn','101'),('open','nan'),('tradestatus','2')]:
+                b=fixture();b['payloads']['daily_bars']['rows'][0][key]=val
+                p.write_text(json.dumps(b));self.assertEqual(audit(tmp)['raw_qa_pass_days'],0)
+            b=fixture()
+            b['payloads']['daily_factors']['rows']=[dict(zip(b['payloads']['daily_factors']['fields'],['sz.000001','2026-12-10','0','1','1']))]
+            p.write_text(json.dumps(b));self.assertEqual(audit(tmp)['raw_qa_pass_days'],0)
+            b=fixture();b['payloads'][BENCH[0]]['rows'][0]['close']='nan'
+            p.write_text(json.dumps(b));self.assertEqual(audit(tmp)['raw_qa_pass_days'],0)
     def test_failed_receipts_not_credit(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp)/'2026-12-10.failed.x.json').write_text('{}')
