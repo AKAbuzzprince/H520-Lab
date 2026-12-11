@@ -1,0 +1,160 @@
+name: H520-BASE02 equal quantity factor tournament
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-base02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  tournament:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Equal-one-pick common support comparison
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p base02
+          cat > base02/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('base02/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name)
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('base_input','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624 and not A.duplicated(['date','code']).any()
+          assert A.loc[A.F60==1,'cooled'].eq(1).all() and A.net.notna().sum()==12270 and A.iexc.notna().sum()==11998
+          assert abs(A.net.mean()+.005428431018303472)<1e-12
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(A.date)<=set(M.date)
+          specs=[
+              ('turn20','rank',1),('atr','rank',1),('room60','rank',-1),('amount20','rank',1),
+              ('N_volume_ratio','rank',1),('g5','rank',1),('g20','rank',1),
+              ('limit_21_40','gate',1),('touch_only_21_40','gate',1),('large_only_21_40','gate',1),('no_large_21_40','gate',1),
+              ('limit_recent','gate',1),('limit_old','gate',1),('limit60','rank',1),
+              ('turn_U','gate',1),('limit_U','gate',1),('touch_U','gate',1),('large_U','gate',1),
+              ('compression','rank',-1),('recovery','rank',1),
+              ('down_improve','rank',1),('up_improve','rank',1),
+              ('RSI_CROSS30','gate',1),('RSI_RECENT30_RISE','gate',1),('rsi14','rank',-1),
+              ('N_flag','gate',1),('N_impulse','rank',1),('N_drawdown','rank',-1),('N_retention','rank',1),
+              ('N_pull_excess','rank',1),('N_repair_excess','rank',1),('N_down_turn_share','rank',-1),('N_repair_fraction','rank',1),
+              ('N_stock_resilience','rank',1),('N_industry_weakness','rank',1),
+              ('N_leader','rank',1),('N_attention','rank',1),('N_turn_attention','rank',1),('N_down_relative','rank',1),
+              ('N_leadlag','rank',1),('N_forward_corr','rank',1),('N_reverse_corr','rank',1),
+              ('clv10','rank',1),('intra5','rank',1),('bias5','rank',-1),('gap_convergence','rank',1),
+              ('turn5_20','rank',1),('turn20_60','rank',1)]
+          assert len({n for n,_,_ in specs})==len(specs) and set(n for n,_,_ in specs)<=set(A)
+          # N-stage metrics are exploratory extensions to non-N paths with same anchors, no N hard gate.
+          # N_drawdown and N_stock_resilience are deterministic monotone duplicates: keep former primary,
+          # report latter descriptive; same for derived mechanical relationships, no double credit.
+          descriptive={'N_stock_resilience','no_large_21_40','N_down_turn_share','N_repair_fraction','N_turn_attention','rsi14','g5','g20','amount20','N_volume_ratio','N_impulse','N_drawdown','compression','recovery','clv10','intra5','bias5','gap_convergence','turn5_20','turn20_60'}
+          primary=[n for n,_,_ in specs if n not in descriptive]
+          assert len(specs)==48 and len(primary)==28
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.10).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          outcomes=['net','iexc','win','tail10','loss8']
+          emit('BASE02_PROTOCOL',{'scope':'artifact-only 12558 historical raw clean61 B02 events through 2026-09-24; original F60 membership; no new market, December, prospective or sealed data','primary':'same 48 fixed factor directions as BASE01, all compete on exactly identical RAW candidate dates with >=2 candidates and complete net and industry-excess outcomes for every candidate. Score before checking outcomes. Each factor selects exactly one stock in expectation: highest signed score, equal probability among tied maxima; missing ranks behind known values; if all missing, uniform across entire pool; binary gate with no positive known flag falls back to uniform across entire pool. No abstention for factor ranking. Uniform one-pick benchmark expected return is full candidate mean. All tied or fallback days count zero difference, no exclusion for low information. Equal date weight, 28 primary factors x net and log excess Bonferroni56, 5000 circular60 full-calendar bootstrap, >=100 dates and >=100 nonuniform choices for inference. All 20 descriptive factors retained without inferential claims. Not a realized trade path.','secondary':'repeat on frozen clean cooled cohort; on identical RAW and COOLED dates where original F60 has >=1 candidate, compare every factor to original F60 top ATR, turn20, amount20, code; active-date contrasts only, no cash timing claim. Distinct expected pick weights and common support coverage disclosed. Win, tails, periods and leave-period-out descriptive. Gate used as binary score, not exclusion/abstention rule. No new combination search, sign flipping, account replay or promotion.','limits':'Complete outcome conditioning excludes blocked fills, exits and unknown benchmark days; not deployable return, no trade substitution by future info. Equal expected picks do not equal realized fixed capital account. Repeated signals overlap. Clean61 is a historical data gate, not exact real-time iWencai. Independent prospective protocol unchanged.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520921)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def pickmask(v,kind,d):
+              v=np.asarray(v,float)*d;good=np.isfinite(v)
+              if kind=='gate':
+                  assert np.isin(v[good],[0,1]).all()
+                  sel=good&(v==1)
+              else:
+                  sel=good&(v==np.max(v[good])) if good.any() else np.zeros(len(v),bool)
+              fallback=not sel.any()
+              if fallback:sel=np.ones(len(v),bool)
+              return sel.astype(float)/sel.sum(),fallback
+          assert np.allclose(pickmask([np.nan,1,2,2],'rank',1)[0],[0,0,.5,.5])
+          assert np.allclose(pickmask([0,0,np.nan],'gate',1)[0],[1/3]*3)
+          assert np.allclose(pickmask([2,1,np.nan],'rank',-1)[0],[0,1,0])
+          def avg(x):
+              return float(np.mean(x)) if len(x) else None
+          results=[];ledger=[];pv=[];pp=[];pending=[]
+          for pool,g in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              qa=Counter();data=[]
+              for day,h in g.groupby('date',sort=True):
+                  qa['source_dates']+=1;qa['source_events']+=len(h)
+                  if len(h)<2:qa['singleton_dates']+=1;continue
+                  # Construct all choices without consulting endpoints.
+                  masks=[];fallback=[]
+                  for name,kind,d in specs:
+                      v,fb=pickmask(h[name].to_numpy(float),kind,d);masks.append(v);fallback.append(fb)
+                  masks=np.array(masks)
+                  assert np.allclose(masks.sum(axis=1),1)
+                  f=h[h.F60==1]
+                  fp=None
+                  if len(f):
+                      fp=f.sort_values(['atr','turn20','amount20','code'],ascending=[False,False,False,True],kind='stable').iloc[0]
+                      qa['F60_active_before_outcome']+=1
+                  Y=h[outcomes].to_numpy(float)
+                  if not np.isfinite(Y).all():
+                      qa['incomplete_outcome_dates']+=1;qa['incomplete_outcome_events']+=len(h);continue
+                  qa['complete_dates']+=1;qa['complete_events']+=len(h)
+                  if fp is not None:qa['F60_active_complete_dates']+=1
+                  base=Y.mean(axis=0);fy=None if fp is None else fp[outcomes].to_numpy(float)
+                  P=masks@Y
+                  for i,(name,kind,d) in enumerate(specs):
+                      ledger.append({'pool':pool,'date':day,'block':str(h.block.iloc[0]),'factor':name,'n':len(h),'fallback':bool(fallback[i]),'tie_size':int((masks[i]>0).sum()),'nonuniform':bool(not np.allclose(masks[i],1/len(h))),'f60_active':fp is not None,**{y:float(P[i,j]) for j,y in enumerate(outcomes)},**{'uniform_'+y:float(base[j]) for j,y in enumerate(outcomes)},**{'f60_'+y:None if fy is None else float(fy[j]) for j,y in enumerate(outcomes)}})
+              emit('BASE02_QA',{'pool':pool,'counts':dict(qa)})
+          D=pd.DataFrame(ledger)
+          for pool,g in D.groupby('pool',sort=False):
+              # All factors must face identical dates for both endpoints, including fallbacks.
+              assert g.groupby('factor').date.nunique().nunique()==1
+              assert not g.duplicated(['factor','date']).any()
+              for name,h in g.groupby('factor',sort=False):
+                  h=h.sort_values('date')
+                  for y in outcomes:
+                      for ref in ('uniform','f60'):
+                          z=h if ref=='uniform' else h[h.f60_active]
+                          delta=(z[y]-z[ref+'_'+y]).to_numpy(float)
+                          assert np.isfinite(delta).all()
+                          n=len(z);ni=int(z.nonuniform.sum())
+                          rec={'pool':pool,'factor':name,'reference':ref,'endpoint':y,'dates':n,'nonuniform_dates':ni,'fallback_dates':int(z.fallback.sum()),'selected_mean':avg(z[y]),'reference_mean':avg(z[ref+'_'+y]),'delta':avg(delta),'periods':{b:avg(delta[z.block.to_numpy()==b]) for b in sorted(set(M.block))},'leave_block_out':{b:avg(delta[z.block.to_numpy()!=b]) for b in sorted(set(M.block))},'adjusted_ci':None,'status':'DESCRIPTIVE_ONLY'}
+                          results.append(rec)
+                          if pool=='RAW' and ref=='uniform' and name in primary and y in ('net','iexc') and n>=100 and ni>=100:
+                              v=np.zeros(N);p=np.zeros(N);k=np.array([ix[d] for d in z.date]);v[k]=delta;p[k]=1
+                              pv.append(v);pp.append(p);pending.append(rec)
+          if pending:
+              num=W@np.column_stack(pv);den=W@np.column_stack(pp)
+              for j,rec in enumerate(pending):
+                  ok=den[:,j]>0;boot=num[ok,j]/den[ok,j];rec['bootstrap_valid']=int(ok.sum())
+                  if len(boot)>=2500:
+                      rec['adjusted_ci']=np.quantile(boot,[.025/56,1-.025/56]).tolist()
+                      rec['status']='PRIMARY'
+          for rec in results:
+              if rec['pool']=='RAW' and rec['endpoint'] in ('net','iexc'):emit('BASE02_EFFECT',rec)
+              else:out.write(json.dumps({'tag':'BASE02_EFFECT','result':rec},allow_nan=False)+'\n')
+          D.to_csv('base02/one_pick_ledger.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(results).to_csv('base02/factor_summary.csv',index=False)
+          emit('BASE02_COMPLETE',{'status':'historical equal quantity diagnostic only; no promotion','factors':len(specs),'ledger_rows':len(D),'primary_family':56,'inference_completed':sum(x['status']=='PRIMARY' for x in results),'significant':[{'factor':x['factor'],'endpoint':x['endpoint'],'delta':x['delta'],'ci':x['adjusted_ci']} for x in results if x['status']=='PRIMARY' and (x['adjusted_ci'][0]>0 or x['adjusted_ci'][1]<0)]})
+          out.close()
+          PY
+          python -m py_compile base02/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u base02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-base02
+          path: base02/
