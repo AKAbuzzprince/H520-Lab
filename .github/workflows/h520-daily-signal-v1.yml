@@ -182,9 +182,40 @@ jobs:
           PY
           python -m py_compile parity/daily_screen.py
           timeout 1000s python -u parity/daily_screen.py
+      - name: Package backward-compatible phone report
+        if: always()
+        run: |
+          set -euo pipefail
+          # Single-directory uploads strip their parent path. Preserve both the
+          # old parity/report.json contract and the root-level report.json.
+          mkdir -p phone_artifact/parity
+          python - <<'PY'
+          import json,pathlib,shutil
+          src=pathlib.Path('parity')
+          dst=pathlib.Path('phone_artifact')
+          if not (src/'report.json').is_file():
+              src.mkdir(exist_ok=True)
+              (src/'report.json').write_text(json.dumps({
+                  'schema_version':2,'status':'BLOCKED_EXECUTION','date':None,
+                  'evaluated':False,'ranking_available':False,'stocks':[],
+                  'ranked_shadow_candidates':[],'formal_signal':None,
+                  'prospective_credit':False,'research_eligible':False,
+                  'display_message':'程序未完成，未执行有效筛选。',
+                  'reason':'report was not produced; inspect workflow logs'
+              },ensure_ascii=False),encoding='utf-8')
+          if not (src/'summary.md').is_file():
+              (src/'summary.md').write_text('H520: not evaluated; inspect workflow logs.\n',encoding='utf-8')
+          for name in ('report.json','summary.md'):
+              shutil.copyfile(src/name,dst/name)
+              shutil.copyfile(src/name,dst/'parity'/name)
+              assert (dst/name).read_bytes()==(dst/'parity'/name).read_bytes()
+          data=json.loads((dst/'parity/report.json').read_text())
+          assert 'status' in data and 'ranked_shadow_candidates' in data
+          print('PHONE_REPORT_QA '+json.dumps({'root_report':True,'legacy_parity_report':True,'status':data['status'],'evaluated':data.get('evaluated',False)},ensure_ascii=False))
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: h520-daily-v1
-          path: parity/
+          path: phone_artifact/
           if-no-files-found: error
