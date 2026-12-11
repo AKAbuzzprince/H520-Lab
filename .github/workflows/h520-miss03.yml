@@ -54,8 +54,9 @@ jobs:
           assert not A.duplicated(['cooldown','room','code','date']).any()
           check=T.merge(A,left_on=['cooldown','room','code','signal_date'],right_on=['cooldown','room','code','date'],how='left',validate='one_to_one')
           assert check.date.notna().all()
-          S=S[(S.period=='FULL')&(S.mode=='FIXED')&(S.bps==50)].copy()
-          assert len(S)==8
+          S=S[(S['period']=='FULL')&(S['mode']=='FIXED')&(S['bps']==50)].copy()
+          assert len(S)==8,(len(S),S.columns.tolist())
+          assert not S.duplicated(['cooldown','room']).any()
           for row in S.itertuples(index=False):
               g=T[(T.cooldown==row.cooldown)&(T.room==row.room)]
               assert len(g)==row.sells
@@ -98,9 +99,9 @@ jobs:
                   elif t.signal_date not in new_dates:kind='CALENDAR_REMOVED'
                   else:kind='UNEXPLAINED'
                   L.loc[idx,'class']=kind
-                  rows.append({'cooldown':cd,'room':room,'direction':'ORIGINAL_ONLY',**t.to_dict(),'classification':kind,'blocking_code':occupied.code.iloc[0] if len(occupied) else None})
+                  rows.append({**t.to_dict(),'cooldown':cd,'room':room,'direction':'ORIGINAL_ONLY','classification':kind,'blocking_code':occupied.code.iloc[0] if len(occupied) else None})
               R['class']=np.where(R.signal_date.isin(old_dates),'COMMON_DATE','ADDED_DATE')
-              for t in R.to_dict('records'):rows.append({'cooldown':cd,'room':room,'direction':'ALTERNATIVE_ONLY',**t,'classification':t['class']})
+              for t in R.to_dict('records'):rows.append({**t,'cooldown':cd,'room':room,'direction':'ALTERNATIVE_ONLY','classification':t['class']})
               joined=X.merge(Y,on=['code','entry'],suffixes=('_base','_alt'),validate='one_to_one')
               emit('MISS03_ATTRIBUTION',{'cooldown':cd,'room':room,'return_delta':delta,'shared_n':len(common),'shared_same_exit':int((joined.exit_base==joined.exit_alt).sum()),'shared_pnl_delta':shared,'original_only':agg(L),'alternative_only':agg(R),'original_residual':residual_b,'alternative_residual':residual_c,'residual_delta':residual_c-residual_b,'original_only_classes':{k:agg(g) for k,g in L.groupby('class')},'alternative_only_classes':{k:agg(g) for k,g in R.groupby('class')},'identity_error':float(delta-(shared+R.pnl.sum()/20000-L.pnl.sum()/20000+residual_c-residual_b))})
           pd.DataFrame(rows).to_csv('miss03/exclusive_trades.csv',index=False)
