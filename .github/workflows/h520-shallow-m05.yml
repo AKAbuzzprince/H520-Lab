@@ -1,0 +1,136 @@
+name: H520-SHALLOW-M05 absolute versus industry-relative resilience
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m05
+          cat > shallow_m05/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m05/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          # M05: sector-adjusted resilience versus absolute shallow, same common support.
+          A['sector_pull']=-A.N_industry_weakness
+          A['relative_pull']=A.N_pull_excess
+          assert np.allclose(A.relative_pull,A.N_stock_resilience-A.sector_pull,atol=1e-12,rtol=0,equal_nan=True)
+          base=cols[1:]
+          features=['shallow','sector_pull','relative_pull']+base
+          emit('M05_PROTOCOL',{'scope':'same BASE01 and RSI02 historical artifacts through 2026-09-24, no new data or holdout; post-selection descriptive','question':'Does the shallow association arise from own price resilience, weak industry during the same anchor interval, or their difference?','identity':'stock log pull return = log(1-D); peer industry log pull return = -N_industry_weakness; relative pull = stock minus peer. Peer returns are leave-one-out along the stock-specific peak-to-trough window, not common fixed industry dates.','design':'RAW and COOLED; full daily cohorts require every predictor and both endpoints finite, >=2 names. Same 11 M02 nuisance controls in all four specifications: ABSOLUTE, ABSOLUTE_PLUS_SECTOR, RELATIVE, RELATIVE_PLUS_SECTOR. Within-date rank centered, date equal. Do not enter all three mechanical components together. Rank models are nonlinear transformations, not exact coefficient decomposition. Fixed single-rank one-pick comparisons (absolute, relative, sector strength) vs equal-weight and absolute on same dates with uniform ties; no new strategy. Nominal 5000 circular60 bootstrap intervals; period and leave-block-out; no threshold search or inference of independent alpha.','limits':'sector source publication timing not independently verified; same-window industry return is endogenous to own anchor timing, not exogenous causal control. Complete cohort selection and previous factor discovery bias. No account replay or promotion.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520929)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def fit(g,h):
+              sd=np.sqrt(np.diag(g))
+              if not np.isfinite(sd).all() or (sd<=1e-10).any():return None
+              z=g/sd[:,None]/sd[None,:]
+              if np.linalg.matrix_rank(z)!=len(sd) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/sd[:,None])/sd[:,None],float(np.linalg.cond(z))
+          records=[];picks=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              G=[];H=[];days=[];blocks=[];n_events=0;missing=0
+              for day,g in B.groupby('date',sort=True):
+                  x=g[features].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2:continue
+                  if not np.isfinite(x).all() or not np.isfinite(y).all():missing+=1;continue
+                  X=np.column_stack([rank(x[:,k]) for k in range(len(features))])
+                  G.append(X.T@X/len(g));H.append(X.T@(y-y.mean(axis=0))/len(g))
+                  days.append(ix[day]);blocks.append(str(g.block.iloc[0]));n_events+=len(g)
+                  for k,name in [(0,'ABSOLUTE'),(1,'SECTOR_STRENGTH'),(2,'RELATIVE')]:
+                      pick=X[:,k]==X[:,k].max()
+                      picks.append({'pool':pool,'date':day,'block':blocks[-1],'name':name,**dict(zip(Y,y[pick].mean(axis=0))),**{'uniform_'+v:float(y[:,l].mean()) for l,v in enumerate(Y)}})
+              G=np.stack(G);H=np.stack(H);days=np.array(days);blocks=np.array(blocks);D=len(days)
+              emit('M05_QA',{'pool':pool,'source_dates':int(B.date.nunique()),'common_dates':D,'common_events':n_events,'incomplete_multi_dates':missing,'sector_known_events':int(B.sector_pull.notna().sum())})
+              common=list(range(3,len(features)))
+              for model,indices,terms in [('ABSOLUTE',[0]+common,[0]),('ABSOLUTE_PLUS_SECTOR',[0,1]+common,[0,1]),('RELATIVE',[2]+common,[0]),('RELATIVE_PLUS_SECTOR',[2,1]+common,[0,1])]:
+                  g=G[:,indices,:][:,:,indices];h=H[:,indices,:];p=len(indices)
+                  z=fit(g.sum(axis=0),h.sum(axis=0));assert z is not None and D>=100
+                  beta,condition=z;w=W[:,days]
+                  gb=(w@g.reshape(D,-1)).reshape(-1,p,p);hb=(w@h.reshape(D,-1)).reshape(-1,p,len(Y))
+                  draws=[]
+                  for a,b in zip(gb,hb):
+                      t=fit(a,b)
+                      if t is not None:draws.append(t[0][terms,:2])
+                  draws=np.asarray(draws);assert len(draws)>=2500
+                  for j,k in enumerate(terms):
+                      for l,y in enumerate(Y):
+                          periods={};loo={}
+                          for period in sorted(set(blocks)):
+                              for mask,dst in [(blocks==period,periods),(blocks!=period,loo)]:
+                                  t=fit(g[mask].sum(axis=0),h[mask].sum(axis=0)) if mask.sum()>=50 else None
+                                  dst[period]=float(.5*t[0][k,l]) if t is not None else None
+                          rec={'pool':pool,'model':model,'term':features[indices[k]],'endpoint':y,'dates':D,'effect':float(.5*beta[k,l]),'condition':condition,'nominal_ci_descriptive':np.quantile(.5*draws[:,j,l],[.025,.975]).tolist() if l<2 else None,'periods':periods,'loo':loo}
+                          records.append(rec)
+                          if l<2:emit('M05_EFFECT',rec)
+          P=pd.DataFrame(picks)
+          for pool,g in P.groupby('pool'):
+              a=g[g.name.eq('ABSOLUTE')].set_index('date')
+              for name,h in g.groupby('name'):
+                  h=h.set_index('date');assert h.index.equals(a.index)
+                  for y in Y:
+                      for ref,b in [('UNIFORM',h['uniform_'+y]),('ABSOLUTE',a[y])]:
+                          d=h[y]-b;v=np.zeros(N);q=np.zeros(N);k=np.array([ix[x] for x in d.index]);v[k]=d;q[k]=1
+                          den=W@q;ok=den>0;boot=(W@v)[ok]/den[ok]
+                          emit('M05_PICK',{'pool':pool,'name':name,'reference':ref,'endpoint':y,'dates':len(d),'mean':float(h[y].mean()),'delta':float(d.mean()),'nominal_ci_descriptive':np.quantile(boot,[.025,.975]).tolist() if y in ('net','iexc') else None})
+          pd.DataFrame(records).to_json('shallow_m05/contrasts.json',orient='records')
+          P.to_csv('shallow_m05/picks.csv.gz',index=False,compression='gzip')
+          emit('M05_COMPLETE',{'status':'historical relative resilience diagnostic only; no promotion','effects':len(records),'pick_rows':len(P)})
+          out.close()
+
+          PY
+          python -m py_compile shallow_m05/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m05/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m05
+          path: shallow_m05/
