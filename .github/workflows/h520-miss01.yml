@@ -1,0 +1,144 @@
+name: H520-MISS01 frozen filter attrition audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-miss01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-start01
+          run-id: 48565879356
+          github-token: ${{ github.token }}
+          path: path_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi01
+          run-id: 48604067115
+          github-token: ${{ github.token }}
+          path: raw_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: calendar_input
+      - name: Audit original gates without tuning
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p miss01
+          cat > miss01/experiment.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          out=open('miss01/results.jsonl','w')
+          def emit(tag,row):
+              s=json.dumps(row,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          B=read('path_input','events.csv.gz')
+          A=read('raw_input','events.csv.gz')
+          M=read('calendar_input','market_daily.csv')
+          assert len(B)==8865 and B.flag.sum()==1624 and not B.duplicated(['date','code']).any()
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624 and not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(B.date)<=set(M.date) and set(A.date)<=set(M.date)
+          emit('MISS01_PROTOCOL',{'scope':'artifact-only 2017-2026-09-24; no December data fetch, no new strategy or independent holdout','primary':'reconstruct exact F60 gates on full 8865 cooled B02 events, mutually exclusive first exclusion: low turnover, missing room, fewer than 2 finite high-turn room, room >= within-high-turn median (ties separate), retained. Require exact 1624 flag parity. Report candidate counts, launch-first, fail-first, >=10% endpoint, <=-8% endpoint and mean net, empty-F dates and missed launches. Same-date gate marginal comparisons at each gate with all original cohort outcomes complete for that endpoint, date equal weight, 5000 circular60 trading-session bootstrap, Bonferroni6 for two gates x net/launch/fail. Minimum100 mixed dates.','secondary':'raw clean61 events before cooldown vs cooled, same date and complete outcomes; different from full B02, overlap/repeated stock outcomes; no claim that relaxing cooldown is executable. Original ATR ranking is outside F60 flag, not a gate; no account reranking. Launch-first is OHLC path diagnostic, not realizable exit/T+1; net is next-open to fifth close, 50bps side. No tuning.'})
+          def classify(g):
+              t=g.turn20.to_numpy(float);r=g.room60.to_numpy(float)
+              assert np.isfinite(t).all()
+              high=t>=np.median(t)
+              good=high&np.isfinite(r)
+              labels=np.full(len(g),'TURN_LOW',dtype='U32')
+              labels[high&~good]='ROOM_MISSING'
+              if good.sum()<2:labels[good]='ROOM_COUNT_LT2'
+              else:
+                  m=np.median(r[good])
+                  labels[good&(r>m)]='ROOM_ABOVE'
+                  labels[good&(r==m)]='ROOM_TIE'
+                  labels[good&(r<m)]='KEEP'
+              return labels
+          x=pd.DataFrame({'turn20':[1.,2.,3.,4.],'room60':[0.,0.,.4,.6]})
+          assert classify(x).tolist()==['TURN_LOW','TURN_LOW','KEEP','ROOM_ABOVE']
+          x.loc[3,'room60']=.4
+          assert classify(x).tolist()==['TURN_LOW','TURN_LOW','ROOM_TIE','ROOM_TIE']
+          x.loc[3,'room60']=np.nan
+          assert classify(x).tolist()==['TURN_LOW','TURN_LOW','ROOM_COUNT_LT2','ROOM_MISSING']
+          B['reason']=''
+          for date,g in B.groupby('date'):
+              B.loc[g.index,'reason']=classify(g)
+          assert ((B.reason=='KEEP')==(B.flag==1)).all()
+          assert B.reason.ne('').all()
+          B['high_turn']=B.reason!='TURN_LOW'
+          B['known_room']=B.high_turn&B.room60.notna()
+          B['tail10']=np.where(B.net.notna(),(B.net>=.1).astype(float),np.nan)
+          B['loss8']=np.where(B.net.notna(),(B.net<=-.08).astype(float),np.nan)
+          B['win']=np.where(B.net.notna(),(B.net>0).astype(float),np.nan)
+          def mean(x):
+              v=np.asarray(x,float);v=v[np.isfinite(v)]
+              return float(v.mean()) if len(v) else None
+          def summary(g):
+              return {'events':len(g),'dates':int(g.date.nunique()),'valid_net':int(g.net.notna().sum()),'net':mean(g.net),'win':mean(g.win),'endpoint_tail10':mean(g.tail10),'endpoint_loss8':mean(g.loss8),'path_known':int(g.LAUNCH.notna().sum()),'launches':int(g.LAUNCH.fillna(0).sum()),'launch_rate':mean(g.LAUNCH),'fail_rate':mean(g.FAIL),'status_counts':g.status.value_counts().to_dict()}
+          emit('MISS01_QA',{'event_count':len(B),'exact_flag_parity':int(B.flag.sum()),'synthetic_gate_tests':3,'date_count':int(B.date.nunique())})
+          for label,g in [('ALL',B),*list(B.groupby('block'))]:
+              for reason,h in g.groupby('reason'):
+                  emit('MISS01_REASON',{'period':label,'reason':reason,**summary(h)})
+              for stage,h in [('B02',g),('HIGH_TURN',g[g.high_turn]),('FINITE_ROOM',g[g.known_room]),('F60',g[g.flag==1])]:
+                  emit('MISS01_FUNNEL',{'period':label,'stage':stage,**summary(h)})
+          day=[]
+          for date,g in B.groupby('date'):
+              kept=int(g.flag.sum());h=g[g.known_room]
+              empty_reason='NONEMPTY' if kept else ('FINITE_HIGH_TURN_LT2' if len(h)<2 else 'ROOM_NO_STRICTLY_BELOW_MEDIAN')
+              day.append({'date':date,'block':str(g.block.iloc[0]),'n':len(g),'high_turn':int(g.high_turn.sum()),'finite_room':len(h),'kept':kept,'empty_reason':empty_reason,'launches':int(g.LAUNCH.fillna(0).sum()),'known_paths':int(g.LAUNCH.notna().sum()),'missed_launches':int(g.loc[g.flag==0,'LAUNCH'].fillna(0).sum())})
+          D=pd.DataFrame(day)
+          for label,g in [('ALL',D),*list(D.groupby('block'))]:
+              for reason,h in g.groupby('empty_reason'):
+                  emit('MISS01_EMPTY',{'period':label,'reason':reason,'dates':len(h),'events':int(h.n.sum()),'known_paths':int(h.known_paths.sum()),'launches':int(h.launches.sum()),'dates_with_launch':int((h.launches>0).sum()),'missed_launches':int(h.missed_launches.sum())})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)}
+          rng=np.random.default_rng(520901)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def paired(frame,stage,y,eligible,selected,primary):
+              rows=[]
+              for date,g in frame.groupby('date'):
+                  h=g[eligible(g)]
+                  mask=selected(h)
+                  if len(h)==0 or not mask.any() or mask.all() or not np.isfinite(g[y]).all():continue
+                  p=h[mask];q=h[~mask]
+                  rows.append((date,float(p[y].mean()-q[y].mean()),len(p),len(q)))
+              dates=[ix[r[0]] for r in rows];v=np.zeros(N);k=np.zeros(N)
+              for d,r in zip(dates,rows):v[d]=r[1];k[d]=1
+              den=W@k;valid=den>0
+              boot=(W@v)[valid]/den[valid]
+              ci=np.quantile(boot,[.025/6,1-.025/6]).tolist() if primary and len(rows)>=100 and valid.sum()>=2500 else None
+              emit('MISS01_PAIRED',{'stage':stage,'endpoint':y,'dates':len(rows),'retained_events':sum(r[2] for r in rows),'excluded_events':sum(r[3] for r in rows),'effect':mean([r[1] for r in rows]),'adjusted_ci':ci,'bootstrap_valid':int(valid.sum()),'periods':{b:mean([r[1] for r in rows if M.block.iloc[ix[r[0]]]==b]) for b in M.block.unique()},'status':'PRIMARY' if ci is not None else 'DESCRIPTIVE_ONLY'})
+          for y in ('net','LAUNCH','FAIL'):
+              paired(B,'TURN',y,lambda g:pd.Series(True,index=g.index),lambda g:g.high_turn,True)
+              paired(B,'ROOM',y,lambda g:g.known_room,lambda g:g.flag==1,True)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          for label,g in [('ALL',A),*list(A.groupby('block'))]:
+              for cooled,h in g.groupby('cooled'):
+                  emit('MISS01_COOLDOWN',{'period':label,'cooled':int(cooled),'events':len(h),'valid':int(h.net.notna().sum()),'dates':int(h.date.nunique()),'net':mean(h.net),'tail10':mean(h.tail10),'loss8':mean(h.loss8)})
+          for y in ('net','tail10','loss8'):
+              paired(A,'COOLDOWN',y,lambda g:pd.Series(True,index=g.index),lambda g:g.cooled==1,False)
+          B[['date','code','block','reason','flag','turn20','room60','atr','net','status','path','LAUNCH','FAIL']].to_csv('miss01/gate_events.csv.gz',index=False,compression='gzip')
+          D.to_csv('miss01/daily.csv',index=False)
+          emit('MISS01_COMPLETE',{'status':'historical filter audit only; no rule changes','events':len(B),'flag_parity':True,'cooldown_clean_events':len(A)})
+          out.close()
+          PY
+          python -m py_compile miss01/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u miss01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-miss01
+          path: miss01/
