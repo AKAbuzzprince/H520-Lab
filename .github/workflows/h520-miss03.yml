@@ -1,0 +1,116 @@
+name: H520-MISS03 realized trade path attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-miss03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  attribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-miss02
+          run-id: 48738720072
+          github-token: ${{ github.token }}
+          path: account_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: calendar_input
+      - name: Reconcile closed trade paths
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p miss03
+          cat > miss03/experiment.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          out=open('miss03/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def file(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return p[0]
+          T=pd.read_csv(file('account_input','trades.csv'),float_precision='round_trip')
+          A=pd.read_csv(file('account_input','admitted.csv.gz'))
+          S=pd.read_json(file('account_input','summary.json'))
+          M=pd.read_csv(file('calendar_input','market_daily.csv'))
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          cal=M.loc[M.date>='2024-09-01','date'].tolist()
+          assert len(cal)>421 and cal[-1]=='2026-09-24'
+          assert T.entry.ge(1).all() and T.exit.lt(len(cal)).all() and T.exit.ge(T.entry).all()
+          T['signal_date']=[cal[int(k)-1] for k in T.entry]
+          T['entry_date']=[cal[int(k)] for k in T.entry]
+          T['exit_date']=[cal[int(k)] for k in T.exit]
+          assert not T.duplicated(['cooldown','room','code','entry']).any()
+          assert not A.duplicated(['cooldown','room','code','date']).any()
+          check=T.merge(A,left_on=['cooldown','room','code','signal_date'],right_on=['cooldown','room','code','date'],how='left',validate='one_to_one')
+          assert check.date.notna().all()
+          S=S[(S.period=='FULL')&(S.mode=='FIXED')&(S.bps==50)].copy()
+          assert len(S)==8
+          for row in S.itertuples(index=False):
+              g=T[(T.cooldown==row.cooldown)&(T.room==row.room)]
+              assert len(g)==row.sells
+              q=A[(A.cooldown==row.cooldown)&(A.room==row.room)]
+              assert len(q)==row.admitted and q.date.nunique()==row.admitted_dates
+              assert np.isfinite(g[['pnl','ret']]).all().all()
+          emit('MISS03_PROTOCOL',{'scope':'artifact-only, frozen MISS02 full fixed-notional 50bps accounts, 2025-01-02..2026-09-24. No new strategy, data or optimization.','identity':'alternative total NAV change minus original = shared closed-trade PnL difference (same code and entry date) + alternative-only closed-trade PnL - original-only closed-trade PnL + residual difference (terminal open position unrealized PnL/rounding). Divide by common CNY20000.','path':'alternative-only entries on dates not admitted by original vs on original opportunity dates; original-only entry classified observed occupied when an alternative closed trade had entered by signal close and exited strictly later, distinguish alternative trade from added calendar vs common calendar. Same-date replacement if an alternative closed trade entered that same next-open. Remaining unexplained includes unfilled orders, affordability, terminal open positions. Closed-trade overlap is descriptive, not counterfactual causal PnL or proof of why an order was blocked. No future information used to modify any rule.','focus':'FIXED20 SINGLE is cleanest incremental-calendar comparison; other seven arms descriptive. No inference.'})
+          B=T[(T.cooldown=='FIXED20')&(T.room=='ORIGINAL')].copy()
+          BA=A[(A.cooldown=='FIXED20')&(A.room=='ORIGINAL')]
+          BS=S[(S.cooldown=='FIXED20')&(S.room=='ORIGINAL')].iloc[0]
+          assert len(B)==76 and BA.date.nunique()==311 and abs(BS['return']-1.5232678550344922)<1e-8
+          old_dates=set(BA.date);old_keys=set(zip(B.code,B.entry))
+          residual_b=float(BS['return']-B.pnl.sum()/20000)
+          rows=[]
+          def agg(g):
+              return {'n':len(g),'pnl':float(g.pnl.sum()),'pnl_pp':float(g.pnl.sum()/200),'win':float((g.ret>0).mean()) if len(g) else None,'tail10':int((g.ret>=.1).sum())}
+          for cd,room in S[['cooldown','room']].itertuples(index=False,name=None):
+              if (cd,room)==('FIXED20','ORIGINAL'):continue
+              C=T[(T.cooldown==cd)&(T.room==room)].copy()
+              CA=A[(A.cooldown==cd)&(A.room==room)]
+              CS=S[(S.cooldown==cd)&(S.room==room)].iloc[0]
+              new_keys=set(zip(C.code,C.entry));new_dates=set(CA.date)
+              common=old_keys&new_keys
+              X=B[[k in common for k in zip(B.code,B.entry)]]
+              Y=C[[k in common for k in zip(C.code,C.entry)]]
+              L=B[[k not in common for k in zip(B.code,B.entry)]].copy()
+              R=C[[k not in common for k in zip(C.code,C.entry)]].copy()
+              shared=float((Y.pnl.sum()-X.pnl.sum())/20000)
+              residual_c=float(CS['return']-C.pnl.sum()/20000)
+              delta=float(CS['return']-BS['return'])
+              assert abs(delta-(shared+R.pnl.sum()/20000-L.pnl.sum()/20000+residual_c-residual_b))<1e-9
+              L['class']='UNEXPLAINED'
+              for idx,t in L.iterrows():
+                  k=int(t.entry)-1
+                  same=C[C.entry==t.entry]
+                  occupied=C[(C.entry<=k)&(C.exit>k)]
+                  assert len(occupied)<=1
+                  if len(same):kind='SAME_OPEN_REPLACEMENT'
+                  elif len(occupied):kind='OCCUPIED_ADDED_DATE' if occupied.signal_date.iloc[0] not in old_dates else 'OCCUPIED_COMMON_DATE'
+                  elif t.signal_date not in new_dates:kind='CALENDAR_REMOVED'
+                  else:kind='UNEXPLAINED'
+                  L.loc[idx,'class']=kind
+                  rows.append({'cooldown':cd,'room':room,'direction':'ORIGINAL_ONLY',**t.to_dict(),'classification':kind,'blocking_code':occupied.code.iloc[0] if len(occupied) else None})
+              R['class']=np.where(R.signal_date.isin(old_dates),'COMMON_DATE','ADDED_DATE')
+              for t in R.to_dict('records'):rows.append({'cooldown':cd,'room':room,'direction':'ALTERNATIVE_ONLY',**t,'classification':t['class']})
+              joined=X.merge(Y,on=['code','entry'],suffixes=('_base','_alt'),validate='one_to_one')
+              emit('MISS03_ATTRIBUTION',{'cooldown':cd,'room':room,'return_delta':delta,'shared_n':len(common),'shared_same_exit':int((joined.exit_base==joined.exit_alt).sum()),'shared_pnl_delta':shared,'original_only':agg(L),'alternative_only':agg(R),'original_residual':residual_b,'alternative_residual':residual_c,'residual_delta':residual_c-residual_b,'original_only_classes':{k:agg(g) for k,g in L.groupby('class')},'alternative_only_classes':{k:agg(g) for k,g in R.groupby('class')},'identity_error':float(delta-(shared+R.pnl.sum()/20000-L.pnl.sum()/20000+residual_c-residual_b))})
+          pd.DataFrame(rows).to_csv('miss03/exclusive_trades.csv',index=False)
+          emit('MISS03_COMPLETE',{'arms':7,'all_closed_entries_admitted':True,'all_account_identities_reconciled':True,'status':'historical descriptive attribution only; no promotion'})
+          out.close()
+          PY
+          python -m py_compile miss03/experiment.py
+          python -u miss03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-miss03
+          path: miss03/
