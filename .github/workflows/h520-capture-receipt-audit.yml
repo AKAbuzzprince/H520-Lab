@@ -1,0 +1,16 @@
+name: H520 capture receipt offline QA
+on:
+  push:
+    paths:
+      - 'scripts/h520_capture_receipt_audit.py'
+      - '.github/workflows/h520-capture-receipt-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/h520_capture_receipt_audit.py --self-test
