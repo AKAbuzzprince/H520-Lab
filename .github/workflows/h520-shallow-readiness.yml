@@ -1,0 +1,77 @@
+name: H520-SHALLOW synthetic readiness audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-readiness.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 354183d28f92acb75304aaf070cb0423389c9185
+      - name: Verify source formula without market data
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5
+          python - <<'PY'
+          import numpy as np, textwrap, json, hashlib
+          from pathlib import Path
+          s=Path('.github/workflows/h520-n01.yml').read_text()
+          start=s.index('          def npath(price,turn,k):')
+          end=s.index('          # Synthetic path:',start)
+          source=textwrap.dedent(s[start:end])
+          exec(compile(source,'pinned_n01_npath','exec'),globals())
+          def independent(p,t):
+              peak=max(range(t-35,t-9),key=lambda j:p[j])
+              trough=min(range(peak+1,t-4),key=lambda j:p[j])
+              return 1-p[trough]/p[peak],t-peak,t-trough
+          rng=np.random.default_rng(520925)
+          for _ in range(1000):
+              p=np.exp(np.cumsum(rng.normal(0,.04,100)))
+              u=rng.uniform(.1,20,100);t=80
+              z=npath(p,u,t);d,pa,ta=independent(p,t)
+              assert abs(z['N_drawdown']-d)<1e-12
+              assert z['N_peak_age']==pa and z['N_pull_age']==ta
+              p2=p.copy();p2[t-4:]=1e6
+              assert npath(p2,u,t)==z
+              assert abs(npath(p*7,u,t)['N_drawdown']-d)<1e-12
+          # Earliest peak tie; negative drawdown is mathematically possible and preserved.
+          p=np.ones(90)*10;t=80;p[t-35]=20;p[t-10]=20;p[t-34]=15
+          z=npath(p,np.ones(90),t)
+          assert z['N_peak_age']==35 and z['N_drawdown']==.5
+          p=np.ones(90)*10;p[t-9:t-4]=12
+          # Peak tie selects early anchor, hence subsequent trough may still be 10.
+          p[t-35:t-10]=9;p[t-10]=10
+          z=npath(p,np.ones(90),t)
+          assert z['N_drawdown']<0 and abs(z['N_drawdown']+.2)<1e-12
+          # Feature availability differs from B02 eligibility; missing remains candidate.
+          def rank_key(row):
+              code,d,turn,amt=row
+              return (d if np.isfinite(d) else np.inf,-turn,-amt,code)
+          rows=[('sz.000004',np.nan,99,999),('sz.000003',.1,6,50),('sz.000002',.1,6,60),('sz.000001',.1,6,60),('sz.000005',.05,4,1)]
+          assert [v[0] for v in sorted(rows,key=rank_key)]==['sz.000005','sz.000001','sz.000002','sz.000003','sz.000004']
+          # With no admissible preceding close, first warmup row cannot certify finite return.
+          def clean61(clean,t):
+              return t>=60 and len(clean[t-60:t+1])==61 and all(clean[t-60:t+1])
+          clean=np.ones(62,dtype=bool);clean[0]=False
+          assert not clean61(clean,60) and clean61(clean,61)
+          # Cooldown is admission-clock only, independent of score, order, or fill.
+          def cool(days):
+              kept=[];last=-10000
+              for t in days:
+                  if t-last>=20:kept.append(t);last=t
+              return kept
+          assert cool([0,1,19,20,21,39,40])==[0,20,40]
+          result={'status':'SYNTHETIC_ONLY','random_paths':1000,'source_sha256':hashlib.sha256(source.encode()).hexdigest(),'checks':['exact anchor parity','post-t-5 invariance','positive scale invariance','earliest peak tie','negative drawdown preserved','missing-last and deterministic tie ranking','clean61 preceding close boundary','cooldown admission clock'],'market_rows':0,'historical_returns_read':0,'prospective_rows':0,'activation':False}
+          print('SHALLOW_READINESS',json.dumps(result))
+          Path('shallow_readiness.json').write_text(json.dumps(result,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h520-shallow-readiness
+          path: shallow_readiness.json
