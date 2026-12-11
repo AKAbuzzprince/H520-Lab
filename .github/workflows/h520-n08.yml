@@ -1,0 +1,116 @@
+name: H520-N08 forward reverse leadership decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-n08.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-n07
+          run-id: 48774800121
+          github-token: ${{ github.token }}
+          path: n07
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Decompose fixed one-session lead-lag into both directions
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p n08
+          cat > n08/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('n08/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name)
+              return pd.read_csv(p[0],float_precision='round_trip')
+          C=read('n07','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(C)==3322 and C.F60.sum()==690 and C.cooled.eq(1).all() and C.N_flag.eq(1).all()
+          assert not C.duplicated(['date','code']).any() and len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(C.date)<=set(M.date)
+          assert np.allclose(C.N_leadlag,C.N_forward_corr-C.N_reverse_corr,atol=1e-12,rtol=0,equal_nan=True)
+          controls=['N_leader','N_attention','N_down_relative','N_retention','N_peak_turn','N_impulse','N_drawdown','N_peak_age','N_pull_age','turn20','amount20','atr','room60','g5','prior15','limit60','N_volume_ratio']
+          cols=['N_forward_corr','N_reverse_corr']+controls
+          original=['N_leadlag']+controls
+          assert C[original].notna().all(axis=1).sum()==3069
+          C['future_industry_log']=np.log1p(C.net)-C.iexc
+          emit('N08_PROTOCOL',{'scope':'artifact-only historical development through 2026-09-24, exact N07 cohort, no new data or holdout','primary':'replace N07 leadlag difference by two primitive scores: stock-leading-industry and industry-leading-stock partial correlations, same 17 controls, same within-date rank transformation and date equal weighting. Exact N07 endpoint support and coefficient parity required. Four primary tests (two scores x five-day net and industry log excess), Bonferroni4, 5000 circular60 full-calendar bootstrap, min100 dates, full-rank normalized gram condition<=1e9 and >=2500 valid draws. Effect .5*coefficient. Ranking is nonlinear; two coefficients do not algebraically decompose original rank coefficient. Neither direction identifies causal influence.','secondary':'future gross industry log return inferred from net and excess identity, tail probabilities and periods/leave-block-out descriptive only; no extra significance tests, no sign-flipping rule, no lag/window or threshold search. Fixed historical data repeatedly explored, no account or prospective claims. If no robust independent benefit, close current leadership mechanism branch.'})
+          N=len(M);P=len(cols);P0=len(original);ix={d:k for k,d in enumerate(M.date)};block=M.block.to_numpy()
+          rng=np.random.default_rng(520918)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def rank(x):return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def moments(x,y):
+              X=np.column_stack([rank(x[:,j]) for j in range(x.shape[1])])
+              X-=X.mean(axis=0);Y=y-y.mean()
+              return X.T@X/len(x),X.T@Y/len(x)
+          def fit(g,h,n,minimum=100):
+              if n<minimum:return None
+              scale=np.sqrt(np.diag(g))
+              if not (scale>0).all():return None
+              gn=g/scale[:,None]/scale[None,:]
+              if np.linalg.matrix_rank(gn)!=len(scale) or np.linalg.cond(gn)>1e9:return None
+              return np.linalg.solve(gn,h/scale)/scale
+          def weighted(G,H,K,w,minimum=100):
+              return fit(np.einsum('i,ijk->jk',w,G),np.einsum('i,ij->j',w,H),int(((w>0)&K).sum()),minimum)
+          expected={'net':(698,2276,-.006100373184227608),'iexc':(697,2273,-.004982837531466485)}
+          for y in ('net','iexc','future_industry_log','tail10','loss8'):
+              G=np.zeros((N,P,P));H=np.zeros((N,P));G0=np.zeros((N,P0,P0));H0=np.zeros((N,P0));K=np.zeros(N,bool);qa=Counter()
+              for date,g0 in C.groupby('date',sort=True):
+                  qa['signal_dates']+=1;qa['signal_events']+=len(g0)
+                  finite=np.isfinite(g0[original].to_numpy(float)).all(axis=1)
+                  g=g0[finite];qa['feature_excluded_events']+=int((~finite).sum())
+                  if len(g)<2:qa['insufficient_feature_dates']+=1;continue
+                  x0=g[original].to_numpy(float)
+                  if np.unique(x0[:,0]).size<2:qa['constant_scores']+=1;continue
+                  Y=g[y].to_numpy(float)
+                  if not np.isfinite(Y).all():qa['missing_outcome_dates']+=1;continue
+                  X=g[cols].to_numpy(float);assert np.isfinite(X).all()
+                  k=ix[date];G[k],H[k]=moments(X,Y);G0[k],H0[k]=moments(x0,Y)
+                  K[k]=True;qa['complete_dates']+=1;qa['complete_events']+=len(g)
+              assert K.sum()==qa['complete_dates']
+              g=G.sum(axis=0);h=H.sum(axis=0);b=fit(g,h,int(K.sum()))
+              b0=fit(G0.sum(axis=0),H0.sum(axis=0),int(K.sum()))
+              if y in expected:
+                  nd,ne,e=expected[y]
+                  assert qa['complete_dates']==nd and qa['complete_events']==ne and b0 is not None and abs(.5*b0[0]-e)<1e-10
+              emit('N08_QA',{'endpoint':y,'qa':dict(qa),'N07_original_effect':None if b0 is None else float(.5*b0[0]),'N07_parity':True if y in expected else None})
+              per={v:weighted(G,H,K,(block==v).astype(float),50) for v in sorted(set(block))}
+              loo={v:weighted(G,H,K,(block!=v).astype(float)) for v in sorted(set(block))}
+              boot=[]
+              if y in expected and b is not None:
+                  gs=(W@G.reshape(N,-1)).reshape(-1,P,P);hs=W@H;nd=(W>0)@K.astype(int)
+                  for j in range(len(W)):
+                      z=fit(gs[j],hs[j],int(nd[j]))
+                      if z is not None:boot.append(.5*z[:2])
+              for j,nm in enumerate(cols[:2]):
+                  def effect(z):return None if z is None else float(.5*z[j])
+                  u=fit(g[j:j+1,j:j+1],h[j:j+1],int(K.sum()))
+                  ci=np.quantile(np.asarray(boot)[:,j],[.025/4,1-.025/4]).tolist() if len(boot)>=2500 else None
+                  emit('N08_EFFECT',{'endpoint':y,'factor':nm,'dates':int(K.sum()),'events':qa['complete_events'],'adjusted_effect':effect(b),'unadjusted_same_support':None if u is None else float(.5*u[0]),'adjusted_ci':ci,'bootstrap_valid':len(boot),'periods':{v:effect(z) for v,z in per.items()},'leave_block_out':{v:effect(z) for v,z in loo.items()},'status':'PRIMARY' if ci is not None else 'DESCRIPTIVE_ONLY'})
+              np.savez_compressed('n08/'+y+'_stats.npz',G=G,H=H,G0=G0,H0=H0,known=K,dates=M.date.to_numpy(dtype='U10'),columns=np.array(cols))
+          emit('N08_COMPLETE',{'status':'historical mechanism diagnostic only; no promotion','reference_events':len(C)})
+          out.close()
+          PY
+          python -m py_compile n08/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u n08/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-n08
+          path: n08/
