@@ -1,0 +1,147 @@
+name: H520-SHALLOW-M06 rank translation and disagreement
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m06
+          cat > shallow_m06/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m06/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          # M05: sector-adjusted resilience versus absolute shallow, same common support.
+          A['sector_pull']=-A.N_industry_weakness
+          A['relative_pull']=A.N_pull_excess
+          assert np.allclose(A.relative_pull,A.N_stock_resilience-A.sector_pull,atol=1e-12,rtol=0,equal_nan=True)
+          emit('M06_PROTOCOL',{'scope':'same BASE01 and RSI02 artifacts, historical development through 2026-09-24 only; post-M05 diagnostic, no new prices or holdout','question':'Why is relative resilience regression slope stronger while absolute shallow top pick performs better? Compare fixed equal-mass quintiles, winner overlap, and rank-disagreement dates.','design':'exact M05 common complete daily cohorts; >=2 candidates; top-rank ties uniform; absolute and relative each rank on same universe; >=5 candidates for common fractional quintile curves with tie interval weights. Report top-minus-bottom, top-minus-uniform, relative-minus-absolute each quintile, and two expected winner returns on all dates and discordant dates (overlap of selection distributions <1). Decompose paired top-pick return difference into relative-only minus absolute-only probability mass, not causal attribution. On discordant dates report own drawdown, industry pull, relative pull, ATR, prior impulse, rank positions and tail outcomes using the same winner probabilities. 5000 circular60-session calendar bootstrap nominal 95% for fixed net and industry excess comparisons. No best bin selection, no parameter fit, no account replay, no new rules.','limits':'repeated historical discovery, complete-case selection, small subsets and multiple descriptive comparisons. Relative pull uses stock-specific anchor interval; not proof of flow or causal effect.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520930)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def weights(v):
+              n=len(v);lo=(pd.Series(v).rank(method='min').to_numpy()-1)/n
+              hi=pd.Series(v).rank(method='max').to_numpy()/n
+              b=np.arange(6)/5
+              w=np.maximum(0,np.minimum(hi[:,None],b[None,1:])-np.maximum(lo[:,None],b[None,:-1]))/(hi-lo)[:,None]
+              assert np.allclose(w.sum(axis=1),1) and np.allclose(w.sum(axis=0),n/5)
+              return w/(n/5)
+          def pick(v):
+              z=v==v.max();return z.astype(float)/z.sum()
+          def stat(d):
+              v=np.zeros(N);q=np.zeros(N);k=np.array([ix[x] for x in d.index]);v[k]=d.to_numpy(float);q[k]=1
+              den=W@q;ok=den>0;boot=(W@v)[ok]/den[ok]
+              return np.quantile(boot,[.025,.975]).tolist() if len(d)>=100 else None
+          features=['shallow','sector_pull','relative_pull']+cols[1:]
+          diagnostics=['N_drawdown','sector_pull','relative_pull','atr','N_impulse','N_pull_turn','N_peak_age']
+          records=[];curves=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              for day,g in B.groupby('date',sort=True):
+                  x=g[features].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():continue
+                  a=pick(x[:,0]);b=pick(x[:,2]);overlap=np.minimum(a,b).sum()
+                  ra=pd.Series(x[:,0]).rank(method='average').to_numpy()/len(g)
+                  rb=pd.Series(x[:,2]).rank(method='average').to_numpy()/len(g)
+                  z=np.column_stack([g[diagnostics].to_numpy(float),ra,rb])
+                  names=diagnostics+['absolute_rank','relative_rank']
+                  rec={'pool':pool,'date':day,'block':str(g.block.iloc[0]),'n':len(g),'overlap':float(overlap)}
+                  for k,v in enumerate(Y):
+                      rec['abs_'+v]=float(a@y[:,k]);rec['rel_'+v]=float(b@y[:,k]);rec['uniform_'+v]=float(y[:,k].mean())
+                      rec['delta_'+v]=float((b-a)@y[:,k])
+                      mass=1-overlap
+                      if mass>1e-12:
+                          aa=np.maximum(a-b,0);bb=np.maximum(b-a,0)
+                          assert abs(aa.sum()-mass)<1e-10 and abs(bb.sum()-mass)<1e-10
+                          rec['abs_only_'+v]=float(aa@y[:,k]/mass);rec['rel_only_'+v]=float(bb@y[:,k]/mass)
+                          assert abs(rec['delta_'+v]-mass*(rec['rel_only_'+v]-rec['abs_only_'+v]))<1e-12
+                  for k,v in enumerate(names):
+                      rec['abs_'+v]=float(a@z[:,k]);rec['rel_'+v]=float(b@z[:,k])
+                  records.append(rec)
+                  if len(g)>=5:
+                      for name,score in [('ABSOLUTE',x[:,0]),('RELATIVE',x[:,2])]:
+                          w=weights(score);v=w.T@y
+                          for q in range(5):
+                              curves.append({'pool':pool,'date':day,'block':rec['block'],'name':name,'q':q+1,**dict(zip(Y,v[q]))})
+          D=pd.DataFrame(records);C=pd.DataFrame(curves)
+          for pool,g in D.groupby('pool'):
+              g=g.set_index('date');expected=(1264,-.003031204120019388,-.004076724114378425) if pool=='RAW' else (1146,-.00245665601604533,-.003397635157728287)
+              assert len(g)==expected[0] and abs(g.abs_net.mean()-expected[1])<1e-12 and abs(g.rel_net.mean()-expected[2])<1e-12
+              emit('M06_QA',{'pool':pool,'dates':len(g),'events':int(g.n.sum()),'mean_overlap':float(g.overlap.mean()),'identical_dates':int((g.overlap>=1-1e-12).sum()),'disjoint_dates':int((g.overlap<1e-12).sum()),'parity_M05':True})
+              for label,h in [('ALL',g),('DISAGREE',g[g.overlap<1-1e-12]),('DISJOINT',g[g.overlap<1e-12])]:
+                  emit('M06_FEATURES',{'pool':pool,'subset':label,'dates':len(h),'absolute':{v:float(h['abs_'+v].mean()) for v in names},'relative':{v:float(h['rel_'+v].mean()) for v in names}})
+                  for y in Y:
+                      d=h['delta_'+y]
+                      emit('M06_PICK',{'pool':pool,'subset':label,'endpoint':y,'dates':len(h),'absolute':float(h['abs_'+y].mean()),'relative':float(h['rel_'+y].mean()),'delta':float(d.mean()),'nominal_ci_descriptive':stat(d) if y in ('net','iexc') else None,'period_delta':h.groupby('block')['delta_'+y].mean().to_dict()})
+              c=C[C.pool.eq(pool)]
+              for name,h in c.groupby('name'):
+                  for q,z in h.groupby('q'):
+                      emit('M06_QUINTILE',{'pool':pool,'name':name,'q':int(q),'dates':len(z),'means':{v:float(z[v].mean()) for v in Y}})
+                  p=h.pivot(index='date',columns='q',values=Y)
+                  for y in Y:
+                      d=p[y][5]-p[y][1]
+                      emit('M06_SPREAD',{'pool':pool,'name':name,'endpoint':y,'dates':len(d),'delta':float(d.mean()),'nominal_ci_descriptive':stat(d) if y in ('net','iexc') else None})
+              p=c.pivot(index=['date','q'],columns='name',values=Y)
+              for q,h in p.groupby(level='q'):
+                  h=h.droplevel('q')
+                  for y in ('net','iexc'):
+                      d=h[y]['RELATIVE']-h[y]['ABSOLUTE']
+                      emit('M06_CURVE_DELTA',{'pool':pool,'q':int(q),'endpoint':y,'dates':len(d),'delta':float(d.mean()),'nominal_ci_descriptive':stat(d)})
+          D.to_csv('shallow_m06/winner_diagnostics.csv.gz',index=False,compression='gzip')
+          C.to_csv('shallow_m06/curve.csv.gz',index=False,compression='gzip')
+          emit('M06_COMPLETE',{'status':'historical rank translation diagnostic only; no promotion','winner_rows':len(D),'curve_rows':len(C)})
+          out.close()
+
+          PY
+          python -m py_compile shallow_m06/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m06/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m06
+          path: shallow_m06/
