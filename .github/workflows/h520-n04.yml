@@ -1,0 +1,125 @@
+name: H520-N04 resilience decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-n04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decomposition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-n03
+          run-id: 48759010432
+          github-token: ${{ github.token }}
+          path: n03_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: calendar_input
+      - name: Decompose historical resilience into own and industry legs
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p n04
+          cat > n04/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from collections import Counter
+          from pathlib import Path
+          out=open('n04/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name)
+              return pd.read_csv(p[0],float_precision='round_trip')
+          C=read('n03_input','events.csv.gz')
+          M=read('calendar_input','market_daily.csv')
+          assert len(C)==3322 and C.F60.sum()==690 and C.cooled.eq(1).all() and C.N_flag.eq(1).all()
+          assert not C.duplicated(['date','code']).any() and len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(C.date)<=set(M.date)
+          C['stock_resilience']=np.log1p(-C.N_drawdown)
+          C['industry_weakness']=C.N_pull_excess-C.stock_resilience
+          C['stock_net_log']=np.log1p(C.net)
+          C['future_industry_log']=C.stock_net_log-C.iexc
+          assert np.isfinite(C.stock_resilience).all()
+          known=C.N_pull_excess.notna()
+          assert np.allclose(C.loc[known,'stock_resilience']+C.loc[known,'industry_weakness'],C.loc[known,'N_pull_excess'],atol=1e-12,rtol=0)
+          controls=['N_repair_excess','N_retention','N_peak_turn','N_impulse','N_peak_age','N_pull_age','turn20','amount20','atr','room60','g5','prior15','limit60','N_volume_ratio']
+          cols=['stock_resilience','industry_weakness']+controls
+          original=['N_pull_excess','N_drawdown']+controls
+          ys=['stock_net_log','future_industry_log','iexc']
+          emit('N04_PROTOCOL',{'scope':'artifact-only historical development, exact N03 N-like cohort, no new market or holdout data','identity':'past relative pullback log return = own stock peak-to-trough log return + negative industry peak-to-trough log return; future net stock log return = future gross leave-one-out industry log return + net industry excess log return. N01 anchors are stock-specific; industry leg is a stock-specific window, not common industry timing score.','primary':'replace N03 relative pullback and drawdown covariates with their two primitive legs, stock_resilience and industry_weakness. Same 14 controls, including repair and volume ratio. Within-date percentile ranks, equal date weights, common feature and all three outcome support, full-rank normalized gram <=1e9, min100 complete dates; six tests jointly Bonferroni, 5000 circular60 full-calendar bootstrap, >=2500 valid draws. Effect .5*coefficient (75th-25th rank). This is association, not causal decomposition of the original relative rank coefficient; ranking is nonlinear.','secondary':'reproduce N03 original design on same support, both three log outcomes and simple net; its industry excess and sample must exactly match N03. Descriptive period and leave-period-out effects, no strategy or cutoff search. Future industry is inferred algebraically from the exact N03 excess benchmark, not independently downloaded. Industry leg may reflect sector mean reversion or stock-relative positioning. Historical sample reused.'})
+          N=len(M);P=len(cols);ix={d:k for k,d in enumerate(M.date)};block=M.block.to_numpy()
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def stats(x,y):
+              X=np.column_stack([rank(x[:,j]) for j in range(x.shape[1])])
+              X=X-X.mean(axis=0);Y=y-y.mean(axis=0)
+              return X.T@X/len(x),X.T@Y/len(x)
+          assert np.allclose(rank([1,2,2,4]),[-.375,0,0,.375])
+          # Check exact outcome identity in the fitted sufficient-statistics system.
+          G=np.zeros((N,P,P));H=np.zeros((N,P,3));G0=np.zeros_like(G);H0=np.zeros((N,P,4));K=np.zeros(N,bool);qa=Counter()
+          for day,g0 in C.groupby('date',sort=True):
+              qa['signal_dates']+=1;qa['signal_events']+=len(g0)
+              finite=np.isfinite(g0[original].to_numpy(float)).all(axis=1)
+              g=g0[finite];qa['feature_excluded_events']+=int((~finite).sum())
+              if len(g)<2:qa['insufficient_feature_dates']+=1;continue
+              if all(g[n].nunique()<2 for n in ('N_pull_excess','N_repair_excess')):qa['constant_scores']+=1;continue
+              y=g[ys].to_numpy(float)
+              if not np.isfinite(y).all():qa['missing_outcome_dates']+=1;continue
+              x=g[cols].to_numpy(float);x0=g[original].to_numpy(float)
+              assert np.isfinite(x).all() and np.allclose(y[:,0],y[:,1]+y[:,2],rtol=0,atol=1e-12)
+              k=ix[day];G[k],H[k]=stats(x,y);G0[k],H0[k]=stats(x0,np.column_stack([y,g.net.to_numpy(float)]))
+              K[k]=True;qa['complete_dates']+=1;qa['complete_events']+=len(g)
+          assert qa['complete_dates']==327 and qa['complete_events']==916 and qa['feature_excluded_events']==1862
+          assert np.allclose(H[:,:,0],H[:,:,1]+H[:,:,2],atol=1e-12,rtol=0)
+          def fit(g,h,n,minimum=100):
+              if n<minimum:return None
+              scale=np.sqrt(np.diag(g))
+              if not (scale>0).all():return None
+              gn=g/scale[:,None]/scale[None,:]
+              if np.linalg.matrix_rank(gn)!=len(scale) or np.linalg.cond(gn)>1e9:return None
+              return np.linalg.solve(gn,h/scale[:,None])/scale[:,None]
+          def weighted(g,h,w,minimum=100):
+              return fit(np.einsum('i,ijk->jk',w,g),np.einsum('i,ijk->jk',w,h),int(((w>0)&K).sum()),minimum)
+          b=weighted(G,H,np.ones(N));b0=weighted(G0,H0,np.ones(N))
+          assert b0 is not None and abs(.5*b0[0,2]-.010281804916125164)<1e-10
+          emit('N04_QA',{'N03_industry_excess_exact':True,'counts':dict(qa),'original_effects_common_support':{y:float(.5*b0[0,j]) for j,y in enumerate(ys+['simple_net'])},'primary_full_rank':b is not None,'period_dates':{str(v):int((K&(block==v)).sum()) for v in sorted(set(block))}})
+          rng=np.random.default_rng(520914)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          boot=[]
+          if b is not None:
+              assert np.allclose(b[:,0],b[:,1]+b[:,2],atol=1e-10,rtol=0)
+              gs=(W@G.reshape(N,-1)).reshape(-1,P,P);hs=(W@H.reshape(N,-1)).reshape(-1,P,3)
+              nd=(W>0)@K.astype(int)
+              for i in range(len(W)):
+                  z=fit(gs[i],hs[i],int(nd[i]))
+                  if z is not None:
+                      assert np.allclose(z[:,0],z[:,1]+z[:,2],atol=1e-9,rtol=0)
+                      boot.append(.5*z[:2,:])
+          per={v:weighted(G,H,(block==v).astype(float),50) for v in sorted(set(block))}
+          loo={v:weighted(G,H,(block!=v).astype(float)) for v in sorted(set(block))}
+          for i,name in enumerate(cols[:2]):
+              for j,y in enumerate(ys):
+                  def effect(z):return None if z is None else float(.5*z[i,j])
+                  ci=np.quantile(np.asarray(boot)[:,i,j],[.025/6,1-.025/6]).tolist() if len(boot)>=2500 else None
+                  emit('N04_EFFECT',{'factor':name,'endpoint':y,'effect':effect(b),'adjusted_ci':ci,'bootstrap_valid':len(boot),'periods':{v:effect(z) for v,z in per.items()},'leave_block_out':{v:effect(z) for v,z in loo.items()},'status':'PRIMARY' if ci is not None else 'NO_INFERENCE'})
+          np.savez_compressed('n04/stats.npz',G=G,H=H,G_original=G0,H_original=H0,known=K,dates=M.date.to_numpy(dtype='U10'),columns=np.array(cols),outcomes=np.array(ys))
+          emit('N04_COMPLETE',{'dates':int(K.sum()),'events':qa['complete_events'],'bootstrap_valid':len(boot),'status':'historical attribution only; no strategy change'})
+          out.close()
+          PY
+          python -m py_compile n04/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u n04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-n04
+          path: n04/
