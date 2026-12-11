@@ -1,0 +1,197 @@
+name: H520-BASE05 rank pool calendar decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-base05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base04
+          run-id: 48790095009
+          github-token: ${{ github.token }}
+          path: ref04
+      - name: Prepare exact parent engine
+        run: |
+          mkdir -p base05
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          start=s.index(marker)+len(marker)
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          anchor="original_select=select\n"
+          assert code.count(anchor)==1
+          code=code[:code.index(anchor)+len(anchor)]
+          extra=r'''
+          # BASE04: account replay, original engine untouched, independent raw selection.
+          from pathlib import Path
+          pp=list(Path('base_input').rglob('events.csv.gz'));assert len(pp)==1
+          B=pd.read_csv(pp[0],float_precision='round_trip')
+          assert len(B)==12558 and B.cooled.sum()==8204 and B.F60.sum()==1624 and not B.duplicated(['date','code']).any()
+          raw_ids=np.flatnonzero(raw_mask(q,gg,False)&(I>=first)&(I<last))
+          K=pd.DataFrame({'eid':raw_ids,'date':[str(dates[int(I[e])].date()) for e in raw_ids],'code':[codes[int(S[e])] for e in raw_ids]})
+          assert not K.duplicated(['date','code']).any()
+          # Key representation is normalized explicitly; fail closed on missing key parity.
+          def norm(x):
+              z=str(x).lower().replace('.','')
+              if z.startswith(('sh','sz')):z=z[2:]
+              assert z.isdigit() and len(z)<=6,z
+              return z.zfill(6)
+          K['key']=K.code.map(norm);B['key']=B.code.map(norm)
+          B=B[(B.date>=str(dates[first].date()))&(B.date<str(dates[last].date()))]
+          J=K.merge(B[['date','key','N_drawdown','N_volume_ratio','turn20','atr','F60']],on=['date','key'],how='left',validate='one_to_one',indicator=True)
+          assert len(J)==len(K) and (J._merge=='both').sum()==len(B)
+          e=J.loc[J._merge=='both','eid'].to_numpy(int)
+          z=J[J._merge=='both']
+          assert np.allclose(A[e,2],z.turn20,atol=1e-10,rtol=0)
+          assert np.allclose(volatility[e],z.atr,atol=1e-10,rtol=0)
+          shallow=np.full(len(A),np.nan);volume=np.full(len(A),np.nan)
+          shallow[e]=-z.N_drawdown.to_numpy(float);volume[e]=z.N_volume_ratio.to_numpy(float)
+          assert np.isfinite(shallow[e]).all() and np.isfinite(volume[e]).all()
+          rank_scores['BASE_SHALLOW']=shallow;rank_scores['BASE_VOLUME']=volume
+          # Same FIXED20 parent pool and same conditional F60 admission function.
+          pp=list(Path('ref04').rglob('summary.json'));assert len(pp)==1
+          ref04=pd.read_json(pp[0])
+          assert len(ref04)==108
+          conditional['BASE_F_SHALLOW']=('H',None,'BASE_SHALLOW')
+          audit_rules['BASE_F_SHALLOW']=f60
+          conditional['BASE_F_VOLUME']=('H',None,'BASE_VOLUME')
+          audit_rules['BASE_F_VOLUME']=f60
+          # In conditional sort_key missing scores must not sort unpredictably.
+          # Scores are finite where known, -inf otherwise; same missing-last and tie order as BASE04.
+          rank_scores['BASE_SHALLOW']=np.where(np.isfinite(shallow),shallow,-np.inf)
+          rank_scores['BASE_VOLUME']=np.where(np.isfinite(volume),volume,-np.inf)
+          arms=[('F_ATR','F60','ALL'),('F_SHALLOW','BASE_F_SHALLOW','ALL'),('F_VOLUME','BASE_F_VOLUME','ALL'),('B_ATR_FDAY','HIGH_ATR','F_DAY'),('B_SHALLOW_FDAY','BASE_SHALLOW','F_DAY'),('B_VOLUME_FDAY','BASE_VOLUME','F_DAY'),('B_ATR_ALL','HIGH_ATR','ALL'),('B_SHALLOW_ALL','BASE_SHALLOW','ALL'),('B_VOLUME_ALL','BASE_VOLUME','ALL')]
+          def pools05(beg,end):
+              sel=original_select(q,False,gg&(I>=beg)&(I<end))
+              d=defaultdict(list)
+              for e in sel:d[int(I[e])].append(int(e))
+              gated={k:conditional_pool(v,F) for k,v in d.items()}
+              for k,v in d.items():
+                  assert conditional_pool(v,'BASE_F_SHALLOW')==gated[k]
+                  assert conditional_pool(v,'BASE_F_VOLUME')==gated[k]
+              cal=np.zeros(len(dates),bool)
+              cal[[k for k,v in gated.items() if v]]=True
+              return sel,d,gated,cal
+          def replay05(rank,gate,beg,end,bps,mode,cal):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('BASE05',q,'BASE05',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,cal if gate=='F_DAY' else None,1,None,None,5,False,False)
+              finally:
+                  initial=20000.;cost_floor=0.;budget_policy=None
+              if gate=='F_DAY' or rank in (F,'BASE_F_SHALLOW','BASE_F_VOLUME'):
+                  assert all(cal[int(k)] for k,*_ in z['budget_log'])
+              return z
+          sel,d,gated,cal=pools05(first,last)
+          assert len(sel)==2651 and sum(cal)==311 and sum(map(len,gated.values()))==573
+          emit('BASE05_PROTOCOL',{'scope':'2025-01-02..2026-09-24 reused historical development only; fixed20 cooldown all arms; same parent engine and no new thresholds or weights','design':'3x3 rank by opportunity pool: original F60 candidate membership, full B02 candidates only on F60-admitted dates, and full B02 on all dates; ATR, shallow drawdown and volume ratio each. For F-day comparison, calendar rebuilt using original F60 on same boundary-specific cooled cohort before execution and any outcome; not actual F60 order dates. No selection based on later fills. Full pool missing score ranks last as in BASE04. Original F60 score order and other tie-breakers unchanged. Endogenous position paths remain distinct.','primary':'same 20k single-slot fixed notional, 50bps each side, next-open and STOP8, signal+5 exit, lots and min5 fees. Full and year resets, 20bps and compound sensitivities, 20 start offsets fixed50. Exact BASE04 ledger and return parity on original four overlapping fixed20 arms in all 12 period/cost/mode cells.','attribution':'paired closed-trade key code/entry, common PnL difference, strategy-only PnL, residual including terminal marks; identity only, not causal. Three step algebra: F rank change, full pool expansion on F dates, additional calendar access; path effects depend on ordering. No new strategy promotion, no independent inference.','limits':'historical post-selection, repeated offset overlap, calendar permission differs from actual order/fill times, account path and affordability endogenous; no December/prospective/holdout data.'})
+          def summary05(z):
+              tr=np.array([t['ret'] for t in z['trades']],float)
+              return {'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'buys':z['buys'],'sells':z['sells'],'win':z['trade_win'],'exposure':z['avg_exposure'],'top2_removed':z['without_top_two_pnl_return'],'tail10':int((tr>=.10).sum()),'loss8':int((tr<=-.08).sum()),'ledger_hash':z['ledger_hash'],'order_dates':len(set(int(k) for k,*_ in z['budget_log']))}
+          refmap={'F_ATR':F,'B_ATR_ALL':'HIGH_ATR','B_SHALLOW_ALL':'BASE_SHALLOW','B_VOLUME_ALL':'BASE_VOLUME'}
+          def parity(z,name,period,bps,mode):
+              if name not in refmap:return
+              v=ref04[(ref04.period==period)&(ref04['mode']==mode)&(ref04.bps==bps)&(ref04.cooldown=='FIXED20')&(ref04['rank']==refmap[name])]
+              assert len(v)==1
+              assert abs(z['return']-float(v.iloc[0]['return']))<1e-9 and z['ledger_hash']==v.iloc[0].ledger_hash,(name,period,bps,mode)
+          def attribution(base,alt):
+              def trades(z):
+                  d={(t['code'],t['entry']):t['pnl'] for t in z['trades']}
+                  assert len(d)==len(z['trades'])
+                  return d
+              a=trades(base);b=trades(alt);common=set(a)&set(b)
+              common_delta=sum(b[k]-a[k] for k in common)
+              add=sum(b[k] for k in set(b)-set(a));remove=-sum(a[k] for k in set(a)-set(b))
+              residual=(alt['return']-base['return'])*20000-common_delta-add-remove
+              return {'shared_trades':len(common),'baseline_only':len(set(a)-set(b)),'alternative_only':len(set(b)-set(a)),'common_pnl_delta':common_delta,'alternative_only_pnl':add,'baseline_only_pnl_removed':remove,'terminal_residual_delta':residual,'total_pnl_delta':(alt['return']-base['return'])*20000}
+          rows=[];trade_rows=[];attributions=[];decomp=[];parity_checks=0
+          for period,beg,end in [('FULL',first,last),('2025',first,split),('2026',split,last)]:
+              ss,dd,ggate,cc=pools05(beg,end)
+              for mode in ('FIXED','COMPOUND'):
+                  for bps in (50,20):
+                      results={}
+                      for name,rank,gate in arms:
+                          z=replay05(rank,gate,beg,end,bps,mode,cc)
+                          parity(z,name,period,bps,mode);parity_checks+=int(name in refmap)
+                          results[name]=z
+                          row={'period':period,'mode':mode,'bps':bps,'arm':name,'eligible_dates':int(cc.sum()) if gate=='F_DAY' or rank in conditional else len(dd),**summary05(z)}
+                          rows.append(row)
+                          if mode=='FIXED' and bps==50 or period=='FULL':emit('BASE05_ACCOUNT',row)
+                          else:out.write(json.dumps({'tag':'BASE05_ACCOUNT','result':row},allow_nan=False)+'\n')
+                          if period=='FULL' and mode=='FIXED' and bps==50:
+                              for t in z['trades']:trade_rows.append({'arm':name,**t})
+                      base=results['F_ATR']
+                      for fct in ('SHALLOW','VOLUME','ATR'):
+                          f=results['F_'+fct]['return']
+                          b=results['B_'+fct+'_FDAY']['return']
+                          a=results['B_'+fct+'_ALL']['return']
+                          r={'period':period,'mode':mode,'bps':bps,'factor':fct,'rank_within_F':f-base['return'],'pool_expansion_on_F_dates':b-f,'calendar_expansion':a-b,'total':a-base['return']}
+                          assert abs(sum(r[k] for k in ('rank_within_F','pool_expansion_on_F_dates','calendar_expansion'))-r['total'])<1e-12
+                          decomp.append(r)
+                          if mode=='FIXED' and bps==50:emit('BASE05_DECOMP',r)
+                      if period=='FULL' and mode=='FIXED' and bps==50:
+                          for name,z in results.items():
+                              if name=='F_ATR':continue
+                              row={'arm':name,**attribution(base,z)}
+                              attributions.append(row);emit('BASE05_ATTRIBUTION',row)
+          assert parity_checks==48
+          offsets=[]
+          for offset in range(20):
+              ss,dd,ggate,cc=pools05(first+offset,last)
+              for name,rank,gate in arms:
+                  z=replay05(rank,gate,first+offset,last,50,'FIXED',cc)
+                  offsets.append({'offset':offset,'arm':name,'return':z['return'],'mdd':z['mdd'],'sells':z['sells']})
+          D=pd.DataFrame(offsets);ref=D[D.arm.eq('F_ATR')].set_index('offset')
+          for name,_,_ in arms:
+              g=D[D.arm.eq(name)].set_index('offset');delta=g['return']-ref['return']
+              emit('BASE05_OFFSETS',{'arm':name,'offsets':len(g),'delta_median':float(delta.median()),'delta_min':float(delta.min()),'delta_max':float(delta.max()),'beat_count':int((delta>1e-10).sum()),'mdd_signed_delta_median':float((g.mdd-ref.mdd).median())})
+          pd.DataFrame(rows).to_json('base05/summary.json',orient='records')
+          D.to_csv('base05/offsets.csv',index=False)
+          pd.DataFrame(trade_rows).to_csv('base05/trades.csv',index=False)
+          pd.DataFrame(decomp).to_csv('base05/decomposition.csv',index=False)
+          pd.DataFrame(attributions).to_csv('base05/attribution.csv',index=False)
+          emit('BASE05_COMPLETE',{'accounts':len(rows),'offset_accounts':len(offsets),'exact_BASE04_parity':parity_checks,'status':'historical path diagnostic only; no promotion'})
+          out.close()
+          '''
+          code+=textwrap.dedent(extra)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('base05',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('base05/results.jsonl','w')")
+          compile(code,'base04_embedded','exec')
+          Path('base05/experiment.py').write_text(code)
+          print('BASE05_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay exact engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u base05/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-base05
+          path: base05/
