@@ -1,0 +1,180 @@
+name: H520-MISS02 structural cooldown and room ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-miss02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare exact parent engine
+        run: |
+          mkdir -p miss02
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          start=s.index(marker)+len(marker)
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          anchor="original_select=select\n"
+          assert code.count(anchor)==1
+          code=code[:code.index(anchor)+len(anchor)]
+          extra=r'''
+          # MISS02: independent, predeclared 2 x 4 ablation on unchanged execution.
+          def reset_dates(raw,weak):
+              # A valid weakening session must occur strictly after last admitted
+              # signal and before new candidate. At least 5 exchange sessions apart.
+              # Ordinary 20-session release always remains available.
+              ans=[];last_sig=-10000;last_weak=-10000
+              for k in range(len(raw)):
+                  if raw[k] and (k-last_sig>=20 or (k-last_sig>=5 and last_sig<last_weak<k)):
+                      ans.append(k);last_sig=k
+                  if weak[k]:last_weak=k
+              return ans
+          t=np.zeros(45,bool);t[[0,3,5,6,10,11,29,30,31]]=True
+          w=np.zeros(45,bool);w[[2,6,30]]=True
+          assert reset_dates(t,w)==[0,5,10,30]
+          t=np.zeros(30,bool);t[[0,5,19,20,21]]=True;w=np.zeros(30,bool);w[5]=True
+          assert reset_dates(t,w)==[0,19]
+          def weak_session(si):
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              prev=lag(ma5,1)
+              prev_normal=lag(normal.astype(float),1)==1
+              return normal&prev_normal&~bridge&(lag(bridge.astype(float),1)==0)&np.isfinite(ac)&np.isfinite(ma5)&np.isfinite(prev)&(ac<ma5)&(ma5<=prev)
+          # Precompute close-known weakening flags; no position or future-fill dependency.
+          weak_by_si={int(si):weak_session(int(si)) for si in np.unique(S[gg])}
+          def reset_select(p,strict=False,group=None):
+              mask=raw_mask(p,gg if group is None else group,strict)
+              ids=np.flatnonzero(mask)
+              chosen=[]
+              for si in np.unique(S[ids]):
+                  es=ids[S[ids]==si]
+                  raw=np.zeros(len(dates),bool);raw[I[es]]=True
+                  hit=reset_dates(raw,weak_by_si[int(si)])
+                  e=es[np.isin(I[es],hit)]
+                  assert len(e)==len(hit)
+                  chosen.extend(e.tolist())
+              return np.array(sorted(chosen),int)
+          def finite_room(ids):
+              ids=np.asarray(ids,int)
+              return ids[np.isfinite(A[ids,43])]
+          def singleton(ids):
+              ids=finite_room(ids)
+              return ids if len(ids)==1 else f60(ids)
+          score=np.full(len(A),np.nan)
+          rank_scores['ROOM_ATR_SOFT']=score
+          def soft_room(ids):
+              ids=finite_room(ids)
+              if len(ids):
+                  assert np.isfinite(volatility[ids]).all()
+                  ar=pd.Series(volatility[ids]).rank(pct=True,method='average').to_numpy()
+                  rr=pd.Series(-A[ids,43]).rank(pct=True,method='average').to_numpy()
+                  score[ids]=(ar+rr)/2
+              return ids
+          conditional['F_SINGLE']=('H',None,'HIGH_ATR');audit_rules['F_SINGLE']=singleton
+          conditional['F_SOFT']=('H',None,'ROOM_ATR_SOFT');audit_rules['F_SOFT']=soft_room
+          conditional['F_NO_ROOM']=('H',None,'HIGH_ATR');audit_rules['F_NO_ROOM']=finite_room
+          rules={'ORIGINAL':F,'SINGLE':'F_SINGLE','SOFT':'F_SOFT','NO_ROOM':'F_NO_ROOM'}
+          def pools_for(cd,r,beg,end):
+              pick=original_select if cd=='FIXED20' else reset_select
+              sel=pick(q,False,gg&(I>=beg)&(I<end))
+              raw=defaultdict(list)
+              for e in sel:raw[int(I[e])].append(int(e))
+              return sel,{k:conditional_pool(ids,r) for k,ids in raw.items()}
+          base,ref=pools_for('FIXED20',F,first,last)
+          assert len(base)==2651 and sum(map(len,ref.values()))==573 and sum(bool(v) for v in ref.values())==311
+          raw=defaultdict(list)
+          for e in base:raw[int(I[e])].append(int(e))
+          for k,ids in raw.items():
+              b=conditional_pool(ids,F);s=conditional_pool(ids,'F_SINGLE')
+              f=conditional_pool(ids,'F_NO_ROOM');soft=conditional_pool(ids,'F_SOFT')
+              assert set(b)<=set(s)<=set(f) and set(f)==set(soft)
+              if b:assert b==s
+              if len(f)==1:assert s==f and not b
+              if len(f)!=1:assert s==b
+          emit('MISS02_PROTOCOL',{'scope':'2025-01-02..2026-09-24 historical development only; no December cases or holdout used','factorial':'2 cooldowns x 4 ROOM policies. Same original B02 raw condition and same daily turnover upper half. RESET20 releases on normal clean close below MA5 with non-rising MA5 after previous admitted raw signal, strictly before new raw signal and at least 5 exchange sessions from prior signal; otherwise original 20-day cooldown. Missing days do not establish weakening. Cooldown applied before all other filters, not dependent on trades. ORIGINAL strict low ROOM median in finite high-turn pool >=2; SINGLE allows exactly one finite ROOM candidate, otherwise unchanged; SOFT all finite high-turn candidates, rank equal-weight average percentile of high ATR and low ROOM, tie by original turnover/amount/code; NO_ROOM all finite high-turn candidates sorted ATR. All preserve finite ROOM data eligibility.','primary':'same 20k single-slot fixed-notional original execution, 50bps side; 20bps fixed and compound sensitivity; yearly resets; 20 deterministic starting-session offsets at 50bps fixed (0..19), descriptive paired against original. No parameter search or inferential claim. Account metrics plus original raw/retained pool sizes, extra and lost dates, completed fills and top2 PnL stress.','limits':'retrospective selection on repeatedly explored sample. STOP8 close signal then next open; next open entry and signal+5 exit, original lots and fees. No change to formal prospective strategy. RESET is one explicit hypothesis, not optimized cooldown.'})
+          def replay02(cd,policy,beg,end,bps,mode):
+              global select,initial,cost_floor,budget_policy
+              r=rules[policy]
+              sel,pool=pools_for(cd,r,beg,end)
+              select=original_select if cd=='FIXED20' else reset_select
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('MISS02',q,'MISS02',gg,1,'STOP8',r,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:
+                  select=original_select;initial=20000.;cost_floor=0.;budget_policy=None
+              return z,sel,pool
+          def summarize(z,sel,pool):
+              tr=np.array([t['ret'] for t in z['trades']],float)
+              return {'signals':len(sel),'signal_dates':len(pool),'admitted':sum(map(len,pool.values())),'admitted_dates':sum(bool(v) for v in pool.values()),'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'calmar':z['cagr252']/abs(z['mdd']) if z['mdd']<0 else None,'buys':z['buys'],'sells':z['sells'],'win':z['trade_win'],'payoff':z['trade_payoff'],'mean_trade':float(tr.mean()) if len(tr) else None,'tail10':int((tr>=.10).sum()),'loss8':int((tr<=-.08).sum()),'exposure':z['avg_exposure'],'top2_removed':z['without_top_two_pnl_return'],'stress_return':z['stress_return'],'ledger_hash':z['ledger_hash']}
+          arms=[(cd,p) for cd in ('FIXED20','RESET20') for p in rules]
+          z,sel,pool=replay02('FIXED20','ORIGINAL',first,last,50,'FIXED')
+          assert abs(z['return']-1.5232678550344922)<1e-8
+          assert z['ledger_hash']=='b54b6749b3e3371d6c804984cc16285693f9106134bbbf3f9767c837641f41a3'
+          z20,_,_=replay02('FIXED20','ORIGINAL',first,last,20,'FIXED')
+          assert z20['ledger_hash']=='91a4baffe3a45d88cda82f8f184167b6f34725c0243c1d417508b274ba80485f'
+          emit('MISS02_QA',{'baseline_ledger_50_20_exact':True,'reset_synthetic_tests':2,'all_original_daily_room_subset_checks':True})
+          rows=[];ledger_rows=[];days_rows=[]
+          for period,beg,end in periods:
+              for mode in (('FIXED','COMPOUND') if period=='FULL' else ('FIXED',)):
+                  for bps in (50,20):
+                      for cd,p in arms:
+                          z,sel,pool=replay02(cd,p,beg,end,bps,mode)
+                          row={'period':period,'mode':mode,'bps':bps,'cooldown':cd,'room':p,**summarize(z,sel,pool)}
+                          if period=='FULL' and mode=='FIXED' and bps==50:
+                              old={k for k,v in ref.items() if v};new={k for k,v in pool.items() if v}
+                              row.update(extra_dates=len(new-old),lost_dates=len(old-new),added_raw_events=len(set(sel)-set(base)),lost_raw_events=len(set(base)-set(sel)))
+                              for k,v in pool.items():
+                                  for e in v:days_rows.append({'cooldown':cd,'room':p,'date':str(dates[k].date()),'code':codes[int(S[e])]})
+                              for tr in z['trades']:ledger_rows.append({'cooldown':cd,'room':p,**tr})
+                          rows.append(row);emit('MISS02_ACCOUNT',row)
+          offsets=[]
+          for offset in range(20):
+              for cd,p in arms:
+                  z,sel,pool=replay02(cd,p,first+offset,last,50,'FIXED')
+                  offsets.append({'offset':offset,'cooldown':cd,'room':p,'return':z['return'],'mdd':z['mdd'],'sells':z['sells']})
+          D=pd.DataFrame(offsets)
+          ref0=D[(D.cooldown=='FIXED20')&(D.room=='ORIGINAL')].set_index('offset')
+          for cd,p in arms:
+              g=D[(D.cooldown==cd)&(D.room==p)].set_index('offset')
+              delta=g['return']-ref0['return'];dd=g.mdd-ref0.mdd
+              emit('MISS02_OFFSETS',{'cooldown':cd,'room':p,'offsets':len(g),'return_delta_median':float(delta.median()),'return_delta_min':float(delta.min()),'return_delta_max':float(delta.max()),'beat_count':int((delta>1e-10).sum()),'mdd_delta_median':float(dd.median())})
+          pd.DataFrame(rows).to_json('miss02/summary.json',orient='records')
+          D.to_csv('miss02/offsets.csv',index=False)
+          pd.DataFrame(days_rows).to_csv('miss02/admitted.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(ledger_rows).to_csv('miss02/trades.csv',index=False)
+          emit('MISS02_COMPLETE',{'accounts':len(rows),'offset_accounts':len(offsets),'status':'development ablation only; no promotion'})
+          out.close()
+          '''
+          code+=textwrap.dedent(extra)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('miss02',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('miss02/results.jsonl','w')")
+          compile(code,'miss02_embedded','exec')
+          Path('miss02/experiment.py').write_text(code)
+          print('MISS02_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay exact engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u miss02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-miss02
+          path: miss02/
