@@ -1,0 +1,118 @@
+name: H520-SHALLOW-M07 peer return decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m07.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m07
+          cat > shallow_m07/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m07/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          # M05: sector-adjusted resilience versus absolute shallow, same common support.
+          A['sector_pull']=-A.N_industry_weakness
+          A['relative_pull']=A.N_pull_excess
+          assert np.allclose(A.relative_pull,A.N_stock_resilience-A.sector_pull,atol=1e-12,rtol=0,equal_nan=True)
+          emit('M07_PROTOCOL',{'scope':'existing BASE01 and RSI02 artifacts, development through 2026-09-24; no new prices, holdout or prospective use','question':'Does the absolute shallow top-pick advantage originate in subsequent peer industry returns or stock-specific industry excess?','identity':'for each valid event, log(1+net)=iexc+forward_peer_log, by exact definition of BASE01 industry excess. This is an accounting decomposition, not causal attribution. Sector window before signal is stock-specific peak-to-trough; subsequent peer return uses next open to signal+5 close.','design':'exact M06 common daily support and uniform top ties, both RAW and COOLED. Preserve net arithmetic parity; compute log return at event level before averaging. Compare absolute minus relative pick; partition difference into realized peer return and industry excess, compare each to uniform. Full and disagreement dates; 5000 circular60-session bootstrap nominal intervals. By period and leave-block-out. Report mean historical peer pull and forward peer log return; no new score or trading rule. No interpretation as signed flow.','limits':'peer benchmark is a nontradable equal-weight proxy with unverified PIT snapshot publication timing; selection of different securities changes peer portfolios, not a causal sector exposure decomposition. Reused historical and complete-case samples; no independent validation. Final mechanism synthesis after this fixed diagnostic; no further post-selection tuning.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520931)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def pick(v):
+              z=v==v.max();return z.astype(float)/z.sum()
+          def stat(d):
+              if len(d)<100:return None
+              v=np.zeros(N);q=np.zeros(N);k=np.array([ix[x] for x in d.index]);v[k]=d.to_numpy(float);q[k]=1
+              den=W@q;ok=den>0;boot=(W@v)[ok]/den[ok]
+              return np.quantile(boot,[.025,.975]).tolist()
+          features=['shallow','sector_pull','relative_pull']+cols[1:]
+          measures=['net','log_net','iexc','forward_peer','sector_pull']
+          records=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              for day,g in B.groupby('date',sort=True):
+                  x=g[features].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():continue
+                  a=pick(x[:,0]);b=pick(x[:,2]);u=np.full(len(g),1/len(g))
+                  assert (y[:,0]>-1).all()
+                  net=y[:,0];lg=np.log1p(net);exc=y[:,1];peer=lg-exc
+                  z=np.column_stack([net,lg,exc,peer,x[:,1]])
+                  rec={'pool':pool,'date':day,'block':str(g.block.iloc[0]),'n':len(g),'overlap':float(np.minimum(a,b).sum())}
+                  for name,w in [('abs',a),('rel',b),('uniform',u)]:
+                      for k,v in enumerate(measures):rec[name+'_'+v]=float(w@z[:,k])
+                      assert abs(rec[name+'_log_net']-rec[name+'_iexc']-rec[name+'_forward_peer'])<1e-12
+                  records.append(rec)
+          D=pd.DataFrame(records)
+          for pool,g in D.groupby('pool'):
+              g=g.set_index('date')
+              exp=(1264,-.003031204120019388,-.004076724114378425,402) if pool=='RAW' else (1146,-.00245665601604533,-.003397635157728287,309)
+              h=g[g.overlap<1-1e-12]
+              assert len(g)==exp[0] and abs(g.abs_net.mean()-exp[1])<1e-12 and abs(g.rel_net.mean()-exp[2])<1e-12 and len(h)==exp[3]
+              emit('M07_QA',{'pool':pool,'dates':len(g),'events':int(g.n.sum()),'disagreement_dates':len(h),'parity_M06':True})
+              for label,z in [('ALL',g),('DISAGREE',h)]:
+                  for a,b in [('abs','rel'),('abs','uniform'),('rel','uniform')]:
+                      d=z[[a+'_'+v for v in measures]].copy();d.columns=measures
+                      e=z[[b+'_'+v for v in measures]].copy();e.columns=measures
+                      d=d-e
+                      assert np.allclose(d.log_net,d.iexc+d.forward_peer,atol=1e-12,rtol=0)
+                      for v in measures:
+                          delta=d[v]
+                          emit('M07_EFFECT',{'pool':pool,'subset':label,'contrast':a+'-'+b,'metric':v,'dates':len(z),'mean_a':float(z[a+'_'+v].mean()),'mean_b':float(z[b+'_'+v].mean()),'delta':float(delta.mean()),'nominal_ci_descriptive':stat(delta),'periods':{p:float(delta[z.block.eq(p)].mean()) for p in sorted(z.block.unique())},'loo':{p:float(delta[~z.block.eq(p)].mean()) for p in sorted(z.block.unique())}})
+          D.to_csv('shallow_m07/paired_decomposition.csv.gz',index=False,compression='gzip')
+          emit('M07_COMPLETE',{'status':'historical accounting attribution only; no promotion','rows':len(D)})
+          out.close()
+
+          PY
+          python -m py_compile shallow_m07/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m07/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m07
+          path: shallow_m07/
