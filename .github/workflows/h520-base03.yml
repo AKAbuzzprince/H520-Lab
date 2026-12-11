@@ -1,0 +1,141 @@
+name: H520-BASE03 factor redundancy and minimal combinations
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-base03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base02
+          run-id: 48788872206
+          github-token: ${{ github.token }}
+          path: ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed common-support redundancy and combination diagnostics
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p base03
+          cat > base03/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('base03/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name)
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');R=read('ref','one_pick_ledger.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert len(R)==132576 and not R.duplicated(['pool','date','factor']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert not A.duplicated(['date','code']).any()
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0,equal_nan=True)
+          cols=['N_drawdown','N_pull_excess','N_volume_ratio','turn5_20','turn20','room60','atr']
+          dirs=np.array([-1,1,1,1,1,-1,1])
+          # Exactly four leading exploratory signals plus three fixed legacy controls.
+          # No pair/triple search or weight fitting.
+          combos={'SHALLOW':(0,), 'RELATIVE':(1,), 'VOLUME':(2,), 'TURN_ACCEL':(3,),
+                  'TURN20':(4,), 'LOW_ROOM':(5,), 'ATR':(6,),
+                  'SHALLOW_VOLUME':(0,2),'RELATIVE_VOLUME':(1,2),'SHALLOW_TURN_ACCEL':(0,3),
+                  'LEGACY_SOFT':(4,5,6)}
+          emit('BASE03_PROTOCOL',{'scope':'historical artifact-only, raw clean61 B02, same BASE02 complete dates, no new market data or prospective use','selection':'post-BASE02 exploratory choice of four signals: shallow drawdown, relative pullback, volume ratio, turnover acceleration; three legacy controls turnover20, inverse ROOM60, ATR. Explicitly not independent confirmation. Two activity and two resilience measures tested jointly; three fixed equal-weight pairs and one legacy equal-weight soft rank, no exhaustive combination search. No new hard gate.','method':'within-date signed midranks of observed values, missing rank fixed at neutral .5; all candidates remain eligible. Date equal, common 1462 BASE02 dates and complete all outcomes; pairwise rank correlation from within-date centered ranks (including neutral missing), overlap of one-pick probability distributions, joint rank OLS on complete-feature dates with no missing candidates, exact same date baseline for incremental coefficients. Compare each fixed pair to both component picks, uniform benchmark, and original F60 top ATR on original F60 active dates; F60 no signal not imputed as cash return. Tie equal probability. Primary here is descriptive because candidates selected from same historical results; 5000 circular60 bootstrap intervals nominal sensitivity for fixed contrasts only, no significance/promotion. Show period and leave-one-period-out, no reversing signals.','limits':'outcome complete historical panel, repeated signals, theoretical event returns not account returns; industry benchmark availability and selection bias; no formal change or independent alpha.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520922)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.10).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          outcomes=['net','iexc','win','tail10','loss8'];P=len(cols)
+          def rank(v):
+              v=np.asarray(v,float);ok=np.isfinite(v);r=np.full(len(v),.5)
+              if ok.any():r[ok]=(pd.Series(v[ok]).rank(method='average').to_numpy()-.5)/ok.sum()
+              return r
+          def pick(v):
+              sel=v==v.max();return sel.astype(float)/sel.sum()
+          def avg(v):
+              return float(np.mean(v)) if len(v) else None
+          rows=[];G=np.zeros((P,P));H=np.zeros((P,len(outcomes)));Gcorr=np.zeros((P,P));overlap=np.zeros((P,P));joint_days=0;joint_events=0
+          dates=set(R.loc[R.pool.eq('RAW'),'date']);assert len(dates)==1462
+          for day,g in A.groupby('date',sort=True):
+              if day not in dates:continue
+              y=g[outcomes].to_numpy(float);assert len(g)>=2 and np.isfinite(y).all()
+              x=g[cols].to_numpy(float)*dirs
+              X=np.column_stack([rank(x[:,j]) for j in range(P)])
+              XC=X-X.mean(axis=0)
+              Gcorr+=XC.T@XC/len(g)
+              if np.isfinite(x).all():
+                  G+=XC.T@XC/len(g);H+=XC.T@(y-y.mean(axis=0))/len(g);joint_days+=1;joint_events+=len(g)
+              singles=np.array([pick(X[:,j]) for j in range(P)])
+              for a in range(P):
+                  for b in range(P):overlap[a,b]+=np.minimum(singles[a],singles[b]).sum()
+              f=g[g.F60.eq(1)]
+              fy=None if f.empty else f.sort_values(['atr','turn20','amount20','code'],ascending=[False,False,False,True],kind='stable').iloc[0][outcomes].to_numpy(float)
+              scores={'UNIFORM':y.mean(axis=0)}
+              for name,ids in combos.items():scores[name]=pick(X[:,list(ids)].mean(axis=1))@y
+              if fy is not None:scores['F60']=fy
+              for name,v in scores.items():
+                  rows.append({'date':day,'block':str(g.block.iloc[0]),'name':name,**{k:float(v[j]) for j,k in enumerate(outcomes)}})
+          D=pd.DataFrame(rows);assert D[D.name.eq('UNIFORM')].date.nunique()==1462 and D[D.name.eq('F60')].date.nunique()==831
+          # Four complete-coverage scalar ranks must match BASE02; relative score missing neutral policy is intentionally different.
+          for n,f in [('SHALLOW','N_drawdown'),('VOLUME','N_volume_ratio'),('TURN_ACCEL','turn5_20'),('TURN20','turn20'),('LOW_ROOM','room60'),('ATR','atr')]:
+              p=D[D.name.eq(n)].merge(R[(R.pool=='RAW')&(R.factor==f)],on='date',suffixes=('_new','_ref'),validate='one_to_one')
+              assert len(p)==1462
+              for y in outcomes:assert np.allclose(p[y+'_new'],p[y+'_ref'],atol=1e-12,rtol=0), (n,y)
+          scale=np.sqrt(np.diag(Gcorr));corr=Gcorr/scale[:,None]/scale[None,:]
+          emit('BASE03_QA',{'dates':len(dates),'joint_complete_feature_dates':joint_days,'joint_events':joint_events,'base02_single_rank_parity':6,'f60_dates':831})
+          emit('BASE03_REDUNDANCY',{'columns':cols,'rank_correlation':corr.tolist(),'top_pick_probability_overlap':(overlap/len(dates)).tolist()})
+          s=np.sqrt(np.diag(G));gn=G/s[:,None]/s[None,:]
+          if joint_days>=100 and (s>0).all() and np.linalg.matrix_rank(gn)==P and np.linalg.cond(gn)<1e9:
+              beta=np.linalg.solve(gn,H/s[:,None])/s[:,None]
+              emit('BASE03_JOINT',{'columns':cols,'endpoints':outcomes,'half_rank_effect':(.5*beta).tolist(),'condition':float(np.linalg.cond(gn)),'status':'DESCRIPTIVE_POST_SELECTION'})
+          else:emit('BASE03_JOINT',{'status':'UNIDENTIFIED','dates':joint_days})
+          contrasts=[(n,'UNIFORM') for n in combos]+[(n,'F60') for n in combos]
+          for n in ('SHALLOW_VOLUME','RELATIVE_VOLUME','SHALLOW_TURN_ACCEL'):
+              ids=combos[n]
+              for k in ids:contrasts.append((n,next(v for v,i in combos.items() if i==(k,))))
+          recs=[]
+          for name,ref in contrasts:
+              p=D[D.name.eq(name)].merge(D[D.name.eq(ref)],on=['date','block'],suffixes=('_a','_b'),validate='one_to_one')
+              for y in outcomes:
+                  delta=p[y+'_a'].to_numpy()-p[y+'_b'].to_numpy();n=len(p)
+                  v=np.zeros(N);q=np.zeros(N);k=np.array([ix[d] for d in p.date]);v[k]=delta;q[k]=1
+                  ci=None
+                  if y in ('net','iexc') and n>=100:
+                      den=W@q;ok=den>0;boot=(W@v)[ok]/den[ok]
+                      ci=np.quantile(boot,[.025,.975]).tolist() if len(boot)>=2500 else None
+                  rec={'name':name,'reference':ref,'endpoint':y,'dates':n,'selected_mean':avg(p[y+'_a']),'reference_mean':avg(p[y+'_b']),'delta':avg(delta),'nominal_ci_descriptive':ci,'periods':{b:avg(delta[p.block.to_numpy()==b]) for b in sorted(set(M.block))},'leave_block_out':{b:avg(delta[p.block.to_numpy()!=b]) for b in sorted(set(M.block))}}
+                  recs.append(rec)
+                  if y in ('net','iexc'):emit('BASE03_EFFECT',rec)
+          D.to_csv('base03/picks.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(recs).to_csv('base03/contrasts.csv',index=False)
+          emit('BASE03_COMPLETE',{'status':'post-selection descriptive only, no promotion','fixed_combos':3,'legacy_soft':1,'dates':1462,'results':len(recs)})
+          out.close()
+          PY
+          python -m py_compile base03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u base03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-base03
+          path: base03/
