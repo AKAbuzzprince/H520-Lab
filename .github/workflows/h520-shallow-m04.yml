@@ -1,0 +1,144 @@
+name: H520-SHALLOW-M04 broad market state attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m04
+          cat > shallow_m04/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m04/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          # Fixed market-state contrasts; all market variables available by signal close.
+          emit('M04_PROTOCOL',{'scope':'existing BASE01 and RSI02 historical artifacts only through 2026-09-24; no new data or prospective scoring','question':'Does the weak 2021-22 shallow association reflect broad market direction and short-term repair rather than a stable nonlinear cutoff?','states':'market ret20 negative vs nonnegative; ret5 negative vs nonnegative; both equal-weight clean mainboard log returns measured through signal close, not future_market. Four states fixed by zero sign, not fitted thresholds.','design':'same M02 12 controls and common complete-case dates. Within-date centered ranks and equal date weights. Main model, model with shallow x negative ret20 and shallow x nonnegative ret5, then same with four fixed block-specific shallow slope interactions (reference 2017-18). Report state contrasts and 2021-22 residual slope difference, full and state-specific standalone adjusted regressions, sample coverage, nominal 5000 circular60-session bootstrap intervals. Diagnostic only; no market gate or ranking changes. No causal claim, no independent evidence.','limits':'market proxy not tradable index, contemporaneous market move may correlate with signal cohort; prior data reused, complete-case endpoint conditioning, state-specific regressions have limited sample; no parameter selection.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520928)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          md=M.set_index('date')
+          labels=['2017-18','2019-20','2021-22','2023-24','2025-26']
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def fit(g,h):
+              sd=np.sqrt(np.diag(g))
+              if not np.isfinite(sd).all() or (sd<=1e-10).any():return None
+              z=g/sd[:,None]/sd[None,:]
+              if np.linalg.matrix_rank(z)!=len(sd) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/sd[:,None])/sd[:,None],float(np.linalg.cond(z))
+          records=[];support=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              G=[];H=[];days=[];blocks=[];states=[];events=[]
+              for day,g in B.groupby('date',sort=True):
+                  x=g[cols].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():continue
+                  m=md.loc[day];block=str(g.block.iloc[0])
+                  assert str(m.block)==block
+                  if not np.isfinite([m.ret20,m.ret5]).all():continue
+                  bear=int(m.ret20<0);repair=int(m.ret5>=0)
+                  X=np.column_stack([rank(x[:,k]) for k in range(len(cols))])
+                  z=np.column_stack([X,X[:,0]*bear,X[:,0]*repair]+[X[:,0]*int(block==b) for b in labels[1:]])
+                  z-=z.mean(axis=0)
+                  G.append(z.T@z/len(g));H.append(z.T@(y-y.mean(axis=0))/len(g))
+                  days.append(ix[day]);blocks.append(block);states.append((bear,repair));events.append(len(g))
+                  support.append({'pool':pool,'date':day,'block':block,'bear20':bear,'repair5':repair,'n':len(g)})
+              G=np.stack(G);H=np.stack(H);days=np.array(days);blocks=np.array(blocks);states=np.array(states);events=np.array(events)
+              D=len(days);p=len(cols)
+              emit('M04_QA',{'pool':pool,'dates':D,'events':int(events.sum()),'expected_M02_dates':1462 if pool=='RAW' else 1300,'state_counts':{f'{a}{b}':int(((states[:,0]==a)&(states[:,1]==b)).sum()) for a in (0,1) for b in (0,1)},'period_counts':{b:{f'{a}{c}':int(((blocks==b)&(states[:,0]==a)&(states[:,1]==c)).sum()) for a in (0,1) for c in (0,1)} for b in labels}})
+              def run_model(name,mask,n,terms):
+                  if mask.sum()<100:
+                      emit('M04_HOLD',{'pool':pool,'model':name,'dates':int(mask.sum()),'reason':'<100 dates'});return
+                  g=G[mask,:n,:n];h=H[mask,:n];d=days[mask];dd=len(d)
+                  t=fit(g.sum(axis=0),h.sum(axis=0))
+                  if t is None:
+                      emit('M04_HOLD',{'pool':pool,'model':name,'dates':dd,'reason':'rank/condition'});return
+                  beta,cond=t
+                  w=W[:,d];gb=(w@g.reshape(dd,-1)).reshape(-1,n,n);hb=(w@h.reshape(dd,-1)).reshape(-1,n,len(Y))
+                  C=np.stack([v for _,v in terms])
+                  draws=[]
+                  for a,b in zip(gb,hb):
+                      z=fit(a,b)
+                      if z is not None:draws.append((C@z[0])[:,:2])
+                  draws=np.array(draws)
+                  for k,(term,v) in enumerate(terms):
+                      for l,y in enumerate(Y):
+                          rec={'pool':pool,'model':name,'term':term,'endpoint':y,'dates':dd,'effect':float(v@beta[:,l]),'condition':cond,'bootstrap_valid':len(draws),'nominal_ci_descriptive':np.quantile(draws[:,k,l],[.025,.975]).tolist() if l<2 and len(draws)>=2500 else None}
+                          records.append(rec)
+                          if l<2:emit('M04_EFFECT',rec)
+              def vector(n,*inds):
+                  v=np.zeros(n)
+                  for k in inds:v[k]+=.5
+                  return v
+              allmask=np.ones(D,bool)
+              run_model('MAIN',allmask,p,[('shallow',vector(p,0))])
+              n=p+2
+              terms=[('shallow_base',vector(n,0)),('bear20_interaction',vector(n,p)),('repair5_interaction',vector(n,p+1))]
+              for a in (0,1):
+                  for b in (0,1):
+                      terms.append((f'slope_state_{a}{b}',vector(n,0,*([p] if a else []),*([p+1] if b else []))))
+              run_model('MARKET',allmask,n,terms)
+              n=p+6
+              run_model('MARKET_BLOCK',allmask,n,[('shallow_reference',vector(n,0)),('bear20_interaction',vector(n,p)),('repair5_interaction',vector(n,p+1))]+[(b+'_slope_delta',vector(n,p+2+k)) for k,b in enumerate(labels[1:])])
+              for a in (0,1):
+                  for b in (0,1):
+                      mask=(states[:,0]==a)&(states[:,1]==b)
+                      run_model(f'STATE_{a}{b}',mask,p,[('shallow',vector(p,0))])
+          pd.DataFrame(records).to_json('shallow_m04/contrasts.json',orient='records')
+          pd.DataFrame(support).to_csv('shallow_m04/support.csv',index=False)
+          emit('M04_COMPLETE',{'status':'historical market interaction diagnostic only; no promotion','effects':len(records),'support_rows':len(support)})
+          out.close()
+
+          PY
+          python -m py_compile shallow_m04/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m04/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m04
+          path: shallow_m04/
