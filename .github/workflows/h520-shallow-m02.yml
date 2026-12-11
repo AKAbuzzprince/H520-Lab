@@ -1,0 +1,139 @@
+name: H520-SHALLOW-M02 turnover intensity versus elapsed time
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m02
+          cat > shallow_m02/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m02/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          names=cols+['shallow_x_duration','shallow_x_mean_turn','shallow_x_postpeak_length']
+          emit('M02_PROTOCOL',{'scope':'same existing BASE01 artifact through 2026-09-24, no new market requests or prospective data; post-M01 exploratory mechanism diagnostic only','question':'M01 negative interaction with cumulative postpeak turnover could reflect daily turnover intensity or number of elapsed sessions. Decompose exactly total turnover = mean daily turnover x postpeak length, and compare to peak-to-trough duration.','design':'same RAW and COOLED common-complete cohorts as M01. Replace cumulative postpeak turnover by mean postpeak turnover N_pull_turn, replace peak age by equivalent postpeak length N_peak_age-5. Keep fixed remaining main controls including turnover retention, signal turnover20, amount20, ATR, ROOM, impulse and volume ratio. Joint three interactions of shallow with trough duration, mean turnover intensity, and postpeak elapsed length. Centered within-date midranks and date-equal regression, same endpoint and bootstrap scheme as M01. Compare original unadjusted estimate and date counts for parity. Nominal 95% intervals only; no claims of independent confirmation, no optimization of cutoffs, no new selection or account replay.','limits':'rank model does not algebraically partition M01 coefficient; mean turnover is unsigned and turnover retention mechanically related to mean turnover, multicollinearity and timing differences may matter; not causal supply/demand decomposition. Prior outcomes used to motivate hypotheses. Complete-outcome panels potentially selected.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520926)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def fit(g,h):
+              sd=np.sqrt(np.diag(g))
+              if not np.isfinite(sd).all() or (sd<=1e-10).any():return None
+              z=g/sd[:,None]/sd[None,:]
+              if np.linalg.matrix_rank(z)!=len(sd) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/sd[:,None])/sd[:,None],float(np.linalg.cond(z))
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          results=[];cells=[];support=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              days=[];GX=[];HX=[];blocks=[];count=0;excluded=0
+              for day,g in B.groupby('date',sort=True):
+                  x=g[cols].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():
+                      excluded+=1;continue
+                  X=np.column_stack([rank(x[:,j]) for j in range(len(cols))])
+                  assert np.allclose(X.mean(axis=0),0,atol=1e-12)
+                  Z=np.column_stack([X,X[:,0]*X[:,5],X[:,0]*X[:,6],X[:,0]*X[:,4]])
+                  Z-=Z.mean(axis=0)
+                  days.append(ix[day]);blocks.append(str(g.block.iloc[0]));count+=len(g)
+                  GX.append(Z.T@Z/len(g));HX.append(Z.T@(y-y.mean(axis=0))/len(g))
+                  support.append({'pool':pool,'date':day,'block':blocks[-1],'n':len(g)})
+                  for j,moderator in [(5,'duration'),(6,'mean_turn'),(4,'postpeak_length')]:
+                      masks=[(X[:,0]>=0)&(X[:,j]>=0),(X[:,0]<0)&(X[:,j]>=0),(X[:,0]>=0)&(X[:,j]<0),(X[:,0]<0)&(X[:,j]<0)]
+                      if all(m.any() for m in masks):
+                          means=np.stack([y[m].mean(axis=0) for m in masks])
+                          cells.append({'pool':pool,'date':day,'block':blocks[-1],'moderator':moderator,'n':len(g),**{f'{v}_{label}':float(means[i,k]) for i,label in enumerate(['shallow_high','deep_high','shallow_low','deep_low']) for k,v in enumerate(Y)}})
+              G=np.stack(GX);H=np.stack(HX);days=np.array(days);blocks=np.array(blocks);D=len(days)
+              emit('M02_QA',{'pool':pool,'source_events':len(B),'source_dates':int(B.date.nunique()),'common_dates':D,'common_events':count,'excluded_dates':excluded,'negative_drawdown':int((B.N_drawdown<0).sum()),'zero_drawdown':int((B.N_drawdown==0).sum()),'duration_median':float(B.duration.median()),'postpeak_turn_median':float(B.postpeak_turn.median())})
+              for model,p in [('UNADJUSTED',1),('MAIN',len(cols)),('INTERACTION',len(names))]:
+                  g=G[:,:p,:p];h=H[:,:p,:]
+                  z=fit(g.sum(axis=0),h.sum(axis=0));assert z is not None and D>=100,(pool,model)
+                  beta,condition=z
+                  if model=='UNADJUSTED':
+                      expected=(1462,.0050055499527297065) if pool=='RAW' else (1300,.003921915301175258)
+                      assert D==expected[0] and abs(.5*beta[0,0]-expected[1])<1e-12
+                  w=W[:,days]
+                  GB=(w@g.reshape(D,-1)).reshape(-1,p,p)
+                  HB=(w@h.reshape(D,-1)).reshape(-1,p,len(Y))
+                  target=[0] if model!='INTERACTION' else [0,p-3,p-2,p-1]
+                  draws=[]
+                  for a,b in zip(GB,HB):
+                      t=fit(a,b)
+                      if t is not None:draws.append(t[0][target,:2])
+                  draws=np.asarray(draws);assert len(draws)>=2500
+                  for j,k in enumerate(target):
+                      scale=.5 if k<len(cols) else .25
+                      for l,y in enumerate(Y):
+                          periods={};loo={}
+                          for period in sorted(set(blocks)):
+                              for mask,dst in [(blocks==period,periods),(blocks!=period,loo)]:
+                                  v=fit(g[mask].sum(axis=0),h[mask].sum(axis=0)) if mask.sum()>=50 else None
+                                  dst[period]=float(v[0][k,l]*scale) if v is not None else None
+                          rec={'pool':pool,'model':model,'term':names[k],'endpoint':y,'dates':D,'effect':float(beta[k,l]*scale),'condition':condition,'nominal_ci_descriptive':np.quantile(draws[:,j,l]*scale,[.025,.975]).tolist() if l<2 else None,'periods':periods,'leave_block_out':loo,'bootstrap_valid':len(draws)}
+                          results.append(rec)
+                          if l<2 or k==0:emit('M02_EFFECT',rec)
+                  if model=='MAIN':
+                      for k,name in enumerate(cols):
+                          emit('M02_CONTROL',{'pool':pool,'term':name,'half_rank_effect':dict(zip(Y,(.5*beta[k]).tolist()))})
+          C=pd.DataFrame(cells)
+          for (pool,m),g in C.groupby(['pool','moderator']):
+              emit('M02_CELLS',{'pool':pool,'moderator':m,'dates':len(g),'cell_mean':{v:float(g[v].mean()) for v in g if v not in ('pool','date','block','moderator','n')},'difference_in_shallow_spread':{y:float((g[y+'_shallow_high']-g[y+'_deep_high']-g[y+'_shallow_low']+g[y+'_deep_low']).mean()) for y in Y}})
+          pd.DataFrame(results).to_json('shallow_m02/contrasts.json',orient='records')
+          C.to_csv('shallow_m02/cells.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(support).to_csv('shallow_m02/support.csv',index=False)
+          emit('M02_COMPLETE',{'status':'historical post-selection mechanism diagnostic only; no promotion','effects':len(results),'cell_rows':len(C)})
+          out.close()
+          PY
+          python -m py_compile shallow_m02/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m02
+          path: shallow_m02/
