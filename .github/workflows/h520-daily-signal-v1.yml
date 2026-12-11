@@ -12,7 +12,7 @@ on:
       candidates:
         description: 'All B02 candidates from Wencai, six-digit codes separated by spaces or commas'
         required: true
-        default: '002771,603395,003006,002058,002199,002809,002403,603248,002486,002048,002455,002983'
+        default: ''
       use_saved_example:
         description: 'Legacy example disabled under new-data-only freeze'
         type: boolean
@@ -96,11 +96,21 @@ jobs:
               report['reason']=type(e).__name__+': '+str(e)[:200]
           finally:
               if logged_in:bs.logout()
+              messages={
+                  'BLOCKED_INPUT':'日期或候选代码不合法，或请求超出获准范围。',
+                  'BLOCKED_CALENDAR':'交易日历不可用；未执行筛选。',
+                  'NON_TRADING_DAY':'非交易日；未执行筛选。',
+                  'BLOCKED_WARMUP':'交易日历正常，但独立前瞻历史预热不足；未执行筛选。',
+                  'BLOCKED_ARCHIVE':'未核验私有历史档案、证券身份及复权因子；未执行筛选。'}
+              report.update(schema_version=2,evaluated=False,ranking_available=False,display_message=messages.get(report['status'],'未执行筛选。'))
               (p/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
               summary='# H520 daily readiness | '+str(report['date'])+'\n\n**'+report['status']+' — NOT EVALUATED.**\n\n'+report['reason']+'\n\nCandidate count: '+str(report['candidate_count'])+'; prior exchange sessions: '+str(report['prior_exchange_sessions'])+'. No ranking or formal signal.\n'
               (p/'summary.md').write_text(summary)
               with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as fp:fp.write(summary)
               print('DAILY_SHADOW_RESULT',json.dumps(report,ensure_ascii=False),flush=True)
+              print('H520_STATUS '+report['display_message'],flush=True)
+              if not probe:
+                  print('::error title=H520 '+report['status']+'::'+report['display_message'],flush=True)
           # The push is a date-only smoke check; manual calls must not look like successful empty screens.
           if probe:
               if report['status']=='BLOCKED_CALENDAR':sys.exit(2)
