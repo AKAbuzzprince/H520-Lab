@@ -1,0 +1,115 @@
+name: H520-N02 activity retention conditional diagnostic
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-n02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-n01
+          run-id: 48757745618
+          github-token: ${{ github.token }}
+          path: event_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: calendar_input
+      - name: Test continuous turnover retention on frozen N cohort
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p n02
+          cat > n02/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('n02/results.jsonl','w')
+          def emit(tag,row):
+              s=json.dumps(row,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('event_input','events.csv.gz')
+          M=read('calendar_input','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624 and not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert set(A.date)<=set(M.date)
+          C=A[(A.cooled==1)&(A.N_flag==1)].copy()
+          assert len(C)==3322 and C.F60.sum()==690
+          assert (C.N_peak_turn>0).all() and (C.N_pull_turn>0).all()
+          assert np.allclose(C.N_retention,C.N_pull_turn/C.N_peak_turn,rtol=1e-12,atol=1e-12)
+          assert ((C.N_impulse>=.30)&C.N_drawdown.between(.10,.40)&(C.N_peak_age>C.N_pull_age)).all()
+          C['tail10']=np.where(C.net.notna(),(C.net>=.10).astype(float),np.nan)
+          C['loss8']=np.where(C.net.notna(),(C.net<=-.08).astype(float),np.nan)
+          names=['N_retention','N_peak_turn','N_impulse','N_drawdown','N_peak_age','N_pull_age','turn20','amount20','atr','room60','g5','prior15','limit60']
+          emit('N02_PROTOCOL',{'scope':'artifact-only historical N01 cohort 2017..2026-09-24; no December or prospective data','primary':'within N-like cooled B02 date-equal regression, centered within-date average percentile ranks, retention controlled for original impulse turnover level (denominator), impulse size, pullback depth, peak and trough ages, current turn20, amount20, ATR, ROOM60, g5, prior15 and historical limit60. Same fixed N01 definition. Net and industry log excess, two Bonferroni comparisons; tail10 and loss8 descriptive. No absolute threshold search, no new model. Effect is 0.5*rank coefficient (75th minus 25th rank), not causal. Current turnover may be a mediator; conditional association not total effect.','support':'For each endpoint require entire N-like date cohort has finite covariates and outcomes, at least two candidates and nonconstant retention. All covariate ranks calculated before endpoint check. Equal date weight normal equations. Min100 dates for primary, min50 for descriptive period fits; full-rank normalized gram condition <=1e9; 5000 circular60 bootstrap across full 2364-session calendar, >=2500 accepted draws. Periods and leave-one-period-out descriptive. Missing dates and attrition disclosed.','limits':'Prior repeated historical research; no causal capital-flow or leader identification, no independent sample, no account replay. Volume ratio unavailable in source artifact. Two endpoint families have different complete support. Prior N01 F60 comparison is composite gate, not isolated ROOM effect.'})
+          N=len(M);P=len(names);ix={d:k for k,d in enumerate(M.date)};block=M.block.to_numpy()
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          assert np.allclose(rank([1,2,2,4]),[-.375,0,0,.375])
+          assert np.allclose(rank([1,1,1]),0)
+          rng=np.random.default_rng(520912)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def sufficient(y):
+              G=np.zeros((N,P,P));H=np.zeros((N,P));K=np.zeros(N,bool);qa=Counter()
+              for date,g in C.groupby('date',sort=True):
+                  qa['signal_dates']+=1;qa['signal_events']+=len(g)
+                  if len(g)<2:qa['singleton']+=1;continue
+                  raw=g[names].to_numpy(float)
+                  if not np.isfinite(raw).all():qa['missing_features']+=1;continue
+                  if np.unique(raw[:,0]).size<2:qa['constant_retention']+=1;continue
+                  Y=g[y].to_numpy(float)
+                  if not np.isfinite(Y).all():qa['missing_outcomes']+=1;continue
+                  X=np.column_stack([rank(raw[:,i]) for i in range(P)])
+                  X=X-X.mean(axis=0);Y=Y-Y.mean()
+                  k=ix[date];G[k]=X.T@X/len(g);H[k]=X.T@Y/len(g);K[k]=True
+                  qa['complete_dates']+=1;qa['complete_events']+=len(g)
+              assert qa['complete_dates']==K.sum()
+              return G,H,K,qa
+          def fit(g,h,dates,minimum):
+              if dates<minimum:return None
+              scale=np.sqrt(np.diag(g))
+              if not (scale>0).all():return None
+              gn=g/scale[:,None]/scale[None,:]
+              if np.linalg.matrix_rank(gn)!=len(scale) or np.linalg.cond(gn)>1e9:return None
+              return np.linalg.solve(gn,h/scale)/scale
+          def weighted(G,H,K,w,minimum=100):
+              return fit(np.einsum('i,ijk->jk',w,G),np.einsum('i,ij->j',w,H),int(((w>0)&K).sum()),minimum)
+          for y in ('net','iexc','tail10','loss8'):
+              G,H,K,qa=sufficient(y);g=G.sum(axis=0);h=H.sum(axis=0)
+              beta=fit(g,h,int(K.sum()),100)
+              u=fit(g[:1,:1],h[:1],int(K.sum()),100)
+              def effect(z):return None if z is None else float(.5*z[0])
+              periods={b:effect(weighted(G,H,K,(block==b).astype(float),50)) for b in sorted(set(block))}
+              loo={b:effect(weighted(G,H,K,(block!=b).astype(float))) for b in sorted(set(block))}
+              boot=[]
+              if y in ('net','iexc') and beta is not None:
+                  gs=(W@G.reshape(N,-1)).reshape(-1,P,P);hs=W@H
+                  nd=(W>0)@K.astype(int)
+                  for j in range(len(W)):
+                      z=fit(gs[j],hs[j],int(nd[j]),100)
+                      if z is not None:boot.append(effect(z))
+              ci=np.quantile(boot,[.025/2,1-.025/2]).tolist() if len(boot)>=2500 else None
+              emit('N02_EFFECT',{'endpoint':y,'qa':dict(qa),'unadjusted_same_support_rank_effect':effect(u),'adjusted_effect':effect(beta),'adjusted_ci':ci,'bootstrap_valid':len(boot),'periods':periods,'leave_block_out':loo,'period_dates':{b:int((K&(block==b)).sum()) for b in sorted(set(block))},'status':'PRIMARY' if ci is not None else 'DESCRIPTIVE_OR_NO_INFERENCE'})
+              np.savez_compressed('n02/'+y+'_stats.npz',G=G,H=H,known=K,dates=M.date.to_numpy(dtype='U10'),columns=np.array(names))
+          emit('N02_COMPLETE',{'status':'historical conditional diagnostic only; no promotion or strategy changes','reference_events':len(A),'N_cooled':len(C)})
+          out.close()
+          PY
+          python -m py_compile n02/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u n02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-n02
+          path: n02/
