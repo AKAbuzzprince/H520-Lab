@@ -1,0 +1,67 @@
+name: H520-L2-PROBE01 gated range access
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-probe01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Bounded access check at pinned development date
+        env:
+          HF_TOKEN: ${{ github.event_name == 'workflow_dispatch' && secrets.HF_TOKEN || '' }}
+        run: |
+          python -u - <<'PY'
+          import os,urllib.request,urllib.error,urllib.parse,json,struct
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY='20260828'
+          assert datetime.strptime(DAY,'%Y%m%d').date() <= datetime.strptime('20260924','%Y%m%d').date()
+          token=os.environ.get('HF_TOKEN','')
+          # Never print tokens, signed redirect URLs, response bodies, market records.
+          class Redirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  if urllib.parse.urlparse(newurl).scheme!='https':
+                      raise RuntimeError('non-HTTPS redirect')
+                  r=super().redirect_request(req,fp,code,msg,headers,newurl)
+                  if urllib.parse.urlparse(req.full_url).netloc!=urllib.parse.urlparse(newurl).netloc:
+                      r.remove_header('Authorization')
+                  return r
+          op=urllib.request.build_opener(Redirect())
+          def probe(name,size):
+              url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+urllib.parse.quote(name)
+              h={'Range':'bytes=-8','Accept-Encoding':'identity'}
+              if token:h['Authorization']='Bearer '+token
+              result={'file':name,'expected_file_bytes':size,'credential_present':bool(token),'status':'UNKNOWN','bytes_read':0}
+              try:
+                  with op.open(urllib.request.Request(url,headers=h),timeout=25) as f:
+                      result['http']=f.status
+                      if f.status!=206:
+                          result['status']='RANGE_NOT_HONORED_ABORTED'
+                          return result
+                      if f.headers.get('Content-Range','')!=f'bytes {size-8}-{size-1}/{size}':
+                          result['status']='CONTENT_RANGE_MISMATCH_ABORTED'
+                          return result
+                      data=f.read(9);result['bytes_read']=len(data)
+                      if len(data)!=8 or data[-4:]!=b'PAR1':
+                          result['status']='INVALID_FOOTER'
+                          return result
+                      n=struct.unpack('<I',data[:4])[0]
+                      result['footer_metadata_bytes']=n
+                      result['status']='RANGE_FOOTER_OK' if 0<n<size-8 else 'INVALID_FOOTER_SIZE'
+              except urllib.error.HTTPError as e:
+                  result['http']=e.code
+                  result['status']='ACCESS_DENIED' if e.code in (401,403) else 'HTTP_ERROR'
+              except Exception as e:
+                  result['status']='TRANSPORT_ERROR'
+                  result['error_type']=type(e).__name__
+              return result
+          results=[probe(n,z) for n,z in [('行情.parquet',1348718160),('逐笔委托.parquet',2432811836),('逐笔成交.parquet',2105502851)]]
+          for r in results:print('L2_PROBE',json.dumps(r,ensure_ascii=False),flush=True)
+          print('L2_COMPLETE',json.dumps({'revision':REV,'date':DAY,'footer_ok':sum(r['status']=='RANGE_FOOTER_OK' for r in results),'bytes_read':sum(r['bytes_read'] for r in results),'market_rows_read':0,'no_full_download':True,'no_raw_upload':True,'research_only':True,'note':'push is anonymous; manual dispatch may use HF_TOKEN only after user obtains approval and accepts research-use terms'}),flush=True)
+          PY
