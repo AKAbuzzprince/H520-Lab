@@ -1,0 +1,108 @@
+name: H520-N06 leader ranking and ROOM gate diagnostic
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-n06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-n05
+          run-id: 48763065094
+          github-token: ${{ github.token }}
+          path: n05
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-miss01
+          run-id: 48737338387
+          github-token: ${{ github.token }}
+          path: gates
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Compare leader and ATR ranks on unchanged historical cohorts
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p n06
+          cat > n06/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from collections import Counter
+          out=open('n06/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1,(root,name)
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('n05','events.csv.gz');B=read('gates','gate_events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==3322 and A.F60.sum()==690 and A.cooled.eq(1).all() and A.N_flag.eq(1).all()
+          assert len(B)==8865 and B.flag.sum()==1624 and not B.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert (B.reason.eq('KEEP')==B.flag.eq(1)).all()
+          C=A.merge(B[['date','code','reason','flag','turn20','room60','atr','net','LAUNCH','FAIL']],on=['date','code'],suffixes=('','_gate'),validate='one_to_one')
+          assert len(C)==3322 and (C.F60==C.flag).all()
+          for n in ('turn20','room60','atr','net'):
+              assert np.allclose(C[n],C[n+'_gate'],atol=1e-10,rtol=0,equal_nan=True),n
+          # Gate membership originates from full cooled B02, not the N-only subgroup.
+          H=C[C.reason.isin(['KEEP','ROOM_ABOVE','ROOM_TIE','ROOM_COUNT_LT2'])].copy()
+          assert H.room60.notna().all() and H.flag.sum()==690
+          F=H[H.flag==1].copy()
+          emit('N06_PROTOCOL',{'scope':'artifact-only historical development through 2026-09-24; frozen N01,N05 and full B02 gate membership from MISS01; no new data, no threshold search, no formal strategy change','primary':'paired one-event-per-date diagnostic on two fixed N-only cohorts: original F60 N subset, and N candidates with full-B02 high-turn gate passed plus finite ROOM60 regardless of subsequent ROOM rule. Require >=2 candidates, complete leadership/ATR/turn20/amount20 for entire date cohort; rank A by ATR,turn20,amount20,code (descending numeric, ascending code); rank L by leadership,ATR,turn20,amount20,code. Same selections count zero difference; require complete date-cohort endpoint outcomes. Net five-day 50bps/side and industry log excess, date equal, four tests Bonferroni, 5000 circular60 full-calendar bootstrap. Require >=100 eligible dates and >=100 distinct-choice dates for inference; otherwise descriptive. No full-strategy account or top pick outside N cohort.','secondary':'ROOM cross-gate comparison on dates with both retained and excluded N high-turn finite-room stocks: leader-top excluded minus ATR-top retained, no promotion and descriptive only; report distinct choices, original gate reasons, all-date and switched-date effects, launch-first and fail-first outcomes as non-executable path diagnostics, fixed periods and leave-one-block-out. Same-cohort leader ordering is not causal or independent; high-turn cohort is diagnostic not authorized replacement.'})
+          emit('N06_QA',{'gate_reference':len(B),'N_reference':len(C),'N_high_turn_finite_room':len(H),'N_F60':len(F),'reasons':C.reason.value_counts().to_dict(),'leader_known':int(C.N_leader.notna().sum()),'parity':True})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520916)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def pick(g,kind):
+              cols=(['N_leader'] if kind=='L' else [])+['atr','turn20','amount20','code']
+              return g.sort_values(cols,ascending=[False]*(len(cols)-1)+[True],kind='stable').iloc[0]
+          def mean(z):
+              return float(np.mean(z)) if len(z) else None
+          ledgers=[]
+          for pool,G in [('F60_N',F),('HIGH_TURN_FINITE_N',H),('ROOM_RESCUE',H)]:
+              for y in ('net','iexc','LAUNCH','FAIL'):
+                  qa=Counter();rows=[]
+                  for day,g in G.groupby('date',sort=True):
+                      qa['source_dates']+=1;qa['source_events']+=len(g)
+                      if len(g)<2:qa['singleton']+=1;continue
+                      if pool=='ROOM_RESCUE' and g.flag.nunique()!=2:qa['one_gate_only']+=1;continue
+                      if not np.isfinite(g[['N_leader','atr','turn20','amount20']].to_numpy(float)).all():qa['missing_features']+=1;continue
+                      if not np.isfinite(g[y].to_numpy(float)).all():qa['missing_outcomes']+=1;continue
+                      if pool=='ROOM_RESCUE':
+                          aa=pick(g[g.flag==1],'A');ll=pick(g[g.flag==0],'L')
+                      else:
+                          aa=pick(g,'A');ll=pick(g,'L')
+                      diff=float(ll[y]-aa[y]);sw=bool(aa.code!=ll.code)
+                      row={'pool':pool,'endpoint':y,'date':day,'block':str(g.block.iloc[0]),'n':len(g),'atr_pick':aa.code,'leader_pick':ll.code,'switched':sw,'atr_y':float(aa[y]),'leader_y':float(ll[y]),'delta':diff,'leader_reason':ll.reason}
+                      rows.append(row)
+                  ledgers.extend(rows)
+                  q=pd.DataFrame(rows);n=len(q);ns=int(q.switched.sum()) if n else 0
+                  v=np.zeros(N);p=np.zeros(N)
+                  for z in rows:v[ix[z['date']]]=z['delta'];p[ix[z['date']]]=1
+                  den=W@p;ok=den>0;boot=(W@v)[ok]/den[ok]
+                  primary=pool!='ROOM_RESCUE' and y in ('net','iexc')
+                  ci=np.quantile(boot,[.025/4,1-.025/4]).tolist() if primary and n>=100 and ns>=100 and ok.sum()>=2500 else None
+                  periods={b:mean(q.loc[q.block==b,'delta']) if n else None for b in sorted(set(M.block))}
+                  loo={b:mean(q.loc[q.block!=b,'delta']) if n else None for b in sorted(set(M.block))}
+                  emit('N06_EFFECT',{'pool':pool,'endpoint':y,'qa':dict(qa),'paired_dates':n,'switched_dates':ns,'atr_mean':mean(q.atr_y) if n else None,'leader_mean':mean(q.leader_y) if n else None,'delta':mean(q.delta) if n else None,'switched_delta':mean(q.loc[q.switched,'delta']) if n else None,'adjusted_ci':ci,'periods':periods,'leave_block_out':loo,'leader_reasons':q.leader_reason.value_counts().to_dict() if n else {},'status':'PRIMARY' if ci is not None else 'DESCRIPTIVE_ONLY'})
+          pd.DataFrame(ledgers).to_csv('n06/paired_picks.csv.gz',index=False,compression='gzip')
+          emit('N06_COMPLETE',{'status':'historical ranking diagnostic only; no promotion','pair_rows':len(ledgers)})
+          out.close()
+          PY
+          python -m py_compile n06/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u n06/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-n06
+          path: n06/
