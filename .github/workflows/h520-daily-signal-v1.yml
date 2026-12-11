@@ -8,251 +8,108 @@ on:
       signal_date:
         description: 'Completed A-share session YYYY-MM-DD'
         required: true
-        default: '2026-12-09'
+        default: '2026-12-11'
       candidates:
         description: 'All B02 candidates from Wencai, six-digit codes separated by spaces or commas'
         required: true
-        default: '600802,001233,600593,002780'
+        default: '002771,603395,003006,002058,002199,002809,002403,603248,002486,002048,002455,002983'
       use_saved_example:
-        description: 'Use saved Dec 9 four-stock evidence only (uncheck for fresh data)'
+        description: 'Legacy example disabled under new-data-only freeze'
         type: boolean
         default: false
 permissions:
   contents: read
-  actions: read
 jobs:
   audit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      SIGNAL_DATE: ${{ inputs.signal_date || '' }}
+      CANDIDATES: ${{ inputs.candidates || '' }}
+      SAVED_EXAMPLE: ${{ inputs.use_saved_example || false }}
     steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - uses: actions/download-artifact@v4
-        if: github.event_name == 'workflow_dispatch' && inputs.use_saved_example
-        with:
-          name: h520-live-sina
-          run-id: 48409579003
-          github-token: ${{ github.token }}
-          path: live_sina
-      - name: Retrieve fresh candidate data
-        if: github.event_name == 'push' || !inputs.use_saved_example
-        env:
-          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
-          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
-        run: |
-          python -m pip install --disable-pip-version-check akshare==1.20.76 pandas==3.1.2 numpy==2.4.6
-          python -u - <<'PY'
-          import akshare as ak,pandas as pd,os,re,json,pathlib,hashlib,time
-          from datetime import date,datetime
-          from zoneinfo import ZoneInfo
-          d=date.fromisoformat(os.environ['SIGNAL_DATE'])
-          now=datetime.now(ZoneInfo('Asia/Shanghai'))
-          if d>now.date() or (d==now.date() and now.hour<16):raise ValueError('session not yet complete')
-          d=d.isoformat()
-          codes=list(dict.fromkeys(x for x in re.split(r'[\s,，、;；]+',os.environ['CANDIDATES'].strip()) if x))
-          if not codes or len(codes)>80 or any(not re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',x) for x in codes):raise ValueError('require 1-80 unique main-board codes')
-          p=pathlib.Path('live_sina');p.mkdir(exist_ok=True)
-          cal=ak.index_zh_daily_sina(symbol='sh000001')
-          cal['date']=pd.to_datetime(cal.date).dt.strftime('%Y-%m-%d')
-          cal=cal[(cal.date>='2024-09-01')&(cal.date<=d)].sort_values('date')
-          assert len(cal) and cal.date.is_unique and cal.date.iloc[-1]==d,'stale calendar or non-session'
-          cal[['date']].to_csv(p/'index_calendar_proxy.csv',index=False)
-          report={'status':'DATA_REACHED','date':d,'stocks':[],'source':'Sina AKShare 1.20.76'}
-          for x in codes:
-              code=('sh' if x.startswith('6') else 'sz')+x
-              item={'code':code,'files':{}}
-              try:
-                  frames=[]
-                  for flag in ('','qfq'):
-                      df=ak.stock_zh_a_hist_sina(symbol=code,start_date='20240901',end_date=d.replace('-',''),adjust=flag)
-                      df['date']=pd.to_datetime(df.date).dt.strftime('%Y-%m-%d')
-                      df=df[df.date<=d].sort_values('date').reset_index(drop=True)
-                      required={'date','open','high','low','close','volume','amount','turnover'}
-                      assert required<=set(df) and len(df) and df.date.is_unique and df.date.iloc[-1]==d,'missing or stale candidate history'
-                      name=code+'_'+(flag or 'raw')+'.csv'
-                      df.to_csv(p/name,index=False)
-                      item['files'][name]=hashlib.sha256((p/name).read_bytes()).hexdigest()
-                      frames.append(df)
-                      time.sleep(1)
-                  assert frames[0].date.equals(frames[1].date),'adjusted dates mismatch'
-                  item['status']='ok'
-              except Exception as e:
-                  item.update(status='failed',error=str(e));report['status']='BLOCKED'
-              report['stocks'].append(item)
-              print('DAILY_DATA',json.dumps(item,ensure_ascii=False),flush=True)
-          (p/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          if report['status']!='DATA_REACHED':raise SystemExit(1)
-          PY
-      - name: Restore original frozen research data
+      - name: Verify calendar only and emit explicit blocked state
         run: |
           set -euo pipefail
-          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
-          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
-          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.4.6 pandas==3.1.2
-      - name: Audit overlap, reconstruct cooldown and rank manual cohort
-        env:
-          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
-          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
-        run: |
-          python -u - <<'PY'
-          import pandas as pd,numpy as np,duckdb,json,hashlib,pathlib,os,re
-          p=pathlib.Path('live_sina')
-          out=pathlib.Path('parity');out.mkdir(exist_ok=True)
-          src=json.loads((p/'report.json').read_text())
-          assert src['status']=='DATA_REACHED' and src['date']==os.environ['SIGNAL_DATE']
-          codes=set(re.split(r'[\s,，、;；]+',os.environ['CANDIDATES'].strip()))-{''}
-          assert {i['code'][2:] for i in src['stocks']}==codes,'input/artifact cohort mismatch'
-          assert pd.Timestamp(src['date'])>pd.Timestamp('2026-09-24'),'live date must follow frozen cutoff'
-          for item in src['stocks']:
-              for name,h in item['files'].items():
-                  assert hashlib.sha256((p/name).read_bytes()).hexdigest()==h
-          c=duckdb.connect('ashare.duckdb',read_only=True)
-          dates0=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
-          dates=pd.DatetimeIndex(pd.read_csv(p/'index_calendar_proxy.csv',parse_dates=['date']).date)
-          assert dates0.equals(dates[dates<=pd.Timestamp('2026-09-24')])
-          cut=len(dates0)
-          w=(dates>=pd.Timestamp('2025-01-01'))&(np.arange(len(dates))>=60)
-          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
-          def lag(x,n=1):return np.r_[np.full(n,np.nan),x[:-n]]
-          def signal(ac,vol,turn,trad,normal,bridge):
-              ac=np.where(trad,ac,np.nan);vol=np.where(trad,vol,np.nan);turn=np.where(trad,turn,np.nan)
-              ma5=roll(ac,5);ma20=roll(ac,20);g5=100*(ac/lag(ac,5)-1)
-              return w[:len(ac)]&normal&(roll(trad.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)&(ma5<ma20)&(g5>0)&(ac>ma5)&(g5<3)&(roll(turn,20)>=4)&(roll(vol,5)/roll(vol,20)>=.8)
-          def cool(raw,last=-10000,offset=0):
-              keep=[]
-              for i in np.flatnonzero(raw):
-                  k=i+offset
-                  if k-last>=20:keep.append(k);last=k
-              return keep
-          def ds(i):return dates[i].strftime('%Y-%m-%d')
-          def num(df,col):return df[col].to_numpy(dtype=float,copy=True)
-          report={'scope':'overlap audit and provisional cooldown only; not a certified live signal','date':src['date'],'historical_cutoff':'2026-09-24','stocks':[],'source':src['source'],'cohort_scope':'user supplied candidates only; completeness not independently verified'}
-          for item in src['stocks']:
-              code=item['code'];bs=code[:2]+'.'+code[2:]
-              r=c.execute("""WITH x AS (
-                  SELECT b.* FROM bars b JOIN security_master s USING(security_id) WHERE s.baostock_code=? AND b.trade_date BETWEEN DATE '2024-09-01' AND DATE '2026-09-24' AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
-                  ), f AS (SELECT f.* FROM adj_factors f JOIN security_master s USING(security_id) WHERE s.baostock_code=?)
-                  SELECT x.*,coalesce(f.back_factor,1.0) factor FROM x ASOF LEFT JOIN f ON x.security_id=f.security_id AND x.trade_date>=f.ex_date ORDER BY x.trade_date""",[bs,bs]).df()
-              assert not r.trade_date.duplicated().any()
-              old=r.set_index('trade_date').reindex(dates0)
-              op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=map(lambda col:num(old,col),['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST'])
-              ac=cl*fac
-              trad=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
-              normal=trad&(st==0)
-              prev=lag(ac)
-              bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&trad&(lag(status)==1)
-              exact=signal(ac,vol,turn,trad,normal,bridge)
-              exact_keep=cool(exact)
-              rr=pd.read_csv(p/(code+'_raw.csv'),parse_dates=['date']).set_index('date').reindex(dates)
-              adj=pd.read_csv(p/(code+'_qfq.csv'),parse_dates=['date']).set_index('date').reindex(dates)
-              xop,xcl,xhi,xlo,xv,xa,xt=map(lambda col:num(rr,col),['open','close','high','low','volume','amount','turnover'])
-              xt*=100
-              xc,xh,xl=map(lambda col:num(adj,col),['close','high','low'])
-              proxy=(xop>0)&(xcl>0)&(xhi>=np.maximum(xop,xcl))&(xlo<=np.minimum(xop,xcl))&(xlo>0)&(xv>0)&(xa>0)&np.isfinite(xt)&(xt>=0)&(xt<=100)&(xc>0)&(xh>0)&(xl>0)
-              # Not a substitute for ST or preclose/bridge fields. This is a permissive diagnostic only.
-              raw_proxy=signal(xc,xv,xt,proxy,proxy,np.zeros(len(dates),bool))
-              both=trad&proxy[:cut]
-              overlap=int(both.sum())
-              assert overlap>0, 'candidate absent from frozen source; manual historical initialization required'
-              ids=np.flatnonzero(both)
-              scale=ac[ids[-1]]/xc[ids[-1]]
-              adj_err=np.abs(xc[:cut][both]*scale/ac[both]-1)
-              close_err=np.abs(xcl[:cut][both]-cl[both])
-              turn_err=np.abs(xt[:cut][both]-turn[both])
-              vol_ratio=xv[:cut][both]/vol[both]
-              proxy_keep=cool(raw_proxy[:cut])
-              last=exact_keep[-1] if exact_keep else -10000
-              continuation=cool(raw_proxy[cut:],last=last,offset=cut)
-              valid_proxy=proxy&(lag(proxy.astype(float))==1)&(xt>0)&np.isfinite(xc/lag(xc))
-              room=(pd.Series(np.where(valid_proxy,xh,np.nan)).rolling(60,min_periods=60).max().shift(1).to_numpy()/xc-1)
-              tr=np.maximum(xh-xl,np.maximum(np.abs(xh-lag(xc)),np.abs(xl-lag(xc))))
-              atr=roll(np.where(proxy,tr,np.nan),14)/xc
-              def v(x):return float(x) if np.isfinite(x) else None
-              row={'code':bs,'overlap_rows':overlap,'raw_close_max_error':v(close_err.max()),'adjusted_relative_max_error':v(adj_err.max()),'turn_abs_max_pp':v(turn_err.max()),'turn_abs_median_pp':v(np.median(turn_err)),'volume_ratio_median':v(np.median(vol_ratio)),'exact_raw_signals':int(exact.sum()),'exact_cooled_dates':[ds(i) for i in exact_keep],'proxy_raw_disagreements':int((exact!=raw_proxy[:cut]).sum()),'proxy_cooled_disagreement_dates':[ds(i) for i in sorted(set(exact_keep)^set(proxy_keep))],'post_cutoff_proxy_cooled_dates':[ds(i) for i in continuation],'today_proxy_raw':bool(raw_proxy[-1]),'today_proxy_cooled':bool(len(dates)-1 in continuation),'room60_proxy':v(room[-1]),'relative_atr_proxy':v(atr[-1]),'turn20_proxy':v(roll(xt,20)[-1]),'certification':'BLOCKED_MISSING_LIVE_ST_PRECLOSE_AND_BRIDGE'}
-              report['stocks'].append(row)
-              print('PARITY_STOCK',json.dumps(row,ensure_ascii=False),flush=True)
-          c.close()
-          eligible=[x for x in report['stocks'] if x['today_proxy_cooled']]
-          turnmed=float(np.median([x['turn20_proxy'] for x in eligible])) if eligible else None
-          first=[x for x in eligible if x['turn20_proxy']>=turnmed]
-          finite=[x for x in first if x['room60_proxy'] is not None]
-          roommed=float(np.median([x['room60_proxy'] for x in finite])) if len(finite)>=2 else None
-          second=[x for x in finite if x['room60_proxy']<roommed and x['relative_atr_proxy'] is not None] if roommed is not None else []
-          # Original amount tiebreak is computed below; no ranking on missing ATR.
-          for x in second:
-              code=x['code'].replace('.','')
-              df=pd.read_csv(p/(code+'_raw.csv'),parse_dates=['date']).set_index('date').reindex(dates)
-              x['amount20_proxy']=float(df.amount.tail(20).mean())
-          second.sort(key=lambda x:(-x['relative_atr_proxy'],-x['turn20_proxy'],-x['amount20_proxy'],x['code']))
-          report.update(turn20_median=turnmed,room60_median=roommed,first_stage=[x['code'] for x in first],ranked_shadow_candidates=[x['code'] for x in second],status='SHADOW_ONLY_NOT_CERTIFIED',formal_signal=None)
-          for x in report['stocks']:
-              x['shadow_stage']='ranked' if x in second else ('room60_excluded_or_missing' if x in first else ('turnover_excluded' if x in eligible else 'base_or_cooldown_excluded'))
-          lines=['# H520 daily signal | '+src['date'],'**SHADOW ONLY — NOT CERTIFIED.** No formal trade signal.','Manual candidate cohort; full-market completeness not verified. Historical ST and ex-right reference missing after 2026-09-24.','| Code | B02 proxy | Cooldown proxy | Turn20 % | ROOM60 % | ATR % | Stage |','|---|---|---|---:|---:|---:|---|']
-          def fmt(x,m=1):return 'NA' if x is None else f'{x*m:.4f}'
-          for x in report['stocks']:
-              lines.append('| '+' | '.join([x['code'],str(x['today_proxy_raw']),str(x['today_proxy_cooled']),fmt(x['turn20_proxy']),fmt(x['room60_proxy'],100),fmt(x['relative_atr_proxy'],100),x['shadow_stage']])+' |')
-          lines += ['', 'Turn20 median: '+fmt(turnmed)+'%; ROOM60 median: '+fmt(roommed,100)+'%;', 'Provisional rank: '+(', '.join(report['ranked_shadow_candidates']) or 'NONE')]
-          summary='\n'.join(lines)+'\n'
-          (out/'summary.md').write_text(summary,encoding='utf-8')
-          with open(os.environ['GITHUB_STEP_SUMMARY'],'a',encoding='utf-8') as f:f.write(summary)
-          print('DAILY_SHADOW_RESULT',json.dumps({'date':src['date'],'ranking':report['ranked_shadow_candidates'],'formal_signal':None,'status':report['status']},ensure_ascii=False),flush=True)
-          (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          print('PARITY_REPORT',json.dumps(report,ensure_ascii=False),flush=True)
+          mkdir -p parity wheel
+          python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
+          echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
+          python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl pandas numpy
+          cat > parity/calendar_gate.py <<'PY'
+          import json,os,re,pathlib,sys
+          from datetime import date,datetime,timedelta
+          from zoneinfo import ZoneInfo
+          import baostock as bs
+          p=pathlib.Path('parity')
+          now=datetime.now(ZoneInfo('Asia/Shanghai'))
+          start=date(2026,12,10)
+          cutoff=date(2027,6,30)
+          probe=os.environ.get('EVENT_NAME')=='push'
+          def parse_codes(s):
+              codes=list(dict.fromkeys(x for x in re.split(r'[\s,，、;；]+',s.strip()) if x))
+              if not 1<=len(codes)<=80 or any(not re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',x) for x in codes):
+                  raise ValueError('require 1-80 unique main-board codes')
+              return codes
+          assert parse_codes('002771，603395 002771')==['002771','603395']
+          def read_calendar(rs):
+              if str(rs.error_code)!='0':raise RuntimeError('calendar provider error '+str(rs.error_code))
+              rows=[]
+              while rs.next():rows.append(dict(zip(rs.fields,rs.get_row_data())))
+              if str(rs.error_code)!='0':raise RuntimeError('calendar response error '+str(rs.error_code))
+              return rows
+          def validate_calendar(rows,a,b):
+              expected=[(a+timedelta(days=i)).isoformat() for i in range((b-a).days+1)]
+              got=[x.get('calendar_date') for x in rows]
+              if got!=expected or any(x.get('is_trading_day') not in ('0','1') for x in rows):
+                  raise ValueError('calendar missing dates, duplicate dates or unknown session flag')
+              return [x['calendar_date'] for x in rows if x['is_trading_day']=='1']
+          assert validate_calendar([{'calendar_date':'2026-12-10','is_trading_day':'1'},{'calendar_date':'2026-12-11','is_trading_day':'1'}],start,start+timedelta(days=1))==['2026-12-10','2026-12-11']
+          try:validate_calendar([],start,start)
+          except ValueError:pass
+          else:raise AssertionError('missing calendar must fail')
+          report={'scope':'calendar-only readiness gate; no quote or strategy evaluation','date':None,'candidate_count':0,'stocks':[],'ranked_shadow_candidates':[],'formal_signal':None,'strategy_ready':False,'source':'BaoStock exchange calendar flags only','warmup_start':start.isoformat(),'required_prior_sessions':60,'archived_clean_sessions':None,'prior_exchange_sessions':None,'status':'BLOCKED_INPUT','reason':'uninitialized'}
+          logged_in=False
+          try:
+              d=now.date() if probe else date.fromisoformat(os.environ['SIGNAL_DATE'])
+              report['date']=d.isoformat()
+              if not probe:
+                  report['candidate_count']=len(parse_codes(os.environ['CANDIDATES']))
+                  if os.environ.get('SAVED_EXAMPLE','false').lower()=='true':raise ValueError('legacy example disabled under frozen data boundary')
+              if not start<=d<=cutoff:raise ValueError('date outside approved new-data interval')
+              if d>now.date() or (not probe and d==now.date() and now.hour<16):raise ValueError('session not yet complete')
+              report.update(status='BLOCKED_CALENDAR',reason='calendar unavailable')
+              lg=bs.login()
+              if str(lg.error_code)!='0':raise RuntimeError('calendar provider login error '+str(lg.error_code))
+              logged_in=True
+              rows=read_calendar(bs.query_trade_dates(start_date=start.isoformat(),end_date=d.isoformat()))
+              sessions=validate_calendar(rows,start,d)
+              report['calendar_verified']=True
+              report['prior_exchange_sessions']=sum(x<d.isoformat() for x in sessions)
+              if d.isoformat() not in sessions:
+                  report.update(status='NON_TRADING_DAY',reason='requested date is not an exchange trading session')
+              elif report['prior_exchange_sessions']<60:
+                  report.update(status='BLOCKED_WARMUP',reason='fewer than 60 prior approved exchange sessions; legacy historical price fetch disabled by freeze')
+              else:
+                  report.update(status='BLOCKED_ARCHIVE',reason='private retained history, identity and factor continuity not verified; no legacy fallback')
+          except Exception as e:
+              report['reason']=type(e).__name__+': '+str(e)[:200]
+          finally:
+              if logged_in:bs.logout()
+              (p/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
+              summary='# H520 daily readiness | '+str(report['date'])+'\n\n**'+report['status']+' — NOT EVALUATED.**\n\n'+report['reason']+'\n\nCandidate count: '+str(report['candidate_count'])+'; prior exchange sessions: '+str(report['prior_exchange_sessions'])+'. No ranking or formal signal.\n'
+              (p/'summary.md').write_text(summary)
+              with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as fp:fp.write(summary)
+              print('DAILY_SHADOW_RESULT',json.dumps(report,ensure_ascii=False),flush=True)
+          # The push is a date-only smoke check; manual calls must not look like successful empty screens.
+          if probe:
+              if report['status']=='BLOCKED_CALENDAR':sys.exit(2)
+          else:sys.exit(2)
           PY
+          timeout 260s python -u parity/calendar_gate.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: h520-daily-v1
-          path: |
-            parity/
-            live_sina/
-          if-no-files-found: warn
-
-  reference_probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-      - name: Check public supplemental pre-close data availability (not a certification)
-        env:
-          SIGNAL_DATE: ${{ inputs.signal_date || '2026-12-09' }}
-          CANDIDATES: ${{ inputs.candidates || '600802,001233,600593,002780' }}
-        run: |
-          python -u - <<'PY'
-          import csv,io,json,os,re,urllib.request,urllib.error,pathlib,hashlib
-          from datetime import date
-          p=pathlib.Path('reference_probe');p.mkdir(exist_ok=True)
-          d=date.fromisoformat(os.environ['SIGNAL_DATE']).strftime('%Y%m%d')
-          codes=set(re.split(r'[\s,，、;；]+',os.environ['CANDIDATES']))-{''}
-          report={'source':'Money Tree public CSV documentation https://money-tree.eyunzhu.com/','date':d,'tests':[],'certification':'NOT_CERTIFIED'}
-          paths=['/daily_kline/date/'+d+'.csv','/adj_factor/date/'+d+'.csv','/stocks/stocks_list.csv']
-          for n,path in enumerate(paths):
-              item={'path':path}
-              try:
-                  with urllib.request.urlopen('https://money-tree.eyunzhu.com'+path,timeout=25) as resp:
-                      body=resp.read(20_000_001)
-                      if len(body)>20_000_000:raise ValueError('response size limit')
-                  rows=csv.DictReader(io.StringIO(body.decode('utf-8-sig')))
-                  cols=rows.fieldnames or []
-                  if 'symbol' not in cols:raise ValueError('not expected CSV schema')
-                  matched=[r for r in rows if r['symbol'].split('.')[0] in codes]
-                  fields={'symbol','trade_date','pre_close'} if n==0 else ({'symbol','trade_date','adj_factor'} if n==1 else {'symbol','name','observed_date'})
-                  if not fields<=set(cols):raise ValueError('missing documented fields')
-                  if n<2 and any(r['trade_date']!=d for r in matched):raise ValueError('date mismatch')
-                  item.update(status='AVAILABLE' if {r['symbol'].split('.')[0] for r in matched}==codes else 'PARTIAL',columns=cols,matched=[{k:r.get(k) for k in sorted(fields|({'close','pct_chg'} if n==0 else set()))} for r in matched],sha256=hashlib.sha256(body).hexdigest())
-                  (p/(str(n)+'_candidate_rows.json')).write_text(json.dumps(item['matched'],ensure_ascii=False,indent=2))
-              except Exception as e:item.update(status='UNAVAILABLE',error=str(e))
-              report['tests'].append(item)
-              print('REFERENCE_PROBE',json.dumps(item,ensure_ascii=False),flush=True)
-          report['limitations']=['Only requested date tested; no historical ST proof. No automatic acceptance of supplemental source.']
-          (p/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2))
-          PY
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: h520-reference-probe
-          path: reference_probe/
-          if-no-files-found: warn
+          path: parity/
+          if-no-files-found: error
