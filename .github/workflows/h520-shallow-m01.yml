@@ -1,0 +1,133 @@
+name: H520-SHALLOW-M01 price structure attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m01
+          cat > shallow_m01/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m01/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','N_peak_age','duration','postpeak_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          names=cols+['shallow_x_duration','shallow_x_postpeak_turn']
+          emit('M01_PROTOCOL',{'scope':'2017-01-01..2026-09-24 existing BASE01 artifact only; reused historical development, no December, no holdout, no new bars, no prospective changes','question':'Does shallow prior drawdown carry incremental price structure information after fixed volatility/ROOM/impulse/age/turnover controls? Does its relation vary with peak-to-trough duration or cumulative post-peak turnover?','features':'shallow=-N_drawdown (negative drawdown allowed by original anchors); duration=N_peak_age-N_pull_age; postpeak_turn=N_pull_turn*(N_peak_age-5), sum of daily turnover percentage points after anchor peak through t-5, NOT unique shares or signed flow. Both use only historical anchor definitions.','design':'RAW and COOLED separately, same complete feature and endpoint dates across nested models within each pool, all candidates per date, >=2 names. Within-date average percentile ranks centered; 1-factor shallow, 12 fixed main effects, and same 12 plus two rank interactions. Interactions are product of centered ranks then date centered. Equal date weight. Effect scaling .5 main coefficient (IQR rank move at average interactions), .25 interaction coefficient (difference of IQR shallow slopes across IQR moderator move); not causal. Circular 60 exchange-session block bootstrap 5000 with nominal descriptive 95% intervals for shallow and 2 interactions on net/industry excess; no confirmatory claim or threshold selection. Period and leave-block-out stability. Outcome complete selection disclosed. Diagnostic fixed median-rank 2x2 cells only on all-four-cell dates, no trade policy.','limits':'same data selected shallow after BASE01-07, controls correlated, rank associations not causal; ATR/ROOM measured at signal close, other path factors pre-signal; cannot infer actual accumulation or turnover of distinct shares. No new strategy or parameter optimization.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520926)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def fit(g,h):
+              sd=np.sqrt(np.diag(g))
+              if not np.isfinite(sd).all() or (sd<=1e-10).any():return None
+              z=g/sd[:,None]/sd[None,:]
+              if np.linalg.matrix_rank(z)!=len(sd) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/sd[:,None])/sd[:,None],float(np.linalg.cond(z))
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          results=[];cells=[];support=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              days=[];GX=[];HX=[];blocks=[];count=0;excluded=0
+              for day,g in B.groupby('date',sort=True):
+                  x=g[cols].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():
+                      excluded+=1;continue
+                  X=np.column_stack([rank(x[:,j]) for j in range(len(cols))])
+                  assert np.allclose(X.mean(axis=0),0,atol=1e-12)
+                  Z=np.column_stack([X,X[:,0]*X[:,5],X[:,0]*X[:,6]])
+                  Z-=Z.mean(axis=0)
+                  days.append(ix[day]);blocks.append(str(g.block.iloc[0]));count+=len(g)
+                  GX.append(Z.T@Z/len(g));HX.append(Z.T@(y-y.mean(axis=0))/len(g))
+                  support.append({'pool':pool,'date':day,'block':blocks[-1],'n':len(g)})
+                  for j,moderator in [(5,'duration'),(6,'postpeak_turn')]:
+                      masks=[(X[:,0]>=0)&(X[:,j]>=0),(X[:,0]<0)&(X[:,j]>=0),(X[:,0]>=0)&(X[:,j]<0),(X[:,0]<0)&(X[:,j]<0)]
+                      if all(m.any() for m in masks):
+                          means=np.stack([y[m].mean(axis=0) for m in masks])
+                          cells.append({'pool':pool,'date':day,'block':blocks[-1],'moderator':moderator,'n':len(g),**{f'{v}_{label}':float(means[i,k]) for i,label in enumerate(['shallow_high','deep_high','shallow_low','deep_low']) for k,v in enumerate(Y)}})
+              G=np.stack(GX);H=np.stack(HX);days=np.array(days);blocks=np.array(blocks);D=len(days)
+              emit('M01_QA',{'pool':pool,'source_events':len(B),'source_dates':int(B.date.nunique()),'common_dates':D,'common_events':count,'excluded_dates':excluded,'negative_drawdown':int((B.N_drawdown<0).sum()),'zero_drawdown':int((B.N_drawdown==0).sum()),'duration_median':float(B.duration.median()),'postpeak_turn_median':float(B.postpeak_turn.median())})
+              for model,p in [('UNADJUSTED',1),('MAIN',len(cols)),('INTERACTION',len(names))]:
+                  g=G[:,:p,:p];h=H[:,:p,:]
+                  z=fit(g.sum(axis=0),h.sum(axis=0));assert z is not None and D>=100,(pool,model)
+                  beta,condition=z
+                  w=W[:,days]
+                  GB=(w@g.reshape(D,-1)).reshape(-1,p,p)
+                  HB=(w@h.reshape(D,-1)).reshape(-1,p,len(Y))
+                  target=[0] if model!='INTERACTION' else [0,p-2,p-1]
+                  draws=[]
+                  for a,b in zip(GB,HB):
+                      t=fit(a,b)
+                      if t is not None:draws.append(t[0][target,:2])
+                  draws=np.asarray(draws);assert len(draws)>=2500
+                  for j,k in enumerate(target):
+                      scale=.5 if k<len(cols) else .25
+                      for l,y in enumerate(Y):
+                          periods={};loo={}
+                          for period in sorted(set(blocks)):
+                              for mask,dst in [(blocks==period,periods),(blocks!=period,loo)]:
+                                  v=fit(g[mask].sum(axis=0),h[mask].sum(axis=0)) if mask.sum()>=50 else None
+                                  dst[period]=float(v[0][k,l]*scale) if v is not None else None
+                          rec={'pool':pool,'model':model,'term':names[k],'endpoint':y,'dates':D,'effect':float(beta[k,l]*scale),'condition':condition,'nominal_ci_descriptive':np.quantile(draws[:,j,l]*scale,[.025,.975]).tolist() if l<2 else None,'periods':periods,'leave_block_out':loo,'bootstrap_valid':len(draws)}
+                          results.append(rec)
+                          if l<2 or k==0:emit('M01_EFFECT',rec)
+                  if model=='MAIN':
+                      for k,name in enumerate(cols):
+                          emit('M01_CONTROL',{'pool':pool,'term':name,'half_rank_effect':dict(zip(Y,(.5*beta[k]).tolist()))})
+          C=pd.DataFrame(cells)
+          for (pool,m),g in C.groupby(['pool','moderator']):
+              emit('M01_CELLS',{'pool':pool,'moderator':m,'dates':len(g),'cell_mean':{v:float(g[v].mean()) for v in g if v not in ('pool','date','block','moderator','n')},'difference_in_shallow_spread':{y:float((g[y+'_shallow_high']-g[y+'_deep_high']-g[y+'_shallow_low']+g[y+'_deep_low']).mean()) for y in Y}})
+          pd.DataFrame(results).to_json('shallow_m01/contrasts.json',orient='records')
+          C.to_csv('shallow_m01/cells.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(support).to_csv('shallow_m01/support.csv',index=False)
+          emit('M01_COMPLETE',{'status':'historical post-selection mechanism diagnostic only; no promotion','effects':len(results),'cell_rows':len(C)})
+          out.close()
+          PY
+          python -m py_compile shallow_m01/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m01
+          path: shallow_m01/
