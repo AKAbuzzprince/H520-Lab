@@ -1,0 +1,50 @@
+name: ASX industry 2026-12-11
+on:
+  push:
+    branches: [research/asx-dash-20261211]
+    paths: ['.github/workflows/asx-industry-20261211.yml']
+permissions:
+  contents: read
+jobs:
+  map:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - shell: bash
+        run: |
+          pip install -q pandas==2.3.3 requests==2.32.5
+          cat >x.py <<'PY'
+          import requests,time,json,hashlib
+          import pandas as pd
+          from pathlib import Path
+          O=Path('out');O.mkdir();S=requests.Session();S.headers.update({'User-Agent':'Mozilla/5.0'})
+          def g(u,p):
+           for k in range(6):
+            try:r=S.get(u,params=p,timeout=40);r.raise_for_status();return r.json()
+            except Exception:time.sleep(k+1)
+           raise RuntimeError(u)
+          b='https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/'
+          n=int(str(S.get(b+'Market_Center.getHQNodeStockCount',params={'node':'hs_a'},timeout=30).json()).strip('"'))
+          a=[]
+          for p in range(1,(n+99)//100+1):
+           a+=g(b+'Market_Center.getHQNodeData',{'page':p,'num':100,'sort':'symbol','asc':1,'node':'hs_a','symbol':''})
+          q=pd.DataFrame(a);q['code']=q.code.astype(str).str.zfill(6);q['changepercent']=pd.to_numeric(q.changepercent,errors='coerce')
+          fp={'reportName':'RPT_LICO_FN_CPD','columns':'SECURITY_CODE,PUBLISHNAME,REPORTDATE,NOTICE_DATE','filter':"(REPORTDATE='2026-09-30')",'pageNumber':1,'pageSize':500,'source':'WEB','client':'WEB'}
+          f=[];j=g('https://datacenter-web.eastmoney.com/api/data/v1/get',fp);pages=int(j['result']['pages']);f+=j['result']['data']
+          for p in range(2,pages+1):fp['pageNumber']=p;f+=g('https://datacenter-web.eastmoney.com/api/data/v1/get',fp)['result']['data']
+          F=pd.DataFrame(f);F['code']=F.SECURITY_CODE.astype(str).str.zfill(6);F=F.sort_values(['code','NOTICE_DATE']).drop_duplicates('code',keep='last')
+          d=q.merge(F[['code','PUBLISHNAME']],on='code',how='left');d.to_csv(O/'industry_snapshot.csv',index=False)
+          z=[]
+          for k,v in d.dropna(subset=['PUBLISHNAME','changepercent']).groupby('PUBLISHNAME'):
+           if len(v)>=5:z.append({'name':k,'n':len(v),'return_pct':float(v.changepercent.mean()),'up_participation_pct':float(100*(v.changepercent>0).mean())})
+          z=sorted(z,key=lambda x:x['return_pct'],reverse=True)
+          (O/'industry_summary.json').write_text(json.dumps({'mapped':int(d.PUBLISHNAME.notna().sum()),'leaders':z[:5],'weak':z[-5:]},ensure_ascii=False,indent=2))
+          PY
+          python x.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ASX_INDUSTRY_20261211
+          path: out/
