@@ -1,0 +1,158 @@
+name: ASX dashboard 2026-12-11
+on:
+  push:
+    branches: [research/asx-dash-20261211]
+    paths: ['.github/workflows/asx-dash-20261211.yml']
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Full public A-share close scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install -q pandas==2.3.3 numpy==2.3.5 requests==2.32.5
+          cat >scan.py <<'PY'
+          import requests,time,json,math,hashlib,gzip,os
+          import pandas as pd,numpy as np
+          from concurrent.futures import ThreadPoolExecutor,as_completed
+          from pathlib import Path
+          D='2026-12-11'; OUT=Path('out');OUT.mkdir()
+          S=requests.Session(); S.headers.update({'User-Agent':'Mozilla/5.0','Referer':'https://quote.eastmoney.com/'})
+          FS={
+           'SH_MAIN':'m:1+t:2','SH_STAR':'m:1+t:23','SZ_MAIN':'m:0+t:6',
+           'SZ_GEM':'m:0+t:80','BSE':'m:0+t:81+s:2048'
+          }
+          fields='f12,f13,f14,f2,f3,f4,f5,f6,f15,f16,f17,f18,f8,f9,f20,f21,f23,f26,f100'
+          def get(url,params=None,retry=5,timeout=30):
+           e=None
+           for k in range(retry):
+            try:
+             r=S.get(url,params=params,timeout=timeout);r.raise_for_status();return r.json()
+            except Exception as x:e=x;time.sleep(.5*(k+1))
+           raise e
+          rows=[];parts={}
+          for part,fs in FS.items():
+           first=get('https://push2.eastmoney.com/api/qt/clist/get',{'pn':1,'pz':200,'po':1,'np':1,'fltt':2,'invt':2,'fid':'f12','fs':fs,'fields':fields,'ut':'bd1d9ddb04089700cf9c27f6f7426281'})
+           total=int(first['data']['total']);pages=(total+199)//200;buf=list(first['data'].get('diff') or [])
+           for pn in range(2,pages+1):
+            j=get('https://push2.eastmoney.com/api/qt/clist/get',{'pn':pn,'pz':200,'po':1,'np':1,'fltt':2,'invt':2,'fid':'f12','fs':fs,'fields':fields,'ut':'bd1d9ddb04089700cf9c27f6f7426281'})
+            buf.extend(j['data'].get('diff') or [])
+           for z in buf:z['_part']=part
+           parts[part]={'expected':total,'fetched':len(buf),'pages':pages};rows+=buf
+          q=pd.DataFrame(rows).rename(columns={'f12':'code','f13':'market','f14':'name','f2':'close_spot','f3':'pct','f4':'chg','f5':'volume','f6':'amount','f15':'high','f16':'low','f17':'open','f18':'prevclose','f8':'turnover','f9':'pe_ttm','f20':'marketcap','f21':'floatcap','f23':'pb','f26':'listdate','f100':'industry'})
+          dup=q.duplicated('code',False);dup_rows=q.loc[dup,['code','name','_part']].to_dict('records')
+          q=q.sort_values(['code','_part']).drop_duplicates('code',keep='first')
+          numeric=['market','close_spot','pct','chg','volume','amount','high','low','open','prevclose','turnover','pe_ttm','marketcap','floatcap','pb']
+          for c in numeric:q[c]=pd.to_numeric(q[c],errors='coerce')
+          def kline(row):
+           code=str(row.code); secid=str(int(row.market))+'.'+code
+           p={'secid':secid,'ut':'fa5fd1943c7b386f172d6893dbfba10b','fields1':'f1,f2,f3,f4,f5,f6','fields2':'f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61','klt':101,'fqt':1,'beg':20260701,'end':20261211,'lmt':180}
+           try:
+            j=get('https://push2his.eastmoney.com/api/qt/stock/kline/get',p,retry=4,timeout=25);ks=((j.get('data') or {}).get('klines') or [])
+            a=[]
+            for x in ks:
+             v=x.split(',');a.append([v[0],float(v[2]),float(v[6])])
+            if not a:return code,{'hist_status':'empty'}
+            h=pd.DataFrame(a,columns=['date','close_adj','amount_hist'])
+            last=h.iloc[-1]; ret={}
+            ret['hist_status']='ok' if last.date==D else 'stale'
+            ret['hist_last_date']=last.date;ret['close_adj']=last.close_adj;ret['amount_hist']=last.amount_hist
+            if len(h)>=20:ret['ma20']=h.close_adj.tail(20).mean();ret['ret20']=h.close_adj.iloc[-1]/h.close_adj.iloc[-21]-1 if len(h)>=21 else np.nan
+            if len(h)>=60:ret['ma60']=h.close_adj.tail(60).mean();ret['ret60']=h.close_adj.iloc[-1]/h.close_adj.iloc[-61]-1 if len(h)>=61 else np.nan
+            ret['prev_amount_hist']=h.amount_hist.iloc[-2] if len(h)>=2 else np.nan
+            return code,ret
+           except Exception as e:return code,{'hist_status':'error','hist_error':type(e).__name__}
+          hist={}
+          with ThreadPoolExecutor(max_workers=24) as ex:
+           fut=[ex.submit(kline,r) for r in q.itertuples(index=False)]
+           for i,f in enumerate(as_completed(fut),1):
+            c,v=f.result();hist[c]=v
+            if i%500==0:print('history',i,flush=True)
+          h=pd.DataFrame.from_dict(hist,orient='index').rename_axis('code').reset_index()
+          q=q.merge(h,on='code',how='left',validate='1:1')
+          # Benchmark: CSI 300, same adjusted endpoint.
+          bcode=pd.Series({'code':'000300','market':1})
+          _,bm=kline(type('R',(),bcode.to_dict())())
+          # Public quarterly financial summary. Failure is retained, never filled from another period.
+          params={'reportName':'RPT_LICO_FN_CPD','columns':'ALL','filter':"(REPORTDATE='2026-09-30')",'pageNumber':1,'pageSize':500,'sortColumns':'NOTICE_DATE,SECURITY_CODE','sortTypes':'-1,-1','source':'WEB','client':'WEB'}
+          fin=[];fin_error=None
+          try:
+           j=get('https://datacenter-web.eastmoney.com/api/data/v1/get',params,retry=5,timeout=50)
+           pages=int((j.get('result') or {}).get('pages') or 0);fin+=((j.get('result') or {}).get('data') or [])
+           for pn in range(2,pages+1):
+            params['pageNumber']=pn;j=get('https://datacenter-web.eastmoney.com/api/data/v1/get',params,retry=5,timeout=50);fin+=((j.get('result') or {}).get('data') or [])
+          except Exception as e: fin_error=repr(e)
+          F=pd.DataFrame(fin)
+          def co(df,*names):
+           for n in names:
+            if n in df.columns:return pd.to_numeric(df[n],errors='coerce')
+           return pd.Series(np.nan,index=df.index)
+          if len(F):
+           F['code']=F['SECURITY_CODE'].astype(str).str.zfill(6)
+           F['notice_date_raw']=F.get('NOTICE_DATE',pd.Series('',index=F.index)).astype(str)
+           F=F[F.notice_date_raw.str[:10]<=D].sort_values(['code','REPORTDATE','notice_date_raw']).drop_duplicates('code',keep='last')
+           norm=pd.DataFrame({'code':F.code,'report_date':F.get('REPORTDATE'),'notice_date':F.notice_date_raw.str[:10]})
+           norm['revenue']=co(F,'TOTALOPERATEREVE','TOTAL_OPERATE_INCOME')
+           norm['revenue_yoy']=co(F,'YSTZ','TOTAL_OPERATE_INCOME_YOY')
+           norm['parent_profit']=co(F,'PARENTNETPROFIT','PARENT_NETPROFIT')
+           norm['parent_profit_yoy']=co(F,'SJLTZ','PARENT_NETPROFIT_YOY')
+           norm['roe']=co(F,'WEIGHTAVG_ROE','WEIGHTED_ROE')
+           norm['ocfps']=co(F,'MGJYXJJE','BPSOCF')
+           norm['deduct_profit']=co(F,'KCFJCXSYJLR','DEDUCT_PARENT_NETPROFIT')
+           norm['deduct_profit_yoy']=co(F,'KCFJCXSYJLRTZ','DEDUCT_PARENT_NETPROFIT_YOY')
+          else:norm=pd.DataFrame(columns=['code','report_date','notice_date','revenue','revenue_yoy','parent_profit','parent_profit_yoy','roe','ocfps','deduct_profit','deduct_profit_yoy'])
+          q=q.merge(norm,on='code',how='left',validate='1:1')
+          # Units: Eastmoney growth/ROE fields are percentages.
+          q['is_st']=q.name.astype(str).str.upper().str.contains('ST')
+          q['is_delist']=q.name.astype(str).str.contains('退')
+          q['is_main']=q.code.str.match(r'^(000|001|002|003|600|601|603|605)')
+          q['quote_ok']=q.close_spot.notna()&q.pct.notna()
+          q['suspended']=~q.quote_ok
+          q['financial_ok']=q.report_date.notna()
+          q['trend_ok']=(q.ret60>.10)&(q.close_adj>q.ma20)&(q.ma20>q.ma60)&(q.ret20>0)&(q.ret20>float(bm.get('ret20',np.nan)))&(q.ret60>float(bm.get('ret60',np.nan)))
+          q['fundamental_base']=(q.revenue_yoy>=20)&(q.parent_profit_yoy>=25)&(q.parent_profit>=3e8)&(q.roe>=10)&(q.ocfps>0)
+          q['deduct_verified']=(q.deduct_profit>0)&q.deduct_profit.notna()
+          q['qualified']=q.is_main&~q.is_st&~q.is_delist&q.quote_ok&(q.hist_status=='ok')&q.trend_ok&q.fundamental_base&q.deduct_verified
+          valid=q[q.quote_ok]
+          current_amount=q.loc[q.hist_status=='ok','amount_hist'].sum();prev_amount=q.loc[q.hist_status=='ok','prev_amount_hist'].sum()
+          industry=[]
+          for ind,g in valid.dropna(subset=['industry']).groupby('industry'):
+           if len(g)>=5:industry.append({'name':ind,'n':len(g),'return_pct':g.pct.mean(),'up_participation_pct':100*(g.pct>0).mean()})
+          industry=sorted(industry,key=lambda z:z['return_pct'],reverse=True)
+          cand=q[q.qualified].copy().sort_values(['ret60','parent_profit_yoy'],ascending=False)
+          keep=['code','name','industry','pct','close_spot','ret20','ret60','ma20','ma60','revenue_yoy','parent_profit_yoy','parent_profit','roe','ocfps','deduct_profit','deduct_profit_yoy','pe_ttm','pb','notice_date','report_date']
+          cand[keep].to_csv(OUT/'candidates.csv',index=False)
+          q.to_csv(OUT/'screening_detail.csv.gz',index=False,compression='gzip')
+          norm.to_csv(OUT/'financial_snapshot.csv.gz',index=False,compression='gzip')
+          snap={
+           'date':D,'timezone':'Asia/Shanghai','methodology':'ASX-DASH-v1.4',
+           'partitions':parts,'expected_sum':sum(v['expected'] for v in parts.values()),'fetched_sum':sum(v['fetched'] for v in parts.values()),
+           'deduped_rows':len(q),'duplicate_rows':dup_rows,'quote_ok':int(q.quote_ok.sum()),'suspended_or_missing_quote':int(q.suspended.sum()),
+           'history_ok':int((q.hist_status=='ok').sum()),'history_stale':int((q.hist_status=='stale').sum()),'history_error_or_empty':int((~q.hist_status.isin(['ok','stale'])).sum()),
+           'financial_rows':len(norm),'missing_financials':int(q.report_date.isna().sum()),'fin_error':fin_error,
+           'market':{'up':int((valid.pct>0).sum()),'down':int((valid.pct<0).sum()),'flat':int((valid.pct==0).sum()),'median_return_pct':float(valid.pct.median()),
+             'turnover_cny_100m':float(current_amount/1e8),'turnover_change_pct':float((current_amount/prev_amount-1)*100) if prev_amount else None,
+             'above_ma20_pct':float(100*(q.loc[q.hist_status=='ok','close_adj']>q.loc[q.hist_status=='ok','ma20']).mean()),
+             'ma20_n':int((q.hist_status=='ok').sum()),'csi300_close':bm.get('close_adj'),'csi300_ret20':bm.get('ret20'),'csi300_ret60':bm.get('ret60')},
+           'industry_leaders':industry[:5],'industry_weak':industry[-5:],
+           'mainboard_observation_universe':int((q.is_main&~q.is_st&~q.is_delist&q.quote_ok).sum()),'qualified':int(q.qualified.sum()),
+           'raw_fields':list(F.columns) if len(F) else []
+          }
+          (OUT/'snapshot.json').write_text(json.dumps(snap,ensure_ascii=False,indent=2,default=str))
+          (OUT/'sha256sums.txt').write_text('\n'.join(hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name for p in sorted(OUT.iterdir()))+'\n')
+          print(json.dumps(snap,ensure_ascii=False,indent=2,default=str))
+          PY
+          python scan.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ASX_DASH_20261211
+          path: out/
+          retention-days: 30
+          if-no-files-found: error
