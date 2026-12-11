@@ -1,0 +1,151 @@
+name: H520-SHALLOW-M03 fixed nonlinear rank response
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-shallow-m03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - name: Fixed mechanism diagnostics without new market requests
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy==2.5.5 pandas==3.1.2
+          mkdir -p shallow_m03
+          cat > shallow_m03/experiment.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          out=open('shallow_m03/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def read(root,name):
+              p=list(Path(root).rglob(name));assert len(p)==1
+              return pd.read_csv(p[0],float_precision='round_trip')
+          A=read('src','events.csv.gz');M=read('cal','market_daily.csv')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624
+          assert not A.duplicated(['date','code']).any()
+          assert len(M)==2364 and M.date.is_unique and M.date.is_monotonic_increasing and M.date.max()=='2026-09-24'
+          assert np.allclose(A.N_stock_resilience,np.log1p(-A.N_drawdown),atol=1e-12,rtol=0)
+          A['shallow']=-A.N_drawdown
+          A['duration']=A.N_peak_age-A.N_pull_age
+          A['postpeak_turn']=A.N_pull_turn*(A.N_peak_age-5)
+          A['postpeak_length']=A.N_peak_age-5
+          assert (A.N_pull_turn>0).all() and (A.postpeak_length>=5).all()
+          assert np.allclose(np.log(A.postpeak_turn),np.log(A.N_pull_turn)+np.log(A.postpeak_length),atol=1e-12,rtol=0)
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert A.duration.between(1,30).all() and (A.postpeak_turn>0).all()
+          assert (A.N_drawdown<1).all()
+          A['win']=np.where(A.net.notna(),(A.net>0).astype(float),np.nan)
+          A['tail10']=np.where(A.net.notna(),(A.net>=.1).astype(float),np.nan)
+          A['loss8']=np.where(A.net.notna(),(A.net<=-.08).astype(float),np.nan)
+          cols=['shallow','atr','room60','N_impulse','postpeak_length','duration','N_pull_turn','N_retention','turn20','amount20','g5','N_volume_ratio']
+          Y=['net','iexc','win','tail10','loss8']
+          # Fixed rank response curve; no search over absolute drawdown thresholds.
+          emit('M03_PROTOCOL',{'scope':'same historical BASE01 artifacts through 2026-09-24, no new data or holdout; post-selection exploratory only','question':'is low-drawdown response broadly monotone or concentrated at the extreme shallow end?','design':'same complete-support cohort and M02 main controls; use within-date shallow midrank centered in [-.5,.5]. Fixed linear and quadratic terms, quadratic centered within date; compare nested model to M02 exact main coefficient on same support. For interpretable curve, separately use dates with >=5 names and all five equal-mass rank bins occupied; split ties and fractional ranks by overlap of tied rank interval with fixed quintile boundaries, preserving equal total probability in each bin and no arbitrary tie selection. Same dates all five bins, date equal. Report raw net/industry excess/win/tail/loss and adjusted quintile means (subtract nuisance contributions estimated in joint linear-quadratic model; preserve shallow linear and quadratic terms; estimates are descriptive, not causal). 5000 circular60 calendar bootstrap for linear and quadratic coefficients and top-bottom difference, nominal intervals, period and leave-block-out. No pick of best bin, no new trading rule.','limits':'conditional complete-case panel; quintile subsample favors many-candidate days; nonlinear rank response does not identify absolute price threshold. No independent validation.'})
+          N=len(M);ix={d:i for i,d in enumerate(M.date)};rng=np.random.default_rng(520927)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def fit(g,h):
+              sd=np.sqrt(np.diag(g))
+              if not np.isfinite(sd).all() or (sd<=1e-10).any():return None
+              z=g/sd[:,None]/sd[None,:]
+              if np.linalg.matrix_rank(z)!=len(sd) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/sd[:,None])/sd[:,None],float(np.linalg.cond(z))
+          def rank(x):
+              return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def weights(v):
+              # Each tied score occupies its full empirical rank interval, split uniformly.
+              n=len(v);lo=(pd.Series(v).rank(method='min').to_numpy()-1)/n
+              hi=pd.Series(v).rank(method='max').to_numpy()/n
+              b=np.arange(6)/5
+              w=np.maximum(0,np.minimum(hi[:,None],b[None,1:])-np.maximum(lo[:,None],b[None,:-1]))/(hi-lo)[:,None]
+              assert np.allclose(w.sum(axis=1),1) and np.allclose(w.sum(axis=0),n/5)
+              return w/(n/5)
+          assert np.allclose(weights(np.ones(5)),.2)
+          assert np.allclose(weights(np.arange(5)),np.eye(5))
+          results=[];curves=[]
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled.eq(1)])]:
+              days=[];GX=[];HX=[];blocks=[];count=0;eligible=[]
+              for day,g in B.groupby('date',sort=True):
+                  x=g[cols].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():continue
+                  X=np.column_stack([rank(x[:,k]) for k in range(len(cols))])
+                  Z=np.column_stack([X,X[:,0]**2]);Z-=Z.mean(axis=0)
+                  GX.append(Z.T@Z/len(g));HX.append(Z.T@(y-y.mean(axis=0))/len(g))
+                  days.append(ix[day]);blocks.append(str(g.block.iloc[0]));count+=len(g)
+                  if len(g)>=5:eligible.append((day,str(g.block.iloc[0]),x,y,X))
+              G=np.stack(GX);H=np.stack(HX);days=np.array(days);blocks=np.array(blocks);D=len(days)
+              exp=(1462,.00762095091980852) if pool=='RAW' else (1300,.005307685575487981)
+              linear=fit(G[:,:-1,:-1].sum(axis=0),H[:,:-1].sum(axis=0))
+              assert D==exp[0] and linear is not None and abs(.5*linear[0][0,0]-exp[1])<1e-12
+              full=fit(G.sum(axis=0),H.sum(axis=0));assert full is not None
+              beta,condition=full;p=G.shape[1];w=W[:,days]
+              GB=(w@G.reshape(D,-1)).reshape(-1,p,p);HB=(w@H.reshape(D,-1)).reshape(-1,p,len(Y))
+              draws=[]
+              for a,b in zip(GB,HB):
+                  t=fit(a,b)
+                  if t is not None:draws.append(t[0][[0,p-1],:2])
+              draws=np.asarray(draws);assert len(draws)>=2500
+              # Linear half-rank effect and edge vs midpoint curvature at +/- .4 (bin centers).
+              for j,k,term,scale in [(0,0,'linear_half_rank',.5),(1,p-1,'quadratic_edge_vs_center',.16)]:
+                  for l,y in enumerate(Y):
+                      periods={};loo={}
+                      for period in sorted(set(blocks)):
+                          for mask,dst in [(blocks==period,periods),(blocks!=period,loo)]:
+                              t=fit(G[mask].sum(axis=0),H[mask].sum(axis=0))
+                              dst[period]=float(t[0][k,l]*scale) if t is not None else None
+                      rec={'pool':pool,'term':term,'endpoint':y,'dates':D,'effect':float(beta[k,l]*scale),'nominal_ci_descriptive':np.quantile(draws[:,j,l]*scale,[.025,.975]).tolist() if l<2 else None,'periods':periods,'loo':loo}
+                      results.append(rec);emit('M03_EFFECT',rec)
+              # Adjust using nuisance coefficients of full model, not a nuisance-only regression that may remove shallow information.
+              # Fit within-date linear + quadratic and nuisance on identical >=5-name support.
+              gs=[];hs=[]
+              for day,block,x,y,X in eligible:
+                  Z=np.column_stack([X,X[:,0]**2]);Z-=Z.mean(axis=0)
+                  gs.append(Z.T@Z/len(X));hs.append(Z.T@(y-y.mean(axis=0))/len(X))
+              adj=fit(np.sum(gs,axis=0),np.sum(hs,axis=0));assert adj is not None
+              for day,block,x,y,X in eligible:
+                  w=weights(x[:,0])
+                  adjusted=y-X[:,1:]@adj[0][1:-1]
+                  a=w.T@y;b=w.T@adjusted
+                  for k in range(5):
+                      curves.append({'pool':pool,'date':day,'block':block,'quintile':k+1,'events':len(y),**{v:float(a[k,l]) for l,v in enumerate(Y)},**{'adj_'+v:float(b[k,l]) for l,v in enumerate(Y)},'drawdown':float(w[:,k]@(-x[:,0]))})
+              emit('M03_QA',{'pool':pool,'common_dates':D,'common_events':count,'curve_dates':len(eligible),'curve_events':sum(len(x[2]) for x in eligible),'condition':condition,'parity_M02':True,'quintile_condition':adj[1]})
+          C=pd.DataFrame(curves)
+          for pool,g in C.groupby('pool'):
+              for q,h in g.groupby('quintile'):
+                  emit('M03_QUINTILE',{'pool':pool,'q':int(q),'dates':len(h),'means':{v:float(h[v].mean()) for v in Y+['adj_'+v for v in Y]+['drawdown']},'period_net':h.groupby('block').net.mean().to_dict()})
+              p=g.pivot(index='date',columns='quintile',values=Y)
+              for l,y in enumerate(Y):
+                  d=p[y][5]-p[y][1];v=np.zeros(N);q=np.zeros(N);k=np.array([ix[x] for x in d.index]);v[k]=d;q[k]=1
+                  den=W@q;ok=den>0;boot=(W@v)[ok]/den[ok]
+                  emit('M03_SPREAD',{'pool':pool,'endpoint':y,'dates':len(d),'top_bottom':float(d.mean()),'nominal_ci_descriptive':np.quantile(boot,[.025,.975]).tolist() if l<2 else None})
+          C.to_csv('shallow_m03/curve.csv.gz',index=False,compression='gzip')
+          pd.DataFrame(results).to_json('shallow_m03/contrasts.json',orient='records')
+          emit('M03_COMPLETE',{'status':'historical response curve diagnostic only; no promotion','effects':len(results),'curve_rows':len(C)})
+          out.close()
+
+          PY
+          python -m py_compile shallow_m03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u shallow_m03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-shallow-m03
+          path: shallow_m03/
