@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -71,10 +72,23 @@ def run_tick(root, now, runner=subprocess.run, clock=lambda:dt.datetime.now(CST)
         if (state / (day + '.nontrading.json')).exists():
             return dict(result, status='SKIP_PROVIDER_NON_TRADING_DAY')
         # Reserved attempt files survive crashes; conservative limit, no infinite retries.
-        attempts = list(state.glob(day + '.attempt.*.json'))
-        if len(attempts) >= MAX_ATTEMPTS:
+        # Count only reservation files, never the corresponding .result.json files.
+        # Fail closed on gaps, unexpected attempt indices, symlinks or results without reservations.
+        reservations=set()
+        results=set()
+        for path in state.glob(day + '.attempt.*.json'):
+            match=re.fullmatch(re.escape(day)+r'\.attempt\.([1-9][0-9]*)(\.result)?\.json',path.name)
+            if match is None or path.is_symlink() or not path.is_file():
+                return dict(result,status='HOLD_ATTEMPT_STATE_INVALID')
+            idx=int(match.group(1))
+            if not 1<=idx<=MAX_ATTEMPTS:
+                return dict(result,status='HOLD_ATTEMPT_STATE_INVALID')
+            (results if match.group(2) else reservations).add(idx)
+        if reservations!=set(range(1,len(reservations)+1)) or not results<=reservations:
+            return dict(result,status='HOLD_ATTEMPT_STATE_INVALID')
+        if len(reservations) >= MAX_ATTEMPTS:
             return dict(result, status='HOLD_RETRY_BUDGET')
-        attempt = len(attempts) + 1
+        attempt = len(reservations) + 1
         key = day + '.attempt.' + str(attempt)
         receipt_once(state, key, {'date':day, 'started_at':now.isoformat(), 'attempt':attempt, 'status':'RESERVED'})
         # Recheck actual clock after acquiring lock; no previous-day query.
@@ -145,6 +159,22 @@ class Tests(unittest.TestCase):
             for i in range(3):self.assertEqual(run_tick(p,n,fail,lambda:n)['status'],'HOLD_NO_RAW_CAPTURE')
             self.assertEqual(run_tick(p,n,fail,lambda:n)['status'],'HOLD_RETRY_BUDGET')
             self.assertEqual(len(calls),3)
+    def test_crash_reservation_consumes_budget(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t);n=self.now();state=private_state(p)
+            receipt_once(state,'2026-12-10.attempt.1',{'status':'RESERVED'})
+            calls=[]
+            def fail(*a,**k):
+                calls.append(1);return subprocess.CompletedProcess([],2,stdout='',stderr='')
+            for i in range(2):
+                self.assertEqual(run_tick(p,n,fail,lambda:n)['status'],'HOLD_NO_RAW_CAPTURE')
+            self.assertEqual(run_tick(p,n,fail,lambda:n)['status'],'HOLD_RETRY_BUDGET')
+            self.assertEqual(len(calls),2)
+    def test_orphan_result_and_gap_refused(self):
+        for key in ('2026-12-10.attempt.1.result','2026-12-10.attempt.2','2026-12-10.attempt.4','2026-12-10.attempt.foo'):
+            with tempfile.TemporaryDirectory() as t:
+                p=Path(t);n=self.now();receipt_once(private_state(p),key,{'status':'SYNTHETIC'})
+                self.assertEqual(run_tick(p,n,lambda *a,**k:self.fail('unexpected capture'),lambda:n)['status'],'HOLD_ATTEMPT_STATE_INVALID')
     def test_locked(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t);(private_state(p)/'capture.lock').write_text('synthetic')
