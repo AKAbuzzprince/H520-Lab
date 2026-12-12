@@ -1,0 +1,208 @@
+name: H520-L2-QA02 aggressor direction proxy audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-qa02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixed binary reader before exposing credential
+        run: |
+          python --version
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python -c 'import pyarrow,requests; print("L2_DEPENDENCY_OK",pyarrow.__version__,requests.__version__)'
+      - name: Authorized noncommercial historical sample only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,io,json,time,re
+          from urllib.parse import quote,urlparse,urljoin
+          import requests,pyarrow.parquet as pq,pyarrow.compute as pc
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY='20260828'; SYMBOL='600519.SH'
+          assert DAY<='20260924' and re.fullmatch(r'\d{8}',DAY)
+          token=os.environ.get('HF_TOKEN','')
+          def emit(tag,d):print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+          if not token:
+              emit('L2_AUTH_COMPLETE',{'status':'MISSING_SECRET','market_rows_read':0})
+              raise SystemExit(1)
+          # No secret, raw payload, redirect URLs, request exception strings or market values in logs.
+          # Explicit allowlist for sending token: original Hugging Face domain only, no token to redirect hosts.
+          # Stream and reject ignored/mismatched ranges before reading a body.
+          budget={'bytes':0,'requests':0}
+          MAX_BYTES=256*1024**2;MAX_REQ=600
+          class Gate(Exception):pass
+          class Remote(io.RawIOBase):
+              def __init__(self,path,size):
+                  self.url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+quote(path)
+                  self.size=size;self.pos=0;self.s=requests.Session();self.s.trust_env=False
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  p=off if whence==0 else self.pos+off if whence==1 else self.size+off
+                  if p<0:raise Gate('NEGATIVE_SEEK')
+                  self.pos=p;return p
+              def read(self,n=-1):
+                  if n<0:raise Gate('UNBOUNDED_READ_DENIED')
+                  n=min(n,max(0,self.size-self.pos))
+                  if not n:return b''
+                  if n>32*1024**2 or budget['bytes']+n>MAX_BYTES:raise Gate('BYTE_BUDGET')
+                  start=self.pos;end=start+n-1;url=self.url
+                  for attempt in range(8):
+                      if budget['requests']>=MAX_REQ:raise Gate('REQUEST_BUDGET')
+                      budget['requests']+=1
+                      u=urlparse(url)
+                      if u.scheme!='https' or u.username or u.password:raise Gate('UNSAFE_REDIRECT')
+                      hdr={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+                      if u.netloc=='huggingface.co':hdr['Authorization']='Bearer '+token
+                      with self.s.get(url,headers=hdr,allow_redirects=False,stream=True,timeout=(10,30)) as r:
+                          if r.status_code in (301,302,303,307,308):
+                              url=urljoin(url,r.headers.get('Location',''))
+                              continue
+                          if r.status_code!=206:raise Gate('HTTP_'+str(r.status_code))
+                          if r.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':raise Gate('CONTENT_RANGE_MISMATCH')
+                          if r.headers.get('Content-Encoding','identity')!='identity':raise Gate('ENCODING_MISMATCH')
+                          b=r.raw.read(n+1)
+                          budget['bytes']+=len(b)
+                          if len(b)!=n:raise Gate('SHORT_OR_LONG_READ')
+                          self.pos+=n;return b
+                  raise Gate('REDIRECT_LIMIT')
+              def close(self):
+                  self.s.close();super().close()
+          def norm(v):
+              if isinstance(v,bytes):v=v.decode('ascii')
+              return str(v)
+          import numpy as np,pyarrow as pa
+          from collections import Counter
+          symbols=['600519.SH','000001.SZ']  # known listed ordinary stocks, one per venue
+          specs=[('行情.parquet',1348718160,['wind_code','ex_code','date','time','price','bid_px1','ask_px1','bid_vol1','ask_vol1','cum_volume','cum_amount']),
+                 ('逐笔委托.parquet',2432811836,['wind_code','ex_code','date','time','order_id','ex_order_id','order_type','order_code','price','volume']),
+                 ('逐笔成交.parquet',2105502851,['wind_code','ex_code','date','time','trade_id','trade_code','order_code','bs_flag','price','volume','ask_order_id','bid_order_id'])]
+          data={};totrows=0
+          def arr(t,k):return np.asarray(t[k].to_pylist(),dtype=float)
+          def codes(t,k):
+              # Only known simple code values, no arbitrary payload or identifiers in logs.
+              return np.array([str(v) if v is not None and re.fullmatch(r'[A-Za-z0-9]{1,3}',str(v)) else 'OTHER_OR_NULL' for v in t[k].to_pylist()])
+          def tm(t):
+              a=arr(t,'time')
+              h=np.floor(a/10000000);m=np.floor(a/100000)%100;sec=np.floor(a/1000)%100
+              ok=np.isfinite(a)&(a>=0)&(h<=23)&(m<60)&(sec<60)
+              ms=h*3600000+m*60000+sec*1000+a%1000
+              return ms,ok
+          def session(ms):
+              return ((ms>=34200000)&(ms<41400000))|((ms>=46800000)&(ms<53820000))
+          def pos(x):return np.isfinite(x)&(x>0)&(x<1e12)
+          def ratio(a,b):return float(a/b) if np.isfinite(a) and np.isfinite(b) and b>0 else None
+          for name,size,columns in specs:
+              before=budget.copy()
+              try:
+                  with Remote(name,size) as f:
+                      f.seek(-8,2)
+                      if f.read(8)[-4:]!=b'PAR1':raise Gate('INVALID_MAGIC')
+                      p=pq.ParquetFile(f,pre_buffer=False)
+                      if not set(columns)<=set(p.schema_arrow.names):raise Gate('MISSING_COLUMNS')
+                      k=p.schema.names.index('wind_code')
+                      cand={sym:[] for sym in symbols}
+                      for n in range(p.metadata.num_row_groups):
+                          st=p.metadata.row_group(n).column(k).statistics
+                          if st is None or not st.has_min_max:raise Gate('UNINDEXED_ROW_GROUP')
+                          lo,hi=norm(st.min),norm(st.max)
+                          for sym in symbols:
+                              prefix=sym[:6];upper=f'{int(prefix)+1:06d}'
+                              if hi>=prefix and lo<upper:cand[sym].append(n)
+                      if not all(cand.values()):raise Gate('MISSING_SYMBOL_GROUP')
+                      tables={sym:[] for sym in symbols}
+                      for n in sorted(set(sum(cand.values(),[]))):
+                          tab=p.read_row_group(n,columns=columns,use_threads=False);totrows+=tab.num_rows
+                          for sym in symbols:
+                              if n not in cand[sym]:continue
+                              # Match any suffix variant of prefix, then require exact known venue suffix.
+                              q=tab.filter(pc.starts_with(tab['wind_code'],sym[:6]))
+                              if q.num_rows:
+                                  if not pc.all(pc.equal(pc.utf8_upper(q['wind_code']),sym)).as_py():raise Gate('SYMBOL_SUFFIX_MISMATCH')
+                                  if not pc.all(pc.equal(q['date'],int(DAY))).as_py():raise Gate('DATE_MISMATCH')
+                                  tables[sym].append(q)
+                      for sym in symbols:
+                          if not tables[sym]:raise Gate('EMPTY_SYMBOL')
+                          q=pa.concat_tables(tables[sym]);data[(sym,name)]=q
+                          ms,ok=tm(q);cont=ok&session(ms);v=arr(q,'price')
+                          mins=np.unique(np.floor(ms[cont]/60000))
+                          d={'symbol':sym,'file':name,'rows':q.num_rows,'candidate_groups':len(cand[sym]),'all_group_stats_present':True,'valid_time_rows':int(ok.sum()),'continuous_rows':int(cont.sum()),'continuous_minute_bins':int(len(mins)),'continuous_5min_bins':int(len(np.unique(np.floor(ms[cont]/300000)))),'invalid_or_zero_price_continuous':int((cont&~pos(v)).sum())}
+                          for field in ['order_type','order_code','trade_code','bs_flag']:
+                              if field in q.column_names:d[field+'_counts']=dict(Counter(codes(q,field)[cont]))
+                          emit('L2_QA_STREAM',d)
+                  emit('L2_QA_IO',{'file':name,'bytes':budget['bytes']-before['bytes'],'requests':budget['requests']-before['requests']})
+              except Gate as e:
+                  emit('L2_QA_BLOCKED',{'file':name,'status':str(e),'bytes':budget['bytes'],'market_rows_read':totrows})
+                  raise SystemExit(1)
+              except Exception as e:
+                  emit('L2_QA_BLOCKED',{'file':name,'status':'READER_ERROR','error_type':type(e).__name__})
+                  raise SystemExit(1)
+          emit('L2_DIR_PROTOCOL',{'date':DAY,'symbols':symbols,'purpose':'validate vendor B/S direction consistency using independent observable proxies; not proof of exchange-native aggressor','quote':'strictly earlier valid quote within 3 seconds, same continuous session, exclude duplicated snapshot timestamps and midpoint equality; compare above/below midpoint and at/outside touch separately','order':'compare ask/bid order ID numerical ordering as diagnostic only; separately link exact integer trade references to unique same-side add/limit orders by order_id or ex_order_id; exclude ambiguous keys, missing/zero IDs, future timestamps and equal submission times; later submitted side is proxy only; no assumed cross-channel sequence comparability','gates':'report sample counts, side-specific concordance, volume-weighted concordance and coverage. Operational diagnostic threshold >=100 comparisons, >=90% overall concordance and >=85% each side for a candidate proxy; no live or alpha promotion even if passed. Quote proxy may be stale; SH remaining-order semantics may prevent matching; vendor BS may be derived from IDs.','limits':'one date two names; no raw output; no order reconstruction; no trader identity; no new market data beyond approved date'})
+          def exact_ids(t,k):
+              # Arrow uint64 -> Python int, never float conversion of identifiers.
+              if not pa.types.is_integer(t[k].type):raise Gate('NONINTEGER_ID_'+k)
+              return t[k].to_pylist()
+          def metric(symbol,proxy,truth,pred,eligible,volume):
+              ok=eligible&np.isin(pred,['B','S'])
+              n=int(ok.sum());same=ok&(truth==pred)
+              a=ratio(same.sum(),n); b=ratio((same&(truth=='B')).sum(),(ok&(truth=='B')).sum());c=ratio((same&(truth=='S')).sum(),(ok&(truth=='S')).sum())
+              emit('L2_DIR_CHECK',{'symbol':symbol,'proxy':proxy,'eligible':int(eligible.sum()),'compared':n,'coverage':ratio(n,eligible.sum()),'agreement':a,'buy_agreement':b,'sell_agreement':c,'volume_weighted_agreement':ratio(volume[same].sum(),volume[ok].sum()),'diagnostic_gate':bool(n>=100 and a is not None and b is not None and c is not None and a>=.90 and min(b,c)>=.85)})
+          def order_map(o,key,om,ook,symbol):
+              keys=exact_ids(o,key);side=codes(o,'order_code');typ=codes(o,'order_type')
+              add=ook&np.isin(side,['B','S'])&np.isin(typ,['A'] if symbol.endswith('SH') else ['0','2'])
+              found={};ambiguous=set()
+              for k,s,t,valid in zip(keys,side,om,add):
+                  if not valid or k is None or k<=0:continue
+                  z=(s,int(k))
+                  if z in found:ambiguous.add(z)
+                  else:found[z]=t
+              for z in ambiguous:found.pop(z,None)
+              return found,len(ambiguous)
+          for sym in symbols:
+              q=data[(sym,'行情.parquet')];o=data[(sym,'逐笔委托.parquet')];t=data[(sym,'逐笔成交.parquet')]
+              qm,qok=tm(q);ts,tok=tm(t);om,ook=tm(o)
+              bid=arr(q,'bid_px1');ask=arr(q,'ask_px1');price=arr(t,'price');volume=arr(t,'volume');bs=codes(t,'bs_flag');tc=codes(t,'trade_code')
+              eligible=tok&session(ts)&pos(price)&pos(volume)&np.isin(bs,['B','S'])&(tc!='C')
+              # Check documented observed coding and same counts as QA01.
+              expected=12532 if sym.endswith('SH') else 85679
+              if int(eligible.sum())!=expected:raise Gate('QA01_PARITY_FAILURE')
+              # Duplicate timestamp is excluded before asof match, even when quote values agree.
+              times,counts=np.unique(qm[qok],return_counts=True);unique_times=times[counts==1]
+              good=qok&session(qm)&pos(bid)&pos(ask)&(ask>bid)&np.isin(qm,unique_times)
+              order=np.flatnonzero(good);order=order[np.argsort(qm[order],kind='stable')]
+              assert len(order)>0
+              ix=np.searchsorted(qm[order],ts,side='left')-1
+              ref=order[np.maximum(ix,0)]
+              same_session=((ts<41400000)&(qm[ref]<41400000))|((ts>=46800000)&(qm[ref]>=46800000))
+              fresh=(ix>=0)&(ts>qm[ref])&(ts-qm[ref]<=3000)&same_session
+              mid=(bid[ref]+ask[ref])/2
+              pred=np.full(len(ts),'?',dtype='<U1');pred[fresh&(price>mid)]='B';pred[fresh&(price<mid)]='S'
+              metric(sym,'PRIOR_MID_3S',bs,pred,eligible,volume)
+              touch=np.full(len(ts),'?',dtype='<U1');touch[fresh&(price>=ask[ref])]='B';touch[fresh&(price<=bid[ref])]='S'
+              metric(sym,'PRIOR_TOUCH_3S',bs,touch,eligible,volume)
+              buy=exact_ids(t,'bid_order_id');sell=exact_ids(t,'ask_order_id')
+              later=np.array(['B' if a is not None and b is not None and a>b>0 else 'S' if a is not None and b is not None and b>a>0 else '?' for a,b in zip(buy,sell)])
+              metric(sym,'NUMERIC_ID_ORDER_PROXY',bs,later,eligible,volume)
+              for key in ['order_id','ex_order_id']:
+                  m,amb=order_map(o,key,om,ook,sym)
+                  bt=np.array([m.get(('B',v),np.nan) for v in buy]);st=np.array([m.get(('S',v),np.nan) for v in sell])
+                  both=np.isfinite(bt)&np.isfinite(st);before=both&(bt<=ts)&(st<=ts)
+                  pred=np.full(len(ts),'?',dtype='<U1');pred[before&(bt>st)]='B';pred[before&(st>bt)]='S'
+                  emit('L2_DIR_LINK',{'symbol':sym,'id_field':key,'unique_side_keys':len(m),'ambiguous_keys':amb,'eligible':int(eligible.sum()),'buy_link_coverage':ratio((eligible&np.isfinite(bt)).sum(),eligible.sum()),'sell_link_coverage':ratio((eligible&np.isfinite(st)).sum(),eligible.sum()),'both_link_coverage':ratio((eligible&both).sum(),eligible.sum()),'both_future_invalid':int((eligible&both&~before).sum()),'equal_submit_time':int((eligible&before&(bt==st)).sum())})
+                  metric(sym,'LINKED_LATER_TIME_'+key,bs,pred,eligible,volume)
+          emit('L2_DIR_COMPLETE',{'date':DAY,'revision':REV,'symbols':symbols,'symbol_streams':len(data),'target_rows':sum(q.num_rows for q in data.values()),'bytes_read':budget['bytes'],'requests':budget['requests'],'no_raw_upload':True,'research_only':True,'status':'DIRECTION_PROXY_DIAGNOSTICS_ONLY'})
+
+          PY
