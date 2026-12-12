@@ -1,0 +1,120 @@
+name: H520-L2-PROBE02 authenticated bounded parquet read
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-probe02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install fixed reader before exposing credential
+        run: python -m pip install --disable-pip-version-check pyarrow==20.0.0 requests==2.32.5
+      - name: Authorized noncommercial historical sample only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,io,json,time,re
+          from urllib.parse import quote,urlparse,urljoin
+          import requests,pyarrow.parquet as pq,pyarrow.compute as pc
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY='20260828'; SYMBOL='600519.SH'
+          assert DAY<='20260924' and re.fullmatch(r'\d{8}',DAY)
+          token=os.environ.get('HF_TOKEN','')
+          def emit(tag,d):print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+          if not token:
+              emit('L2_AUTH_COMPLETE',{'status':'MISSING_SECRET','market_rows_read':0})
+              raise SystemExit(1)
+          # No secret, raw payload, redirect URLs, request exception strings or market values in logs.
+          # Explicit allowlist for sending token: original Hugging Face domain only, no token to redirect hosts.
+          # Stream and reject ignored/mismatched ranges before reading a body.
+          budget={'bytes':0,'requests':0}
+          MAX_BYTES=128*1024**2;MAX_REQ=180
+          class Gate(Exception):pass
+          class Remote(io.RawIOBase):
+              def __init__(self,path,size):
+                  self.url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+quote(path)
+                  self.size=size;self.pos=0;self.s=requests.Session();self.s.trust_env=False
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  p=off if whence==0 else self.pos+off if whence==1 else self.size+off
+                  if p<0:raise Gate('NEGATIVE_SEEK')
+                  self.pos=p;return p
+              def read(self,n=-1):
+                  if n<0:raise Gate('UNBOUNDED_READ_DENIED')
+                  n=min(n,max(0,self.size-self.pos))
+                  if not n:return b''
+                  if n>32*1024**2 or budget['bytes']+n>MAX_BYTES:raise Gate('BYTE_BUDGET')
+                  start=self.pos;end=start+n-1;url=self.url
+                  for attempt in range(8):
+                      if budget['requests']>=MAX_REQ:raise Gate('REQUEST_BUDGET')
+                      budget['requests']+=1
+                      u=urlparse(url)
+                      if u.scheme!='https' or u.username or u.password:raise Gate('UNSAFE_REDIRECT')
+                      hdr={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+                      if u.netloc=='huggingface.co':hdr['Authorization']='Bearer '+token
+                      with self.s.get(url,headers=hdr,allow_redirects=False,stream=True,timeout=(10,30)) as r:
+                          if r.status_code in (301,302,303,307,308):
+                              url=urljoin(url,r.headers.get('Location',''))
+                              continue
+                          if r.status_code!=206:raise Gate('HTTP_'+str(r.status_code))
+                          if r.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':raise Gate('CONTENT_RANGE_MISMATCH')
+                          if r.headers.get('Content-Encoding','identity')!='identity':raise Gate('ENCODING_MISMATCH')
+                          b=r.raw.read(n+1)
+                          budget['bytes']+=len(b)
+                          if len(b)!=n:raise Gate('SHORT_OR_LONG_READ')
+                          self.pos+=n;return b
+                  raise Gate('REDIRECT_LIMIT')
+              def close(self):
+                  self.s.close();super().close()
+          def norm(v):
+              if isinstance(v,bytes):v=v.decode('ascii')
+              return str(v)
+          specs=[('行情.parquet',1348718160,['wind_code','date','time','price','bid_px1','ask_px1']),
+                 ('逐笔委托.parquet',2432811836,['wind_code','date','time','order_type','order_code','price','volume']),
+                 ('逐笔成交.parquet',2105502851,['wind_code','date','time','trade_code','bs_flag','price','volume'])]
+          results=[]
+          for name,size,columns in specs:
+              before=budget.copy();t=time.monotonic()
+              d={'file':name,'status':'NOT_READ','market_rows_read':0,'matching_rows':0}
+              try:
+                  with Remote(name,size) as f:
+                      f.seek(-8,2);tail=f.read(8)
+                      if tail[-4:]!=b'PAR1':raise Gate('INVALID_MAGIC')
+                      d['footer_ok']=True
+                      p=pq.ParquetFile(f,pre_buffer=False)
+                      d['schema']=list(p.schema_arrow.names)
+                      if not set(columns)<=set(d['schema']):raise Gate('MISSING_COLUMNS')
+                      d['row_groups']=p.metadata.num_row_groups;d['file_rows_metadata']=p.metadata.num_rows
+                      k=p.schema.names.index('wind_code')
+                      candidates=[]
+                      for i in range(p.metadata.num_row_groups):
+                          st=p.metadata.row_group(i).column(k).statistics
+                          if st is None or not st.has_min_max:continue
+                          lo,hi=norm(st.min),norm(st.max)
+                          if any(lo<=symbol<=hi for symbol in [SYMBOL,SYMBOL.lower()]):candidates.append(i)
+                      d['candidate_row_groups']=len(candidates)
+                      if not candidates:raise Gate('NO_STAT_INDEX_MATCH')
+                      # Exactly one row group; not claiming whole symbol/day coverage.
+                      tab=p.read_row_group(candidates[0],columns=columns,use_threads=False)
+                      d['market_rows_read']=tab.num_rows
+                      m=pc.equal(pc.utf8_upper(tab['wind_code']),SYMBOL)
+                      q=tab.filter(m)
+                      d['matching_rows']=q.num_rows
+                      d['sample_date_valid']=bool(q.num_rows and pc.all(pc.equal(q['date'],int(DAY))).as_py())
+                      d['status']='SAMPLE_OK' if d['sample_date_valid'] else 'EMPTY_OR_DATE_INVALID'
+              except Gate as e:d['status']=str(e)
+              except Exception as e:d['status']='READER_ERROR';d['error_type']=type(e).__name__
+              d['bytes_read']=budget['bytes']-before['bytes'];d['http_requests']=budget['requests']-before['requests'];d['seconds']=round(time.monotonic()-t,2)
+              results.append(d);emit('L2_AUTH_PROBE',d)
+          emit('L2_AUTH_COMPLETE',{'revision':REV,'date':DAY,'symbol':SYMBOL,'samples_ok':sum(x['status']=='SAMPLE_OK' for x in results),'market_rows_read':sum(x['market_rows_read'] for x in results),'matching_rows':sum(x['matching_rows'] for x in results),'bytes_read':budget['bytes'],'http_requests':budget['requests'],'no_raw_upload':True,'one_row_group_per_stream':True,'research_only':True})
+          if not any(x['status']=='SAMPLE_OK' for x in results):raise SystemExit(1)
+          PY
