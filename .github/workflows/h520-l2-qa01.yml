@@ -1,0 +1,178 @@
+name: H520-L2-QA01 full-symbol venue and unit reconciliation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-qa01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixed binary reader before exposing credential
+        run: |
+          python --version
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python -c 'import pyarrow,requests; print("L2_DEPENDENCY_OK",pyarrow.__version__,requests.__version__)'
+      - name: Authorized noncommercial historical sample only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python -u - <<'PY'
+          import os,io,json,time,re
+          from urllib.parse import quote,urlparse,urljoin
+          import requests,pyarrow.parquet as pq,pyarrow.compute as pc
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY='20260828'; SYMBOL='600519.SH'
+          assert DAY<='20260924' and re.fullmatch(r'\d{8}',DAY)
+          token=os.environ.get('HF_TOKEN','')
+          def emit(tag,d):print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+          if not token:
+              emit('L2_AUTH_COMPLETE',{'status':'MISSING_SECRET','market_rows_read':0})
+              raise SystemExit(1)
+          # No secret, raw payload, redirect URLs, request exception strings or market values in logs.
+          # Explicit allowlist for sending token: original Hugging Face domain only, no token to redirect hosts.
+          # Stream and reject ignored/mismatched ranges before reading a body.
+          budget={'bytes':0,'requests':0}
+          MAX_BYTES=256*1024**2;MAX_REQ=600
+          class Gate(Exception):pass
+          class Remote(io.RawIOBase):
+              def __init__(self,path,size):
+                  self.url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+quote(path)
+                  self.size=size;self.pos=0;self.s=requests.Session();self.s.trust_env=False
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  p=off if whence==0 else self.pos+off if whence==1 else self.size+off
+                  if p<0:raise Gate('NEGATIVE_SEEK')
+                  self.pos=p;return p
+              def read(self,n=-1):
+                  if n<0:raise Gate('UNBOUNDED_READ_DENIED')
+                  n=min(n,max(0,self.size-self.pos))
+                  if not n:return b''
+                  if n>32*1024**2 or budget['bytes']+n>MAX_BYTES:raise Gate('BYTE_BUDGET')
+                  start=self.pos;end=start+n-1;url=self.url
+                  for attempt in range(8):
+                      if budget['requests']>=MAX_REQ:raise Gate('REQUEST_BUDGET')
+                      budget['requests']+=1
+                      u=urlparse(url)
+                      if u.scheme!='https' or u.username or u.password:raise Gate('UNSAFE_REDIRECT')
+                      hdr={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+                      if u.netloc=='huggingface.co':hdr['Authorization']='Bearer '+token
+                      with self.s.get(url,headers=hdr,allow_redirects=False,stream=True,timeout=(10,30)) as r:
+                          if r.status_code in (301,302,303,307,308):
+                              url=urljoin(url,r.headers.get('Location',''))
+                              continue
+                          if r.status_code!=206:raise Gate('HTTP_'+str(r.status_code))
+                          if r.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':raise Gate('CONTENT_RANGE_MISMATCH')
+                          if r.headers.get('Content-Encoding','identity')!='identity':raise Gate('ENCODING_MISMATCH')
+                          b=r.raw.read(n+1)
+                          budget['bytes']+=len(b)
+                          if len(b)!=n:raise Gate('SHORT_OR_LONG_READ')
+                          self.pos+=n;return b
+                  raise Gate('REDIRECT_LIMIT')
+              def close(self):
+                  self.s.close();super().close()
+          def norm(v):
+              if isinstance(v,bytes):v=v.decode('ascii')
+              return str(v)
+          import numpy as np,pyarrow as pa
+          from collections import Counter
+          symbols=['600519.SH','000001.SZ']  # known listed ordinary stocks, one per venue
+          specs=[('行情.parquet',1348718160,['wind_code','ex_code','date','time','price','bid_px1','ask_px1','bid_vol1','ask_vol1','cum_volume','cum_amount']),
+                 ('逐笔委托.parquet',2432811836,['wind_code','ex_code','date','time','order_id','ex_order_id','order_type','order_code','price','volume']),
+                 ('逐笔成交.parquet',2105502851,['wind_code','ex_code','date','time','trade_id','trade_code','order_code','bs_flag','price','volume','ask_order_id','bid_order_id'])]
+          data={};totrows=0
+          def arr(t,k):return np.asarray(t[k].to_pylist(),dtype=float)
+          def codes(t,k):
+              # Only known simple code values, no arbitrary payload or identifiers in logs.
+              return np.array([str(v) if v is not None and re.fullmatch(r'[A-Za-z0-9]{1,3}',str(v)) else 'OTHER_OR_NULL' for v in t[k].to_pylist()])
+          def tm(t):
+              a=arr(t,'time')
+              h=np.floor(a/10000000);m=np.floor(a/100000)%100;sec=np.floor(a/1000)%100
+              ok=np.isfinite(a)&(a>=0)&(h<=23)&(m<60)&(sec<60)
+              ms=h*3600000+m*60000+sec*1000+a%1000
+              return ms,ok
+          def session(ms):
+              return ((ms>=34200000)&(ms<41400000))|((ms>=46800000)&(ms<53820000))
+          def pos(x):return np.isfinite(x)&(x>0)&(x<1e12)
+          def ratio(a,b):return float(a/b) if np.isfinite(a) and np.isfinite(b) and b>0 else None
+          for name,size,columns in specs:
+              before=budget.copy()
+              try:
+                  with Remote(name,size) as f:
+                      f.seek(-8,2)
+                      if f.read(8)[-4:]!=b'PAR1':raise Gate('INVALID_MAGIC')
+                      p=pq.ParquetFile(f,pre_buffer=False)
+                      if not set(columns)<=set(p.schema_arrow.names):raise Gate('MISSING_COLUMNS')
+                      k=p.schema.names.index('wind_code')
+                      cand={sym:[] for sym in symbols}
+                      for n in range(p.metadata.num_row_groups):
+                          st=p.metadata.row_group(n).column(k).statistics
+                          if st is None or not st.has_min_max:raise Gate('UNINDEXED_ROW_GROUP')
+                          lo,hi=norm(st.min),norm(st.max)
+                          for sym in symbols:
+                              prefix=sym[:6];upper=f'{int(prefix)+1:06d}'
+                              if hi>=prefix and lo<upper:cand[sym].append(n)
+                      if not all(cand.values()):raise Gate('MISSING_SYMBOL_GROUP')
+                      tables={sym:[] for sym in symbols}
+                      for n in sorted(set(sum(cand.values(),[]))):
+                          tab=p.read_row_group(n,columns=columns,use_threads=False);totrows+=tab.num_rows
+                          for sym in symbols:
+                              if n not in cand[sym]:continue
+                              # Match any suffix variant of prefix, then require exact known venue suffix.
+                              q=tab.filter(pc.starts_with(tab['wind_code'],sym[:6]))
+                              if q.num_rows:
+                                  if not pc.all(pc.equal(pc.utf8_upper(q['wind_code']),sym)).as_py():raise Gate('SYMBOL_SUFFIX_MISMATCH')
+                                  if not pc.all(pc.equal(q['date'],int(DAY))).as_py():raise Gate('DATE_MISMATCH')
+                                  tables[sym].append(q)
+                      for sym in symbols:
+                          if not tables[sym]:raise Gate('EMPTY_SYMBOL')
+                          q=pa.concat_tables(tables[sym]);data[(sym,name)]=q
+                          ms,ok=tm(q);cont=ok&session(ms);v=arr(q,'price')
+                          mins=np.unique(np.floor(ms[cont]/60000))
+                          d={'symbol':sym,'file':name,'rows':q.num_rows,'candidate_groups':len(cand[sym]),'all_group_stats_present':True,'valid_time_rows':int(ok.sum()),'continuous_rows':int(cont.sum()),'continuous_minute_bins':int(len(mins)),'continuous_5min_bins':int(len(np.unique(np.floor(ms[cont]/300000)))),'invalid_or_zero_price_continuous':int((cont&~pos(v)).sum())}
+                          for field in ['order_type','order_code','trade_code','bs_flag']:
+                              if field in q.column_names:d[field+'_counts']=dict(Counter(codes(q,field)[cont]))
+                          emit('L2_QA_STREAM',d)
+                  emit('L2_QA_IO',{'file':name,'bytes':budget['bytes']-before['bytes'],'requests':budget['requests']-before['requests']})
+              except Gate as e:
+                  emit('L2_QA_BLOCKED',{'file':name,'status':str(e),'bytes':budget['bytes'],'market_rows_read':totrows})
+                  raise SystemExit(1)
+              except Exception as e:
+                  emit('L2_QA_BLOCKED',{'file':name,'status':'READER_ERROR','error_type':type(e).__name__})
+                  raise SystemExit(1)
+          for sym in symbols:
+              q=data[(sym,'行情.parquet')];o=data[(sym,'逐笔委托.parquet')];t=data[(sym,'逐笔成交.parquet')]
+              qm,qok=tm(q);tmv,tok=tm(t);om,ook=tm(o)
+              bid=arr(q,'bid_px1');ask=arr(q,'ask_px1');bv=arr(q,'bid_vol1');av=arr(q,'ask_vol1')
+              cont=qok&session(qm);book=cont&pos(bid)&pos(ask)&(ask>=bid)&pos(bv)&pos(av)
+              tradecode=codes(t,'trade_code');bs=codes(t,'bs_flag');ordercode=codes(t,'order_code')
+              price=arr(t,'price');volume=arr(t,'volume')
+              # C is documented Shenzhen cancel, other codes only provisional until validated.
+              provisional=tok&(tradecode!='C')&pos(price)&pos(volume)
+              continuous=provisional&session(tmv)
+              direction=continuous&np.isin(bs,['B','S'])
+              pair=continuous&np.isin(bs,['B','S'])&np.isin(ordercode,['B','S'])
+              ids=t['trade_id'].to_pylist();idnull=sum(v is None for v in ids)
+              cv=arr(q,'cum_volume');ca=arr(q,'cum_amount')
+              final=(qok&(qm>=54000000)&(qm<54120000)&pos(cv)&pos(ca))
+              # Compare units only, never publish raw prices/volumes/notionals.
+              last=np.flatnonzero(final)
+              if len(last):
+                  k=last[np.argmax(qm[last])]
+                  vol_ratio=ratio(volume[provisional].sum(),cv[k])
+                  amount_ratio=ratio((price[provisional]*volume[provisional]/10000).sum(),ca[k])
+              else:vol_ratio=amount_ratio=None
+              emit('L2_QA_RECON',{'symbol':sym,'venue':'SH' if sym.endswith('SH') else 'SZ','quote_valid_book_fraction':ratio(book.sum(),cont.sum()),'provisional_execution_rows':int(provisional.sum()),'continuous_provisional_execution_rows':int(continuous.sum()),'bs_BS_coverage':ratio(direction.sum(),continuous.sum()),'bs_order_code_agreement':ratio((pair&(bs==ordercode)).sum(),pair.sum()),'trade_ids_null':idnull,'trade_ids_repeated_nonnull':len(ids)-idnull-len(set(v for v in ids if v is not None)),'trade_to_quote_cum_volume_ratio':vol_ratio,'scaled_notional_to_quote_cum_amount_ratio':amount_ratio,'status':'QA_ONLY_DIRECTION_AND_UNITS_NOT_YET_VALIDATED'})
+          emit('L2_QA_COMPLETE',{'date':DAY,'revision':REV,'symbol_streams':len(data),'target_rows':sum(q.num_rows for q in data.values()),'parsed_rows':totrows,'bytes_read':budget['bytes'],'requests':budget['requests'],'no_raw_upload':True,'research_only':True,'note':'all statistic-overlap row groups scanned; not independent feed completeness, no directional factor computed'})
+
+          PY
