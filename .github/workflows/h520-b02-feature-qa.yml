@@ -1,0 +1,162 @@
+name: H520 frozen B02 raw feature parity audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-b02-feature-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c0cc2e442bd03c85823911c51c9f2646229111a8
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract pinned feature and opening gate expressions, synthetic only
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3
+          mkdir -p feature_qa
+          cat > feature_qa/audit.py <<'PY'
+          import ast,textwrap,hashlib,json
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np,pandas as pd
+          raw=Path('.github/workflows/h520-rotation-stage1.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          start=raw.index(marker)+len(marker);end=raw.index("\n          PY",start)
+          source=textwrap.dedent(raw[start:end]);tree=ast.parse(source)
+          defs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in ('rolling','lag','select','cooldown')]
+          assert len(defs)==4
+          exec(compile(ast.Module(body=defs,type_ignores=[]),'original_helpers','exec'),globals())
+          # Extract only contiguous, existing formula statements, not data retrieval or feature reimplementation.
+          def part(start,end):
+              assert raw.count(start)==1 and raw.count(end)==1
+              i=raw.index(start);j=raw.index(end,i)
+              return textwrap.dedent(raw[i:j])
+          p1=part('              ao=op*fac; ac=cl*fac\n','              implied=np.divide')
+          p2=part('              prev=lag(ac,1)\n','              # Ordinary rebound comparison:')
+          p3=part('              fullcore=base&window&mainboard[si]','              down20=ma20')
+          p4=part('              limit=.10 if mainboard[si] else .20','              paths[si]=')
+          p5=part('              slimit=np.where','              # Unclassified risk-warning/retirement')
+          p6=part('              known=(status==1)','              if (mask&eligible_extra).any()')
+          fragments=[p1,p2,p3,p4,p5,p6]
+          # p2 includes the actual rolling features and bridge masking; p6 exact open-only eligibility.
+          compiled=[compile(x,'original_formula_'+str(i),'exec') for i,x in enumerate(fragments)]
+          cols=['op','cl','pre','hi','lo','vol','amt','turn','fac','status','st']
+          N=100
+          dates=pd.bdate_range('2026-01-01',periods=N) # synthetic calendar, not exchange data
+          def original(rows,board=True):
+              ctx={k:np.array(rows[k],float,copy=True) for k in cols}
+              ctx.update(np=np,pd=pd,rolling=rolling,lag=lag,audit=Counter(),window=np.ones(N,bool),dates=dates,mainboard=[board],si=0,open_gate={})
+              for p in compiled:exec(p,ctx)
+              # Original select() applies thresholds to A and then the 20-session cooldown.
+              # Evaluate threshold predicate separately from cooldown so every session is comparable.
+              eligible=ctx['fullcore']&(ctx['t']>=4)&(ctx['a']>=0)&(ctx['vr520']>=.8)&(ctx['g5']<3)&(ctx['g20']<100000)
+              return ctx,eligible
+          def reference(b,board=True):
+              # Independent scalar implementation of frozen rules, no pandas rolling or source snippets.
+              t=[];normal=[];bridge=[];ac=[];elig=[];opens=[]
+              for k in range(N):
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[b[z][k] for z in cols]
+                  ok=bool(status==1 and np.isfinite([op,cl,pre,turn,fac]).all() and min(op,cl,pre,lo,vol,amt,fac)>0 and hi>=max(op,cl) and lo<=min(op,cl) and 0<=turn<=100)
+                  t.append(ok);normal.append(ok and st==0)
+                  prev=b['cl'][k-1]*b['fac'][k-1] if k else np.nan
+                  bridge.append(bool(k and ok and b['status'][k-1]==1 and np.isfinite(prev) and prev>0 and abs(pre*fac/prev-1)>.005))
+                  ac.append(cl*fac if ok else np.nan)
+                  val=False
+                  if k>=60 and board and normal[k] and all(t[k-20:k+1]) and not any(bridge[k-20:k+1]):
+                      a5=sum(ac[k-4:k+1])/5;a20=sum(ac[k-19:k+1])/20
+                      g5=100*(ac[k]/ac[k-5]-1);g20=100*(ac[k]/ac[k-20]-1)
+                      v5=sum(b['vol'][k-4:k+1])/5;v20=sum(b['vol'][k-19:k+1])/20
+                      tt=sum(b['turn'][k-19:k+1])/20;aa=sum(b['amt'][k-19:k+1])/20/1e8
+                      val=a5<a20 and g5>0 and ac[k]>a5 and tt>=4 and aa>=0 and v5/v20>=.8 and g5<3 and g20<100000
+                  elig.append(val)
+                  # Same frozen price-limit approximations, not actual venue rules.
+                  lim=.1 if board else .2
+                  up=np.floor(pre*(1+lim)*100+.50000001)/100
+                  sl=.05 if st==1 and board and dates[k]<pd.Timestamp('2026-07-06') else lim
+                  low=min(np.floor(pre*(1-sl)*100+.50000001)/100,pre-.01)
+                  known=status==1 and np.isfinite([op,pre,fac]).all() and min(op,pre,fac)>0 and st in (0,1)
+                  opens.append((known and st==0 and op<up-1e-8,known and op>low+1e-8))
+              return np.asarray(elig,bool),np.asarray(bridge,bool),np.asarray(opens,bool)
+          def fixture():
+              # Price descends, then repairs by less than 3% in five sessions.
+              cl=np.r_[np.linspace(15,10,60),np.linspace(10.01,10.2,40)]
+              pre=np.r_[cl[0],cl[:-1]]
+              op=(pre+cl)/2
+              return dict(op=op,cl=cl,pre=pre,hi=np.maximum(op,cl)*1.01,lo=np.minimum(op,cl)*.99,vol=np.full(N,1e6),amt=cl*1e6,turn=np.full(N,5.),fac=np.ones(N),status=np.ones(N),st=np.zeros(N))
+          def parity(rows,board=True):
+              z,e=original(rows,board);a,b,o=reference(rows,board)
+              assert np.array_equal(e,a),np.flatnonzero(e!=a).tolist()
+              assert np.array_equal(z['bridge'],b)
+              assert np.array_equal(np.column_stack(z['open_gate'][0][:2]),o)
+              return z,e
+          base=fixture();z,e=parity(base)
+          assert e.any() and not e[:60].any()
+          k=int(np.flatnonzero(e)[0])
+          tests=[]
+          def check(name,x):
+              assert x,name;tests.append(name);print('FEATURE_QA_PASS',name,flush=True)
+          check('positive_fixture_and_60_session_warmup',e[k] and k>=60)
+          for field,value,name in [('turn',3.9,'turnover'),('st',1,'ST_signal'),('status',0,'suspension'),('pre',base['pre'][k]*1.02,'adjustment_bridge'),('vol',0,'zero_volume')]:
+              b={key:v.copy() for key,v in base.items()}
+              if field=='turn':b[field][k-19:k+1]=value
+              else:b[field][k]=value
+              _,q=parity(b);check(name+'_rejected',not q[k])
+          b={key:v.copy() for key,v in base.items()};b['turn'][:]=4
+          _,q=parity(b);check('turnover_4_inclusive',q[k])
+          b={key:v.copy() for key,v in base.items()};b['status'][k-10]=0
+          _,q=parity(b);check('missing_session_not_compressed',not q[k])
+          b={key:v.copy() for key,v in base.items()};b['st'][k-10]=1
+          _,q=parity(b);check('historical_ST_not_new_gate',q[k])
+          # Correct adjustment scaling preserves economic prices and the signal.
+          b={key:v.copy() for key,v in base.items()}
+          for c in ['op','cl','pre','hi','lo']:b[c][k-2:]/=2
+          b['fac'][k-2:]*=2
+          _,q=parity(b);check('consistent_factor_bridge_preserves_signal',np.array_equal(q,e))
+          _,q=parity(base,False);check('non_mainboard_excluded',not q.any())
+          # Changing closing-session fields must not change that session's open-time proxy.
+          b={key:v.copy() for key,v in base.items()}
+          for c in ['cl','hi','lo','vol','amt','turn']:b[c][k]=np.nan
+          zz,_=parity(b);check('open_gate_ignores_full_day_fields',all(zz['open_gate'][0][i][k]==z['open_gate'][0][i][k] for i in range(2)))
+          b={key:v.copy() for key,v in base.items()}
+          b['op'][k]=np.floor(b['pre'][k]*110+.50000001)/100;b['hi'][k]=max(b['hi'][k],b['op'][k])
+          zz,_=parity(b);check('opening_limit_buy_blocked',not zz['open_gate'][0][0][k])
+          b={key:v.copy() for key,v in base.items()}
+          b['op'][k]=np.floor(b['pre'][k]*90+.50000001)/100;b['lo'][k]=min(b['lo'][k],b['op'][k])
+          zz,_=parity(b);check('opening_limit_sell_blocked',not zz['open_gate'][0][1][k])
+          rng=np.random.default_rng(520912)
+          positive=0
+          for _ in range(500):
+              b=fixture()
+              b['cl']*=np.exp(np.cumsum(rng.normal(0,.013,N)))
+              b['pre']=np.r_[b['cl'][0],b['cl'][:-1]]
+              b['op']=(b['cl']+b['pre'])/2
+              b['hi']=np.maximum(b['op'],b['cl'])*1.01;b['lo']=np.minimum(b['op'],b['cl'])*.99
+              b['turn']=rng.uniform(3,10,N);b['vol']=rng.uniform(1e5,2e6,N);b['amt']=b['vol']*b['cl']
+              if rng.random()<.5:b['status'][int(rng.integers(30,100))]=0
+              if rng.random()<.5:b['st'][int(rng.integers(30,100))]=1
+              if rng.random()<.5:b['pre'][int(rng.integers(30,100))]*=1.02
+              zz,q=parity(b);positive+=int(q.sum())
+              # Mutate only after a fixed observation point; no dependence on future bars.
+              b2={key:v.copy() for key,v in b.items()}
+              for key in ['cl','op','pre','hi','lo','vol','amt','turn']:b2[key][81:]*=2
+              _,q2=original(b2)
+              assert np.array_equal(q[:81],q2[:81])
+          check('500_random_paths_and_prefix_invariance',positive>0)
+          result={'status':'SYNTHETIC_ONLY','named_tests':len(tests),'random_paths':500,'random_positive_stock_sessions':positive,'source_commit':'c0cc2e442bd03c85823911c51c9f2646229111a8','fragment_hashes':[hashlib.sha256(x.encode()).hexdigest() for x in fragments],'market_requests':0,'market_rows':0,'admitted_sessions':0,'activation':False,'limitations':'Exact extracted feature and open-gate formulas only; inputs constructed, not certified vendor mapping, actual calendars, PIT identities or initial adjustment basis. No frozen changes; thresholds checked before cooldown; cooldown tested separately in prior engine QA.'}
+          print('FEATURE_QA_COMPLETE',json.dumps(result),flush=True)
+          Path('feature_qa/result.json').write_text(json.dumps(result,indent=2))
+          PY
+          python -u feature_qa/audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-b02-feature-qa
+          path: feature_qa/
