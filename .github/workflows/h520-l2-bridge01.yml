@@ -1,0 +1,77 @@
+name: H520-L2-BRIDGE01 daily proxy feasibility
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-bridge01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Restore verified historical daily snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check --only-binary=:all: duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+      - name: Fixed aggregate bridge; no Level-2 data or credentials requested
+        run: |
+          mkdir -p bridge01
+          cat > bridge01/experiment.py <<'PY'
+          import json,math,duckdb,numpy as np,pandas as pd
+          # Frozen derived summaries from completed runs 48915898125 and 48916341088.
+          # No individual ticks, raw L2 prices, order identifiers or source credential.
+          rows=json.loads("[{\"stage\":\"M01\",\"date\":\"20250804\",\"symbol\":\"603344.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.40357134514872617,\"down\":26.19483705952251,\"up\":19.813535260179094,\"imb\":0.19285730970254777},{\"stage\":\"M01\",\"date\":\"20250804\",\"symbol\":\"600353.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.3738697078877428,\"down\":52.101133385134695,\"up\":34.984445318267426,\"imb\":0.25226058422451425},{\"stage\":\"M01\",\"date\":\"20250804\",\"symbol\":\"002860.SZ\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.3020272425917932,\"down\":99.80782545096439,\"up\":22.648017042891155,\"imb\":0.3959455148164136},{\"stage\":\"M01\",\"date\":\"20250804\",\"symbol\":\"002189.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.41910009558108197,\"down\":52.99091653442483,\"up\":38.52370171042387,\"imb\":0.16179980883783593},{\"stage\":\"M01\",\"date\":\"20260803\",\"symbol\":\"605299.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.47517396891530256,\"down\":40.556632789206326,\"up\":39.247751320353515,\"imb\":0.049652062169394925},{\"stage\":\"M01\",\"date\":\"20260803\",\"symbol\":\"603601.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.3983122004954848,\"down\":144.0885616304763,\"up\":64.87993267464489,\"imb\":0.20337559900903027},{\"stage\":\"M01\",\"date\":\"20260803\",\"symbol\":\"001210.SZ\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.44443394368373423,\"down\":33.56293373905499,\"up\":39.74575157168582,\"imb\":0.11113211263253156},{\"stage\":\"M01\",\"date\":\"20260803\",\"symbol\":\"002068.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5395322182416,\"down\":21.968167414940602,\"up\":35.68184301161219,\"imb\":-0.07906443648320004},{\"stage\":\"M02\",\"date\":\"20260618\",\"symbol\":\"001210.SZ\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5490071369529055,\"down\":47.53539591211894,\"up\":78.04236382827528,\"imb\":-0.09801427390581084},{\"stage\":\"M02\",\"date\":\"20260702\",\"symbol\":\"002068.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5333386755211205,\"down\":95.98989268307106,\"up\":144.06299610343248,\"imb\":-0.06667735104224094},{\"stage\":\"M02\",\"date\":\"20260706\",\"symbol\":\"001210.SZ\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20260710\",\"symbol\":\"001210.SZ\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20260710\",\"symbol\":\"002068.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5527911486780237,\"down\":73.43297894849604,\"up\":92.21696526663192,\"imb\":-0.10558229735604735},{\"stage\":\"M02\",\"date\":\"20260720\",\"symbol\":\"002068.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5443122834017281,\"down\":78.33652554731223,\"up\":40.54832725744757,\"imb\":-0.08862456680345633},{\"stage\":\"M02\",\"date\":\"20260721\",\"symbol\":\"001210.SZ\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20250714\",\"symbol\":\"600353.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.4689977081982076,\"down\":162.21295001747157,\"up\":97.5257545689195,\"imb\":0.06200458360358488},{\"stage\":\"M02\",\"date\":\"20250718\",\"symbol\":\"603344.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.6532295041778929,\"down\":7.067135440854583,\"up\":18.501775445556454,\"imb\":-0.30645900835578593},{\"stage\":\"M02\",\"date\":\"20250718\",\"symbol\":\"600353.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5653298360490632,\"down\":53.495492211434055,\"up\":93.19608308538426,\"imb\":-0.13065967209812637},{\"stage\":\"M02\",\"date\":\"20250721\",\"symbol\":\"603344.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5343039727210709,\"down\":9.534815178465665,\"up\":13.546291376400076,\"imb\":-0.06860794544214173},{\"stage\":\"M02\",\"date\":\"20250721\",\"symbol\":\"600353.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.48341959008247054,\"down\":49.0080238356578,\"up\":43.75546970148363,\"imb\":0.03316081983505887},{\"stage\":\"M02\",\"date\":\"20250723\",\"symbol\":\"603344.SH\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20250725\",\"symbol\":\"600353.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.6140779646279871,\"down\":27.174184832521707,\"up\":50.01129181871943,\"imb\":-0.2281559292559744},{\"stage\":\"M02\",\"date\":\"20250702\",\"symbol\":\"002189.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5588440773469125,\"down\":65.5870897645937,\"up\":163.31697586596536,\"imb\":-0.11768815469382499},{\"stage\":\"M02\",\"date\":\"20250709\",\"symbol\":\"002189.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.557696087800373,\"down\":30.17137419066711,\"up\":40.51580811259253,\"imb\":-0.11539217560074606},{\"stage\":\"M02\",\"date\":\"20250716\",\"symbol\":\"002189.SZ\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5643683766193979,\"down\":21.991189763354107,\"up\":37.54573980910892,\"imb\":-0.1287367532387958},{\"stage\":\"M02\",\"date\":\"20250722\",\"symbol\":\"002860.SZ\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.6282486291824477,\"down\":13.5920392116068,\"up\":36.249873480484034,\"imb\":-0.25649725836489556},{\"stage\":\"M02\",\"date\":\"20250724\",\"symbol\":\"002860.SZ\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20250728\",\"symbol\":\"002860.SZ\",\"group\":\"SHALLOW\",\"status\":\"INSUFFICIENT_MINUTE_BINS\"},{\"stage\":\"M02\",\"date\":\"20260617\",\"symbol\":\"605299.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5027403337287447,\"down\":40.14408592141149,\"up\":25.46889256424312,\"imb\":-0.005480667457489452},{\"stage\":\"M02\",\"date\":\"20260618\",\"symbol\":\"603601.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.570663876358651,\"down\":50.54978382429338,\"up\":115.88412211836226,\"imb\":-0.14132775271730177},{\"stage\":\"M02\",\"date\":\"20260703\",\"symbol\":\"605299.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.4807727755614444,\"down\":80.69033554742302,\"up\":42.73110190195212,\"imb\":0.03845444887711121},{\"stage\":\"M02\",\"date\":\"20260703\",\"symbol\":\"603601.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.4713793387112287,\"down\":160.22589903636486,\"up\":117.48334497189167,\"imb\":0.057241322577542456},{\"stage\":\"M02\",\"date\":\"20260720\",\"symbol\":\"605299.SH\",\"group\":\"SHALLOW\",\"status\":\"QA_PILOT_OK\",\"sell\":0.49586067056144323,\"down\":116.75945712945955,\"up\":71.98569818477682,\"imb\":0.008278658877113576},{\"stage\":\"M02\",\"date\":\"20260720\",\"symbol\":\"603601.SH\",\"group\":\"DEEP\",\"status\":\"QA_PILOT_OK\",\"sell\":0.5174315999502019,\"down\":145.50441978674834,\"up\":118.59357721961598,\"imb\":-0.03486319990040392}]")
+          assert len(rows)==34 and len({(x['stage'],x['date'],x['symbol']) for x in rows})==34
+          assert all(x['date']<='20260924' for x in rows)
+          A=pd.DataFrame(rows)
+          A['code']=A.symbol.str[-2:].str.lower()+'.'+A.symbol.str[:6]
+          A['day']=pd.to_datetime(A.date,format='%Y%m%d').dt.date
+          assert A.day.max().isoformat()<='2026-09-24'
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          c.register('keys',A[['code','day']].drop_duplicates())
+          B=c.execute("""SELECT k.code,k.day,b.open AS o,b.high AS h,b.low AS l,b.close AS c,b.turn AS turn,b.tradestatus
+              FROM keys k JOIN security_master s ON k.code=s.baostock_code
+              JOIN bars b ON s.security_id=b.security_id AND b.trade_date=k.day
+              WHERE k.day<='2026-09-24'::DATE AND k.day>=s.list_date AND (s.delist_date IS NULL OR k.day<=s.delist_date)""").df()
+          assert not B.duplicated(['code','day']).any()
+          B.day=pd.to_datetime(B.day).dt.date
+          A=A.merge(B,on=['code','day'],how='left',validate='many_to_one')
+          valid=np.isfinite(A[['o','h','l','c','turn']]).all(axis=1)&(A[['o','h','l','c','turn']]>0).all(axis=1)&(A.h>=A[['o','c']].max(axis=1))&(A.l<=A[['o','c']].min(axis=1))&(A.h>A.l)&(pd.to_numeric(A.tradestatus,errors='coerce')==1)
+          A['daily_ok']=valid
+          A['range_pct']=np.where(valid,100*np.log(A.h/A.l),np.nan)
+          A['range_per_turn']=np.where(valid,A.range_pct/A.turn,np.nan)
+          A['clv']=np.where(valid,(2*A.c-A.h-A.l)/(A.h-A.l),np.nan)
+          A['oc_per_turn']=np.where(valid,100*np.log(A.c/A.o)/A.turn,np.nan)
+          A['response_asymmetry']=A.up-A.down
+          out=open('bridge01/results.jsonl','w')
+          def emit(tag,d):
+              st=json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x));print(tag,st,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(st)})+'\n');out.flush()
+          emit('L2_BRIDGE_PROTOCOL',{'scope':'same fixed M01/M02 sample, previously derived aggregate L2 targets only; no new L2 download or token; historical daily OHLC/turn through Sep24 only. Non-commercial mechanism feasibility, no forward outcome, no tuning, no new trade signal.','fixed_comparisons':[{'x':'range_pct','y':'down','expected':'positive; basic volatility comparator'},{'x':'range_per_turn','y':'down','expected':'positive; unsigned liquidity proxy'},{'x':'clv','y':'imb','expected':'positive; close location vs signed net flow'},{'x':'oc_per_turn','y':'imb','expected':'positive; signed price response divided by unsigned turnover'},{'x':'clv','y':'response_asymmetry','expected':'positive diagnostic only'}],'limits':'small reused sample with repeated stocks, selective L2 missingness, close-based features not intraday forecasts. Pearson and Spearman descriptive only; no inference or winner selection; same-session association cannot establish signed flow from OHLC. All failed L2 rows retained for missingness analysis.'})
+          def corr(x,y,kind):
+              if len(x)<3:return None
+              if kind=='rank':x=pd.Series(x).rank().to_numpy();y=pd.Series(y).rank().to_numpy()
+              if np.std(x)<=1e-12 or np.std(y)<=1e-12:return None
+              z=float(np.corrcoef(x,y)[0,1]);return z if np.isfinite(z) else None
+          comparisons=[('range_pct','down'),('range_per_turn','down'),('clv','imb'),('oc_per_turn','imb'),('clv','response_asymmetry')]
+          for stage,G in [('M01',A[A.stage=='M01']),('M02',A[A.stage=='M02']),('ALL',A)]:
+              for group,H in [('SHALLOW',G[G.group=='SHALLOW']),('DEEP',G[G.group=='DEEP'])]:
+                  q=H[H.daily_ok]
+                  emit('L2_BRIDGE_COVERAGE',{'stage':stage,'group':group,'planned':len(H),'daily_valid':len(q),'L2_valid':int(H.status.eq('QA_PILOT_OK').sum()),'joint_valid':int(q.status.eq('QA_PILOT_OK').sum()),'missing_reasons':H.status.value_counts().to_dict(),'daily_turn_median_L2_valid':float(q.loc[q.status.eq('QA_PILOT_OK'),'turn'].median()) if q.status.eq('QA_PILOT_OK').any() else None,'daily_turn_median_L2_missing':float(q.loc[~q.status.eq('QA_PILOT_OK'),'turn'].median()) if (~q.status.eq('QA_PILOT_OK')).any() else None})
+              H=G[G.daily_ok&G.status.eq('QA_PILOT_OK')].copy()
+              for x,y in comparisons:
+                  J=H[[x,y,'symbol']].dropna()
+                  K=J.groupby('symbol')[[x,y]].mean()
+                  emit('L2_BRIDGE_CORR',{'stage':stage,'proxy':x,'target':y,'stock_days':len(J),'distinct_symbols':len(K),'pearson':corr(J[x].to_numpy(),J[y].to_numpy(),'linear'),'spearman':corr(J[x].to_numpy(),J[y].to_numpy(),'rank'),'equal_stock_mean_spearman':corr(K[x].to_numpy(),K[y].to_numpy(),'rank')})
+          emit('L2_BRIDGE_COMPLETE',{'planned':len(A),'joint_valid':int((A.daily_ok&A.status.eq('QA_PILOT_OK')).sum()),'new_l2_bytes':0,'forward_return_tests':0,'status':'RESEARCH_ONLY_NO_PROMOTION','source_runs':[48915898125,48916341088]})
+          # Only summary-level research result and exact source code persisted, no underlying market rows.
+          PY
+          python -u bridge01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-l2-bridge01
+          path: bridge01/
