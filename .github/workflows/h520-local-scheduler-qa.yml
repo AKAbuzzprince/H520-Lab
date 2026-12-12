@@ -1,0 +1,23 @@
+name: H520 local scheduler synthetic audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-local-scheduler-qa.yml'
+      - 'scripts/h520_scheduled_capture.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline tests only
+        run: |
+          python scripts/h520_capture_receipt_audit.py --self-test
+          python scripts/h520_scheduled_capture.py --self-test
+          echo 'H520_SCHEDULER_QA synthetic_only=true provider_requests=0 admitted_sessions=0 live_orders=0'
