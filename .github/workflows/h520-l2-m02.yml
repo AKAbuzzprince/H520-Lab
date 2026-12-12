@@ -1,0 +1,300 @@
+name: H520-L2-M02 actual pullback interval pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-m02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [0, 1, 2, 3]
+      max-parallel: 2
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: cal
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install fixed binary reader before exposing credential
+        run: |
+          python --version
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python -c 'import pyarrow,requests; print("L2_DEPENDENCY_OK",pyarrow.__version__,requests.__version__)'
+      - name: Authorized noncommercial historical sample only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          PAIR_INDEX: ${{ matrix.pair }}
+        run: |
+          python -u - <<'PY'
+          import os,io,json,time,re
+          from urllib.parse import quote,urlparse,urljoin
+          import requests,pyarrow.parquet as pq,pyarrow.compute as pc
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY=None  # assigned only from the fixed historical eligibility calendar
+          token=os.environ.get('HF_TOKEN','')
+          def emit(tag,d):print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+          if not token:
+              emit('L2_AUTH_COMPLETE',{'status':'MISSING_SECRET','market_rows_read':0})
+              raise SystemExit(1)
+          # No secret, raw payload, redirect URLs, request exception strings or market values in logs.
+          # Explicit allowlist for sending token: original Hugging Face domain only, no token to redirect hosts.
+          # Stream and reject ignored/mismatched ranges before reading a body.
+          budget={'bytes':0,'requests':0}
+          MAX_BYTES=512*1024**2;MAX_REQ=2400
+          class Gate(Exception):pass
+          class Remote(io.RawIOBase):
+              def __init__(self,path,size):
+                  self.url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+quote(path)
+                  self.size=size;self.pos=0;self.s=requests.Session();self.s.trust_env=False
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  p=off if whence==0 else self.pos+off if whence==1 else self.size+off
+                  if p<0:raise Gate('NEGATIVE_SEEK')
+                  self.pos=p;return p
+              def read(self,n=-1):
+                  if n<0:raise Gate('UNBOUNDED_READ_DENIED')
+                  n=min(n,max(0,self.size-self.pos))
+                  if not n:return b''
+                  if n>32*1024**2 or budget['bytes']+n>MAX_BYTES:raise Gate('BYTE_BUDGET')
+                  start=self.pos;end=start+n-1;url=self.url
+                  for attempt in range(8):
+                      if budget['requests']>=MAX_REQ:raise Gate('REQUEST_BUDGET')
+                      budget['requests']+=1
+                      u=urlparse(url)
+                      if u.scheme!='https' or u.username or u.password:raise Gate('UNSAFE_REDIRECT')
+                      hdr={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+                      if u.netloc=='huggingface.co':hdr['Authorization']='Bearer '+token
+                      with self.s.get(url,headers=hdr,allow_redirects=False,stream=True,timeout=(10,30)) as r:
+                          if r.status_code in (301,302,303,307,308):
+                              url=urljoin(url,r.headers.get('Location',''))
+                              continue
+                          if r.status_code!=206:raise Gate('HTTP_'+str(r.status_code))
+                          if r.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':raise Gate('CONTENT_RANGE_MISMATCH')
+                          if r.headers.get('Content-Encoding','identity')!='identity':raise Gate('ENCODING_MISMATCH')
+                          b=r.raw.read(n+1)
+                          budget['bytes']+=len(b)
+                          if len(b)!=n:raise Gate('SHORT_OR_LONG_READ')
+                          self.pos+=n;return b
+                  raise Gate('REDIRECT_LIMIT')
+              def close(self):
+                  self.s.close();super().close()
+          def norm(v):
+              if isinstance(v,bytes):v=v.decode('ascii')
+              return str(v)
+          import numpy as np,pyarrow as pa
+          from collections import Counter
+          def arr(t,k):return np.asarray(t[k].to_pylist(),dtype=float)
+          def codes(t,k):
+              # Only known simple code values, no arbitrary payload or identifiers in logs.
+              return np.array([str(v) if v is not None and re.fullmatch(r'[A-Za-z0-9]{1,3}',str(v)) else 'OTHER_OR_NULL' for v in t[k].to_pylist()])
+          def tm(t):
+              a=arr(t,'time')
+              h=np.floor(a/10000000);m=np.floor(a/100000)%100;sec=np.floor(a/1000)%100
+              ok=np.isfinite(a)&(a>=0)&(h<=23)&(m<60)&(sec<60)
+              ms=h*3600000+m*60000+sec*1000+a%1000
+              return ms,ok
+          def session(ms):
+              return ((ms>=34200000)&(ms<41400000))|((ms>=46800000)&(ms<53820000))
+          def pos(x):return np.isfinite(x)&(x>0)&(x<1e12)
+          def ratio(a,b):return float(a/b) if np.isfinite(a) and np.isfinite(b) and b>0 else None
+          import csv,gzip,math
+          from pathlib import Path
+          pairs=[('2025-08-04','SH','603344.SH','600353.SH'),('2025-08-04','SZ','002860.SZ','002189.SZ'),('2026-08-03','SH','605299.SH','603601.SH'),('2026-08-03','SZ','001210.SZ','002068.SZ')]
+          pair_index=int(os.environ['PAIR_INDEX']);signal,venue,shallow,deep=pairs[pair_index]
+          f=list(Path('base').rglob('events.csv.gz'));assert len(f)==1
+          c=list(Path('cal').rglob('market_daily.csv'));assert len(c)==1
+          with c[0].open() as z:dates=[a['date'] for a in csv.DictReader(z)]
+          assert len(dates)==2364 and dates==sorted(set(dates)) and dates[-1]=='2026-09-24'
+          idx=dates.index(signal)
+          anchors={};n=cooled=f60=0
+          with gzip.open(f[0],'rt',encoding='utf-8',newline='') as z:
+              for a in csv.DictReader(z):
+                  n+=1;cooled+=int(a['cooled']);f60+=int(a['F60'])
+                  if a['date']!=signal or a['cooled']!='1':continue
+                  code=a['code'].split('.');sym=code[1]+'.'+code[0].upper()
+                  if sym not in [shallow,deep]:continue
+                  peak,pull=int(float(a['N_peak_age'])),int(float(a['N_pull_age']))
+                  assert 10<=peak<=35 and 5<=pull<peak
+                  # Original N01 path definition: t-peak to t-pull, excluding peak day itself.
+                  days=dates[idx-peak+1:idx-pull+1]
+                  assert len(days)==peak-pull and days[-1]<signal and days[-1]<='2026-09-24'
+                  anchors[sym]={'peak':dates[idx-peak],'trough':dates[idx-pull],'days':days,'drawdown':float(a['N_drawdown'])}
+          assert (n,cooled,f60)==(12558,8204,1624) and len(anchors)==2
+          assert anchors[shallow]['drawdown']<=anchors[deep]['drawdown']
+          # Fixed first/middle/last trading day of each own interval, deduplicated.
+          # Additionally sample one shared day at center of overlap, if there is overlap.
+          # This is retrospective attribution, not a signal available at peak or causal identification.
+          shared=sorted(set(anchors[shallow]['days'])&set(anchors[deep]['days']))
+          common=shared[(len(shared)-1)//2] if shared else None
+          tasks={}
+          for sym,group in [(shallow,'SHALLOW'),(deep,'DEEP')]:
+              days=anchors[sym]['days'];chosen=sorted(set([days[0],days[(len(days)-1)//2],days[-1]]))
+              anchors[sym]['sample']=chosen
+              for day in sorted(set(chosen+([common] if common else []))):
+                  tasks.setdefault(day,[]).append((sym,group))
+          plan=[(day.replace('-',''),chosen) for day,chosen in sorted(tasks.items())]
+          assert all(day<=signal.replace('-','') and day<='20260924' for day,_ in plan)
+          emit('L2_M02_PROTOCOL',{'pair':pair_index,'signal':signal,'venue':venue,'anchors':{sym:{k:v for k,v in a.items() if k!='days'} for sym,a in anchors.items()},'common_day':common,'overlap_days':len(shared),'planned_stock_days':sum(map(len,tasks.values())),'method':'same M01 signed notional and minute-midpoint response formula, first/middle/last of actual prior peak+1 through trough; unique dates, each stock own window; optional fixed center shared day for matched calendar comparison. Own-window contrast may confound calendar regime; anchors retrospectively determined at signal, not at peak. No future outcome used, no new trading rule, no inference from 4 pairs.','source':'BASE01 and RSI02 pinned artifacts, same 8 M01 stock candidates; data prior to signal and approved boundary only','max_bytes_per_job':MAX_BYTES,'no_raw_upload':True})
+          def fetch_sizes(day):
+              assert re.fullmatch(r'\d{8}',day) and day<='20260924'
+              u='https://huggingface.co/api/datasets/'+REPO+'/tree/'+REV+'/'+day
+              # metadata only, bounded response; no token sent to third party.
+              with requests.get(u,headers={'Authorization':'Bearer '+token},allow_redirects=False,stream=True,timeout=(10,30)) as res:
+                  if res.status_code!=200:raise Gate('TREE_HTTP_'+str(res.status_code))
+                  b=res.raw.read(262145)
+                  if len(b)>262144:raise Gate('TREE_OVERSIZE')
+              a=json.loads(b)
+              return {x['path'].split('/')[-1]:int(x['size']) for x in a if x.get('type')=='file' and x['path'].startswith(day+'/')}
+          def exact_ids(t,k):
+              if not pa.types.is_integer(t[k].type):raise Gate('NONINTEGER_ID')
+              return t[k].to_pylist()
+          def compute(sym,q,t):
+              qm,qok=tm(q);ts,tok=tm(t)
+              bid=arr(q,'bid_px1');ask=arr(q,'ask_px1');price=arr(t,'price');vol=arr(t,'volume')
+              tc=codes(t,'trade_code');bs=codes(t,'bs_flag')
+              # Observed venue codes from QA02; fail closed for additional positive execution codes.
+              potential=tok&pos(price)&pos(vol)&(tc!='C')
+              legal=(tc=='0') if sym.endswith('SZ') else np.isin(tc,['OTHER_OR_NULL','0'])
+              if np.any(potential&~legal):raise Gate('UNVALIDATED_TRADE_CODE')
+              all_exec=potential&legal
+              good=all_exec&session(ts)
+              signed=good&np.isin(bs,['B','S'])
+              a=ratio(signed.sum(),good.sum())
+              if a is None or a<.99:raise Gate('DIRECTION_COVERAGE')
+              buy=exact_ids(t,'bid_order_id');sell=exact_ids(t,'ask_order_id')
+              proxy=np.array(['B' if x is not None and y is not None and x>y>0 else 'S' if x is not None and y is not None and y>x>0 else '?' for x,y in zip(buy,sell)])
+              idagree=ratio((signed&(proxy==bs)).sum(),signed.sum())
+              if idagree is None or idagree<.99:raise Gate('ORDER_ID_DISAGREEMENT')
+              ids=exact_ids(t,'trade_id')
+              if any(x is None for x in ids) or len(set(ids))!=len(ids):raise Gate('TRADE_ID_MISSING_OR_DUPLICATED')
+              cv=arr(q,'cum_volume');ca=arr(q,'cum_amount')
+              final=np.flatnonzero(qok&(qm>=54000000)&(qm<54120000)&pos(cv)&pos(ca))
+              if not len(final):raise Gate('NO_CLOSE_QUOTE')
+              k=final[np.argmax(qm[final])]
+              notional=price*vol/10000
+              vr=ratio(vol[all_exec].sum(),cv[k]);ar=ratio(notional[all_exec].sum(),ca[k])
+              if vr is None or ar is None or abs(vr-1)>.005 or abs(ar-1)>.005:raise Gate('VOLUME_AMOUNT_RECON_FAIL')
+              qgood=qok&session(qm)&pos(bid)&pos(ask)&(ask>bid)
+              uniq,ct=np.unique(qm[qok],return_counts=True);qgood &= np.isin(qm,uniq[ct==1])
+              qi=np.flatnonzero(qgood);qi=qi[np.argsort(qm[qi],kind='stable')]
+              if not len(qi):raise Gate('NO_VALID_QUOTE')
+              mid=(ask+bid)/2
+              # No look-ahead: quote must strictly precede each boundary.
+              # Skip first minute of each session (no previous in-session boundary).
+              intervals=[]
+              for lo,hi in [(34200000,41400000),(46800000,53820000)]:
+                  for b in range(lo+60000,hi,60000):
+                      e=b+60000
+                      i,j=np.searchsorted(qm[qi],[b,e],side='left')-1
+                      if i<0 or j<0:continue
+                      u,v=qi[i],qi[j]
+                      if qm[u]<lo or qm[v]<lo or b-qm[u]>5000 or e-qm[v]>5000:continue
+                      tmask=signed&(ts>=b)&(ts<e)
+                      if not tmask.any():continue
+                      bn=float(notional[tmask&(bs=='B')].sum());sn=float(notional[tmask&(bs=='S')].sum())
+                      intervals.append((math.log(mid[v]/mid[u]),bn,sn))
+              if len(intervals)<180:raise Gate('INSUFFICIENT_MINUTE_BINS')
+              a=np.asarray(intervals);ret,b,s=a.T;tot=float((b+s).sum());net=b-s
+              neg=net<0;posi=net>0
+              if min(neg.sum(),posi.sum())<20:raise Gate('INSUFFICIENT_DIRECTIONAL_BINS')
+              # Normalized by total included-day notional, not market capitalization.
+              down=ratio(-ret[neg].sum()*10000,(-net[neg].sum()/tot)*100)
+              up=ratio(ret[posi].sum()*10000,(net[posi].sum()/tot)*100)
+              return {'minute_bins':len(a),'sell_bins':int(neg.sum()),'buy_bins':int(posi.sum()),'direction_coverage':ratio(signed.sum(),good.sum()),'order_id_agreement':idagree,'volume_ratio':vr,'amount_ratio':ar,'minute_notional_coverage':ratio(tot,notional[signed].sum()),'gross_sell_share':ratio(s.sum(),tot),'net_imbalance':ratio(net.sum(),tot),'sell_response_bps_per_pct':down,'buy_response_bps_per_pct':up}
+          summary=[]
+          for DAY,chosen in plan:
+              symbols=[x[0] for x in chosen]
+              data={};totrows=0
+              sizes=fetch_sizes(DAY)
+              specs=[('行情.parquet',sizes['行情.parquet'],['wind_code','date','time','price','bid_px1','ask_px1','cum_volume','cum_amount']),
+                     ('逐笔成交.parquet',sizes['逐笔成交.parquet'],['wind_code','date','time','trade_id','trade_code','bs_flag','price','volume','ask_order_id','bid_order_id'])]
+              for name,size,columns in specs:
+                  before=budget.copy()
+                  try:
+                      with Remote(name,size) as f:
+                          f.seek(-8,2)
+                          if f.read(8)[-4:]!=b'PAR1':raise Gate('INVALID_MAGIC')
+                          p=pq.ParquetFile(f,pre_buffer=False)
+                          if not set(columns)<=set(p.schema_arrow.names):raise Gate('MISSING_COLUMNS')
+                          k=p.schema.names.index('wind_code')
+                          cand={sym:[] for sym in symbols}
+                          for n in range(p.metadata.num_row_groups):
+                              st=p.metadata.row_group(n).column(k).statistics
+                              if st is None or not st.has_min_max:raise Gate('UNINDEXED_ROW_GROUP')
+                              lo,hi=norm(st.min),norm(st.max)
+                              for sym in symbols:
+                                  prefix=sym[:6];upper=f'{int(prefix)+1:06d}'
+                                  if hi>=prefix and lo<upper:cand[sym].append(n)
+                          if not all(cand.values()):raise Gate('MISSING_SYMBOL_GROUP')
+                          tables={sym:[] for sym in symbols}
+                          for n in sorted(set(sum(cand.values(),[]))):
+                              tab=p.read_row_group(n,columns=columns,use_threads=False);totrows+=tab.num_rows
+                              for sym in symbols:
+                                  if n not in cand[sym]:continue
+                                  # Match any suffix variant of prefix, then require exact known venue suffix.
+                                  q=tab.filter(pc.starts_with(tab['wind_code'],sym[:6]))
+                                  if q.num_rows:
+                                      if not pc.all(pc.equal(pc.utf8_upper(q['wind_code']),sym)).as_py():raise Gate('SYMBOL_SUFFIX_MISMATCH')
+                                      if not pc.all(pc.equal(q['date'],int(DAY))).as_py():raise Gate('DATE_MISMATCH')
+                                      tables[sym].append(q)
+                          for sym in symbols:
+                              if not tables[sym]:raise Gate('EMPTY_SYMBOL')
+                              q=pa.concat_tables(tables[sym]);data[(sym,name)]=q
+                              ms,ok=tm(q);cont=ok&session(ms);v=arr(q,'price')
+                              mins=np.unique(np.floor(ms[cont]/60000))
+                              d={'symbol':sym,'file':name,'rows':q.num_rows,'candidate_groups':len(cand[sym]),'all_group_stats_present':True,'valid_time_rows':int(ok.sum()),'continuous_rows':int(cont.sum()),'continuous_minute_bins':int(len(mins)),'continuous_5min_bins':int(len(np.unique(np.floor(ms[cont]/300000)))),'invalid_or_zero_price_continuous':int((cont&~pos(v)).sum())}
+                      emit('L2_QA_IO',{'file':name,'bytes':budget['bytes']-before['bytes'],'requests':budget['requests']-before['requests']})
+                  except Gate as e:
+                      emit('L2_QA_BLOCKED',{'file':name,'status':str(e),'bytes':budget['bytes'],'market_rows_read':totrows})
+                      raise SystemExit(1)
+                  except Exception as e:
+                      emit('L2_QA_BLOCKED',{'file':name,'status':'READER_ERROR','error_type':type(e).__name__})
+                      raise SystemExit(1)
+
+              for sym,group in chosen:
+                  try:
+                      d=compute(sym,data[(sym,'行情.parquet')],data[(sym,'逐笔成交.parquet')])
+                      d.update({'date':DAY,'symbol':sym,'group':group,'status':'QA_PILOT_OK'})
+                  except Gate as e:d={'date':DAY,'symbol':sym,'group':group,'status':str(e)}
+                  except Exception as e:d={'date':DAY,'symbol':sym,'group':group,'status':'COMPUTE_ERROR','error_type':type(e).__name__}
+                  summary.append(d)
+                  # Publish per stock-day dimensionless aggregate QA and derived factor, not individual trades or raw price/volume.
+                  emit('L2_M02_SAMPLE',d)
+          fields=['gross_sell_share','sell_response_bps_per_pct','buy_response_bps_per_pct','net_imbalance']
+          def good(sym,day):
+              return next((x for x in summary if x['symbol']==sym and x['date']==day.replace('-','') and x['status']=='QA_PILOT_OK'),None)
+          own={};missing={}
+          for sym in [shallow,deep]:
+              expected=anchors[sym]['sample'];valid=[good(sym,day) for day in expected]
+              missing[sym]=[day for day,x in zip(expected,valid) if x is None]
+              if any(x is None for x in valid):continue
+              own[sym]={k:float(np.mean([x[k] for x in valid])) for k in fields}
+          delta={k:own[shallow][k]-own[deep][k] for k in fields} if len(own)==2 else None
+          shared_delta=None
+          if common:
+              x,y=good(shallow,common),good(deep,common)
+              if x is not None and y is not None:shared_delta={k:x[k]-y[k] for k in fields}
+          emit('L2_M02_COMPLETE',{'pair':pair_index,'signal':signal,'venue':venue,'planned_stock_days':sum(len(x) for _,x in plan),'valid_stock_days':sum(x['status']=='QA_PILOT_OK' for x in summary),'own_window_complete':len(own)==2,'own_window_means':own,'shallow_minus_deep_own':delta,'missing_own_dates':missing,'common_day':common,'shallow_minus_deep_same_day':shared_delta,'bytes_read':budget['bytes'],'requests':budget['requests'],'research_only':True,'no_raw_upload':True,'no_forward_return_test':True})
+          if delta is None:raise SystemExit(1)
+          PY
