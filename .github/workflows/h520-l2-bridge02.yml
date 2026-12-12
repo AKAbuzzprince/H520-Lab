@@ -1,0 +1,122 @@
+name: H520-L2-BRIDGE02 fixed daily amplitude comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-l2-bridge02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: src
+      - name: Restore existing verified historical snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+      - name: One fixed daily-only comparison, no new L2 reads
+        run: |
+          mkdir -p bridge02
+          cat > bridge02/experiment.py <<'PY'
+          import json,numpy as np,pandas as pd,duckdb
+          from pathlib import Path
+          out=open('bridge02/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          emit('BRIDGE02_PROTOCOL',{'question':'Does simple mean daily log high/low amplitude over the original peak+1 through trough interval carry useful historical ranking information distinct from original shallow drawdown and ATR?','scope':'single fixed daily-only diagnostic motivated by BRIDGE01; pinned existing 2017..2026-09-24 BASE01 historical development sample and original database, no new L2, no sealed holdout, no prospective modification. Not independent evidence.','features':'low_amp=-mean(log(raw high/raw low)), equal trading-day weights over exactly the original N_peak_age/N_pull_age interval (peak excluded, trough included), endpoint <= t-5. No optimizing window or cutoff. Compare original shallow=-N_drawdown and low_amp; control signal-close ATR, ROOM60, turn20 in joint rank regression. Cross-sectional equal-weight dates, at least two candidates, all features and net/iexc endpoints complete. No actual portfolio or live rule.','diagnostics':'within-date rank correlations, one-pick low_amp/shallow/ATR vs uniform same cohort (ties equal weighted); joint within-date rank regression half-rank coefficient with 5000 circular 60-exchange-session block bootstrap, nominal descriptive intervals. RAW and COOLED separately, F60 not a promotion target. Report block stability; no parameter search or conclusion of causality.'})
+          p=list(Path('src').rglob('events.csv.gz'));assert len(p)==1
+          A=pd.read_csv(p[0],float_precision='round_trip')
+          assert len(A)==12558 and A.cooled.sum()==8204 and A.F60.sum()==1624 and not A.duplicated(['date','code']).any()
+          assert A.date.max()<='2026-09-24'
+          assert A.N_peak_age.between(10,35).all() and A.N_pull_age.between(5,34).all()
+          assert (A.N_peak_age==A.N_peak_age.astype(int)).all() and (A.N_pull_age==A.N_pull_age.astype(int)).all()
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          D=c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN '2016-09-01'::DATE AND '2026-09-24'::DATE ORDER BY 1").df()
+          cal=pd.DatetimeIndex(D.calendar_date);assert cal.is_unique and cal.is_monotonic_increasing
+          k=cal.get_indexer(pd.to_datetime(A.date));assert (k>=60).all()
+          peak=k-A.N_peak_age.to_numpy(int);trough=k-A.N_pull_age.to_numpy(int)
+          assert (trough>peak).all() and (trough<=k-5).all()
+          A['eid']=np.arange(len(A));A['expected']=trough-peak
+          K=pd.DataFrame({'eid':A.eid,'code':A.code,'start_day':cal[peak+1].date,'end_day':cal[trough].date})
+          assert (K.end_day<=pd.Timestamp('2026-09-24').date()).all()
+          c.register('keys',K)
+          Q=c.execute("""SELECT k.eid,b.trade_date,b.high AS h,b.low AS l,b.open AS o,b.close AS cl,b.tradestatus
+             FROM keys k JOIN security_master s ON s.baostock_code=k.code
+             JOIN bars b ON s.security_id=b.security_id AND b.trade_date BETWEEN k.start_day AND k.end_day
+             JOIN trade_calendar d ON d.calendar_date=b.trade_date AND d.is_trading_day=1
+             WHERE b.trade_date<='2026-09-24'::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)""").df()
+          assert not Q.duplicated(['eid','trade_date']).any()
+          valid=np.isfinite(Q[['h','l','o','cl']]).all(axis=1)&(Q[['h','l','o','cl']]>0).all(axis=1)&(Q.h>=Q[['o','cl','l']].max(axis=1))&(Q.l<=Q[['o','cl']].min(axis=1))&(pd.to_numeric(Q.tradestatus,errors='coerce')==1)
+          Q['amp']=np.nan
+          Q.loc[valid,'amp']=np.log(Q.loc[valid,'h']/Q.loc[valid,'l'])
+          Z=Q.groupby('eid').amp.agg(['size','count','mean']).reset_index()
+          A=A.merge(Z,on='eid',how='left',validate='one_to_one')
+          complete=(A['size']==A.expected)&(A['count']==A.expected)
+          A['low_amp']=np.where(complete,-A['mean'],np.nan)
+          A['shallow']=-A.N_drawdown
+          emit('BRIDGE02_COVERAGE',{'events':len(A),'cooled':int(A.cooled.sum()),'interval_rows':len(Q),'expected_rows':int(A.expected.sum()),'complete_amplitude':int(complete.sum()),'cooled_complete':int((complete&A.cooled.eq(1)).sum()),'median_amplitude_pct':float(-100*A.low_amp.median()),'max_feature_date':str(K.end_day.max()),'invalid_rows':int((~valid).sum())})
+          cols=['shallow','low_amp','atr','room60','turn20'];Y=['net','iexc']
+          N=len(cal);rng=np.random.default_rng(520930)
+          W=np.asarray([np.bincount((rng.integers(0,N,size=(int(np.ceil(N/60)),1))+np.arange(60)).ravel()[:N]%N,minlength=N) for _ in range(5000)],float)
+          def rank(x):return (pd.Series(x).rank(method='average').to_numpy()-.5)/len(x)-.5
+          def fit(g,h):
+              d=np.sqrt(np.diag(g))
+              if not np.isfinite(d).all() or (d<1e-12).any():return None
+              z=g/d[:,None]/d[None,:]
+              if np.linalg.matrix_rank(z)!=len(d) or np.linalg.cond(z)>1e8:return None
+              return np.linalg.solve(z,h/d[:,None])/d[:,None]*.5
+          def vals(x):return {y:float(v)*100 for y,v in zip(Y,x)}
+          for pool,B in [('RAW',A),('COOLED',A[A.cooled==1])]:
+              G=[];H=[];I=[];blocks=[];P=[];R=[];count=0
+              for date,g in B.groupby('date',sort=True):
+                  x=g[cols].to_numpy(float);y=g[Y].to_numpy(float)
+                  if len(g)<2 or not np.isfinite(x).all() or not np.isfinite(y).all():continue
+                  X=np.column_stack([rank(x[:,j]) for j in range(len(cols))])
+                  assert np.allclose(X.mean(axis=0),0)
+                  dy=y-y.mean(axis=0)
+                  # Fixed one-pick candidates: shallow, low-amplitude, original high-ATR rank.
+                  pp=np.stack([dy[x[:,j]==x[:,j].max()].mean(axis=0) for j in range(3)])
+                  G.append(X.T@X/len(g));H.append(X.T@dy/len(g));P.append(pp);I.append(cal.get_loc(pd.Timestamp(date)));blocks.append(str(g.block.iloc[0]));count+=len(g)
+                  norm=np.linalg.norm(X,axis=0)
+                  R.append([float(X[:,0]@X[:,j]/(norm[0]*norm[j])) if norm[0]*norm[j]>1e-12 else np.nan for j in [1,2]])
+              assert len(I)>=100
+              G=np.stack(G);H=np.stack(H);P=np.stack(P);I=np.array(I);blocks=np.array(blocks);R=np.array(R)
+              emit('BRIDGE02_SUPPORT',{'pool':pool,'dates':len(I),'events':count,'shallow_low_amp_mean_daily_rank_corr':float(np.nanmean(R[:,0])),'shallow_high_atr_mean_daily_rank_corr':float(np.nanmean(R[:,1]))})
+              weights=W[:,I]
+              for j,label in enumerate(cols[:3]):
+                  emit('BRIDGE02_PICK',{'pool':pool,'rank':label,'top_vs_uniform_pp':vals(P[:,j].mean(axis=0)),'vs_shallow_pp':vals((P[:,j]-P[:,0]).mean(axis=0)),'block_top_vs_uniform_pp':{b:vals(P[blocks==b,j].mean(axis=0)) for b in sorted(set(blocks))}})
+              for model,js in [('SHALLOW_ONLY',[0]),('AMP_ONLY',[1]),('JOINT',[0,1,2,3,4])]:
+                  g=G[:,js,:][:,:,js];h=H[:,js,:]
+                  beta=fit(g.sum(axis=0),h.sum(axis=0));assert beta is not None
+                  boot=[]
+                  for w in weights:
+                      v=fit(np.einsum('i,ijk->jk',w,g),np.einsum('i,ijk->jk',w,h))
+                      if v is not None:boot.append(v)
+                  assert len(boot)>=4500
+                  ci=np.quantile(np.stack(boot),[.025,.975],axis=0)
+                  for j,k0 in enumerate(js):
+                      if k0>1:continue
+                      periods={}
+                      for b in sorted(set(blocks)):
+                          v=fit(g[blocks==b].sum(axis=0),h[blocks==b].sum(axis=0))
+                          periods[b]=vals(v[j]) if v is not None else None
+                      emit('BRIDGE02_RANK',{'pool':pool,'model':model,'factor':cols[k0],'half_rank_effect_pp':vals(beta[j]),'nominal_ci95_pp':{y:[float(ci[0,j,i]*100),float(ci[1,j,i]*100)] for i,y in enumerate(Y)},'block_effect_pp':periods,'bootstrap_valid':len(boot)})
+          emit('BRIDGE02_COMPLETE',{'new_L2_bytes':0,'historical_only':True,'strategy_changes':0,'threshold_search':0,'status':'RESEARCH_ONLY_NO_PROMOTION'})
+          PY
+          python -u bridge02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-l2-bridge02
+          path: bridge02/
