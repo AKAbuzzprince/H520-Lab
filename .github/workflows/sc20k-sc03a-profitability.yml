@@ -86,7 +86,7 @@ jobs:
           orig=pd.read_csv('prior/monthly_cohorts.csv')
           orig['formation_date']=pd.to_datetime(orig.formation_date)
           orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
-          j=replay.merge(orig,on='formation_date',validate='one_to_one')
+          j=replay.merge(orig[['formation_date','excess_known','excess_zero','excess_stress']],on='formation_date',validate='one_to_one')
           assert len(j)==114==len(orig)==len(replay)
           errors={}
           for s,t in [('known','excess_known'),('zero','excess_zero'),('stress','excess_stress')]:
