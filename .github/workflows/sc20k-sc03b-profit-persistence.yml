@@ -1,0 +1,200 @@
+name: SC20K SC-03B profitability persistence and downside diagnostics
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc03b-profit-persistence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc03a-profitability
+          run-id: 49141012022
+          github-token: ${{ github.token }}
+          path: quality
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd quality && sha256sum -c SHA256SUMS.txt) > out/quality_verification.txt
+          (cd cap && sha256sum -c SHA256SUMS.txt) > out/pit_verification.txt
+          test -s quality/quality_labels.parquet
+          test -s quality/monthly_cells.csv
+          test -s cap/pit_selected_dev_candidate.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Replay SC03A and audit two-year profitability
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=40):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          protocol={'stage':'SC03B_EXPLORATORY_FINAL_QUALITY_DIAGNOSTIC','cutoff':'2026-09-24',
+          'inputs':{'SC03A_run':49141012022,'SC03A_artifact':16686724675,'SC00C_run':49134639260,'SC00C_artifact':16684462723},
+          'pool':'Original SC01 BASIC_TRADABLE TOTAL, fixed ranks, 60 sessions only; bottom10 and remaining90; no new screen, no reranking',
+          'question':'Does two consecutive disclosed positive annual profit_dedt observations distinguish more resilient firms from firms with only the latest annual positive observation?',
+          'states':'PP both positive; NP prior nonpositive/current positive (recovery); PN prior positive/current nonpositive (deterioration); NN both nonpositive; UNKNOWN if either sign unavailable',
+          'prior_report':'exact prior fiscal year (period-100), same effective code, latest publication strictly before formation, not before prior fiscal end; no substitution or imputation; primary restricted to already current-positive firms with valid prior observation',
+          'primary':'bottom10 PP minus NP probability of stress return <= -10% (negative predicted); monthly equal weighting, denominator all formed positions, missing entry cash; same exit-loss scenario as SC03A; not realized losses',
+          'secondary':'PP minus NP gross zero, stress, combined limit-stress means; observed -10% tail with its own denominator, entry unknown, upper limit at entry, entry-known exit unknown, lower limit at exit, +10% upper tail; PP minus original small group, other90 negative comparison, and PN/NN diagnostics',
+          'support':'both PP/NP >=10 positions each/month, >=60 calendar months identifiable, prior sign completeness >=70% among original current-positive target; within original integer 1pp size bin matched comparison >=3 each, weight by PP count; report overlap; no optimizing thresholds',
+          'inference':'one primary descriptive 95% moving block bootstrap, 12 calendar months, 10000 draws, seed 20261214; retain unidentified months; year deletion sensitivity; secondary endpoints exploratory; no holdout',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; full financial statement versions and realized exit/terminal returns unavailable; no account strategy or trading advice'}
+          emit('manifest',protocol)
+          c.execute("""CREATE TEMP VIEW a AS SELECT * FROM read_parquet('quality/quality_labels.parquet') WHERE horizon=60""")
+          assert c.execute("SELECT count(*) FROM a").fetchone()[0]==278915
+          assert c.execute("SELECT count(*) FROM a WHERE small").fetchone()[0]==27842
+          assert c.execute("SELECT count(*) FROM a WHERE exit_date>DATE '2026-09-24' OR formation_date>=entry_date OR entry_date>=exit_date OR published>=formation_date").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,formation_date FROM a GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP VIEW annual AS SELECT code,period,ann_date,value,
+          CAST(try_strptime(CAST(ann_date AS VARCHAR),'%Y%m%d') AS DATE) published,
+          make_date(CAST(floor(period/100.0) AS BIGINT),12,31) fiscal_end
+          FROM read_parquet('cap/pit_selected_dev_candidate.parquet')
+          WHERE field='profit_dedt' AND period%100=4 AND period BETWEEN 201004 AND 202604 AND ann_date<=20260924""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,period,ann_date FROM annual GROUP BY 1,2,3 HAVING count(*)>1)").fetchone()[0]==0
+          d=c.execute("""SELECT a.*,p.period prior_period,p.published prior_published,p.value prior_profit,
+          CASE WHEN a.quality NOT IN ('POSITIVE','NONPOSITIVE') THEN 'UNKNOWN_CURRENT'
+          WHEN p.period IS NULL OR p.value IS NULL OR NOT isfinite(p.value) THEN 'UNKNOWN_PRIOR'
+          WHEN p.value>0 AND a.quality='POSITIVE' THEN 'PP'
+          WHEN p.value<=0 AND a.quality='POSITIVE' THEN 'NP'
+          WHEN p.value>0 AND a.quality='NONPOSITIVE' THEN 'PN'
+          ELSE 'NN' END state
+          FROM a LEFT JOIN annual p ON a.effective_code=p.code AND p.period=a.period-100
+          AND p.published<a.formation_date AND p.published>=p.fiscal_end
+          QUALIFY row_number() OVER(PARTITION BY a.canonical,a.formation_date ORDER BY p.published DESC NULLS LAST)=1""").df()
+          assert len(d)==278915 and not d.duplicated(['canonical','formation_date']).any()
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert not (d.prior_published>=d.formation_date).any()
+          assert ((d.loc[d.prior_period.notna(),'period']-d.loc[d.prior_period.notna(),'prior_period'])==100).all()
+          d['known']=d.ret_proxy
+          d['zero']=d.ret_proxy.fillna(0.)
+          d['stress']=d.ret_proxy.fillna(pd.Series(np.where(d.entry_known,-1.,0.),index=d.index))
+          d['entry_cash']=np.where(d.entry_at_upper_limit,0.,d.zero)
+          d['limit_stress']=np.where(d.entry_at_upper_limit,0.,np.where(d.entry_known & d.exit_at_lower_limit,-1.,d.stress))
+          d['stress_down10']=(d.stress<=-.10).astype(float)
+          d['limit_down10']=(d.limit_stress<=-.10).astype(float)
+          d['known_down10']=np.where(d.ret_proxy.notna(),(d.ret_proxy<=-.10).astype(float),np.nan)
+          d['zero_up10']=(d.zero>=.10).astype(float)
+          d['entry_unknown']=(~d.entry_known).astype(float)
+          d['upper_entry']=d.entry_at_upper_limit.astype(float)
+          d['exit_unknown']=(d.entry_known & ~d.exit_known).astype(float)
+          d['lower_exit']=(d.entry_known & d.exit_at_lower_limit).astype(float)
+          d['adverse_exit']=(d.entry_known & (~d.exit_known | d.exit_at_lower_limit)).astype(float)
+          d['size_bin']=np.ceil(100*d.pctl-1e-10).astype(int)
+          outcomes=['known','zero','stress','entry_cash','limit_stress','stress_down10','limit_down10','known_down10','zero_up10','entry_unknown','upper_entry','exit_unknown','lower_exit','adverse_exit']
+          # Reconcile all four SC03A mean-return cells for every mature month and scenario.
+          orig=pd.read_csv('quality/monthly_cells.csv')
+          orig['month']=pd.to_datetime(orig.month)
+          orig=orig[orig.horizon.eq(60)]
+          check=[]
+          for (month,scenario),x in orig.groupby(['month','scenario']):
+              assert len(x)==1
+              y=x.iloc[0];v=d[d.formation_date.eq(month)]
+              for tag,small,quality in [('SP',True,'POSITIVE'),('SN',True,'NONPOSITIVE'),('OP',False,'POSITIVE'),('ON',False,'NONPOSITIVE')]:
+                  z=v[v.small.eq(small)&v.quality.eq(quality)]
+                  assert len(z)==y['n_'+tag]
+                  err=abs(z[scenario].mean()-y['r_'+tag])
+                  assert err<1e-10,(month,scenario,tag,err)
+                  check.append(err)
+          emit('REPLAY_PASS',{'rows':len(d),'months':int(d.formation_date.nunique()),'cells_replayed':len(check),'max_error':float(max(check))})
+          coverage=d[d.quality.eq('POSITIVE')].assign(prior_known=lambda x:x.state.isin(['PP','NP'])).groupby('small').agg(current_positive=('canonical','size'),prior_known=('prior_known','sum')).reset_index()
+          coverage['coverage']=coverage.prior_known/coverage.current_positive
+          report('PRIOR_COVERAGE',coverage)
+          report('STATES',d.groupby(['small','state']).agg(positions=('canonical','size'),months=('formation_date','nunique'),known_return=('ret_proxy','count')).reset_index())
+          rows=[];levels=[]
+          for (small,month),x in d.groupby(['small','formation_date']):
+              pp=x[x.state.eq('PP')];np_=x[x.state.eq('NP')]
+              supported=len(pp)>=10 and len(np_)>=10
+              for state,z in x.groupby('state'):
+                  levels.append({'small':bool(small),'month':month,'state':state,'n':len(z),**{v:z[v].mean() for v in outcomes}})
+              for v in outcomes:
+                  rows.append({'small':bool(small),'month':month,'metric':v,'supported':supported,'n_PP':len(pp),'n_NP':len(np_),
+                  'PP':pp[v].mean(),'NP':np_[v].mean(),'difference':pp[v].mean()-np_[v].mean(),
+                  'PP_vs_original':pp[v].mean()-x[v].mean()})
+          m=pd.DataFrame(rows);report('monthly',m,4)
+          lv=pd.DataFrame(levels);report('STATE_LEVELS',lv.groupby(['small','state'])[outcomes].mean().reset_index())
+          report('SUPPORTED_SUMMARY',m[m.supported].groupby(['small','metric']).agg(months=('month','size'),PP=('PP','mean'),NP=('NP','mean'),diff=('difference','mean'),PP_vs_original=('PP_vs_original','mean')).reset_index(),40)
+          # Within fixed original size percentiles; support is measured, not optimized.
+          matched=[];ms=[]
+          for small,x in d[d.state.isin(['PP','NP'])].groupby('small'):
+              eligible=int(x.state.eq('PP').sum())
+              a=x.groupby(['formation_date','size_bin','state']).agg(n=('canonical','size'),**{v:(v,'mean') for v in outcomes}).reset_index()
+              t=a[a.state.eq('PP')].drop(columns='state');r=a[a.state.eq('NP')].drop(columns='state')
+              z=t.merge(r,on=['formation_date','size_bin'],suffixes=('_PP','_NP'))
+              z=z[(z.n_PP>=3)&(z.n_NP>=3)].copy()
+              ms.append({'small':bool(small),'PP_eligible':eligible,'PP_supported':int(z.n_PP.sum()),'coverage':float(z.n_PP.sum()/eligible) if eligible else None,'months':int(z.formation_date.nunique())})
+              for v in outcomes:z[v]=(z[v+'_PP']-z[v+'_NP'])*z.n_PP
+              for month,g in z.groupby('formation_date'):
+                  for v in outcomes:
+                      valid=g[v].notna()
+                      matched.append({'small':bool(small),'month':month,'metric':v,'difference':g.loc[valid,v].sum()/g.loc[valid,'n_PP'].sum() if valid.any() else np.nan,'n_PP':int(g.n_PP.sum()),'n_NP':int(g.n_NP.sum())})
+          report('MATCHED_SUPPORT',pd.DataFrame(ms))
+          md=pd.DataFrame(matched,columns=['small','month','metric','difference','n_PP','n_NP'])
+          report('matched_monthly',md,3)
+          report('MATCHED_SUMMARY',md.groupby(['small','metric']).agg(months=('month','size'),difference=('difference','mean')).reset_index(),40)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M');N=len(months);L=12
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          def add(spec,small,metric,x):
+              s=x.set_index(pd.DatetimeIndex(x.month).to_period('M')).difference
+              assert s.index.is_unique
+              v=s.reindex(months).to_numpy(float);n=int(np.isfinite(v).sum())
+              lo=hi=np.nan
+              if n>=60:
+                  vv=v[ix];count=np.isfinite(vv).sum(axis=1)
+                  means=np.divide(np.nansum(vv,axis=1),count,out=np.full(len(count),np.nan),where=count>0)
+                  lo,hi=np.nanquantile(means,[.025,.975])
+              stats.append({'spec':spec,'small':bool(small),'metric':metric,'months':n,'mean':float(np.nanmean(v)) if n else np.nan,'lower95':lo,'upper95':hi})
+              for year in sorted(x.month.dt.year.unique()):
+                  y=x[x.month.dt.year.ne(year)]
+                  loo.append({'spec':spec,'small':bool(small),'metric':metric,'excluded_year':int(year),'mean':y.difference.mean(),'months':int(y.difference.count())})
+          for (small,metric),x in m[m.supported].groupby(['small','metric']):add('raw',small,metric,x)
+          for (small,metric),x in md.groupby(['small','metric']):add('matched',small,metric,x)
+          b=pd.DataFrame(stats,columns=['spec','small','metric','months','mean','lower95','upper95'])
+          report('BOOTSTRAP',b,60);report('leave_one_year_out',pd.DataFrame(loo),5)
+          report('YEAR_PRIMARY',m[m.supported&m.metric.eq('stress_down10')].assign(year=lambda x:x.month.dt.year).groupby(['small','year']).agg(months=('month','size'),difference=('difference','mean')).reset_index())
+          d.to_parquet(O/'persistence_labels.parquet',index=False)
+          p=b[b.spec.eq('raw')&b.small&b.metric.eq('stress_down10')]
+          def val(x):return float(x) if pd.notna(x) and np.isfinite(x) else None
+          result=None
+          if len(p):
+              r=p.iloc[0];result={'months':int(r.months),'mean':val(r['mean']),'interval':[val(r.lower95),val(r.upper95)]}
+          target_cov=float(coverage.loc[coverage.small,'coverage'].iloc[0])
+          eligible=bool(result and result['months']>=60 and target_cov>=.70)
+          status={'status':'SC03B_DESCRIPTIVE_COMPLETE' if eligible else 'INSUFFICIENT_SUPPORT','primary':result,'target_prior_coverage':target_cov,
+          'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','financial_vintage_certified':False,'cutoff':'2026-09-24',
+          'note':'Risk scenarios are price proxies, not actual settlements. No automatic promotion; this is the last pre-specified simple profit-sign follow-up, no tuning.'}
+          emit('STATUS',status)
+          (O/'verdict.md').write_text('# SC03B\n\n'+json.dumps(status,indent=2,ensure_ascii=False)+'\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc03b-profit-persistence
+          path: out/
+          retention-days: 30
