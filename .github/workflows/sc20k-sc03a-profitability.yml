@@ -1,0 +1,243 @@
+name: SC20K SC-03A size and disclosed profitability
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc03a-profitability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify frozen development artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/labels_verification.txt
+          (cd cap && sha256sum -c SHA256SUMS.txt) > out/pit_verification.txt
+          test -s prior/position_labels.parquet
+          test -s prior/monthly_cohorts.csv
+          test -s cap/pit_selected_dev_candidate.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Audit publication timing and compare fixed size and profit groups
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out'); c=duckdb.connect()
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,limit=50):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(limit).to_json(orient='records',date_format='iso'),flush=True)
+          protocol={
+          'stage':'SC03A_EXPLORATORY_ONLY','cutoff':'2026-09-24',
+          'source_runs':{'SC01':49136450867,'SC00C':49134639260},
+          'source_artifacts':[16684859579,16684462723],
+          'hypothesis':'Does disclosed annual positive profit_dedt improve the small-cap cohort relative to both its nonpositive-profit counterpart and the same profitability difference among other stocks?',
+          'field':'profit_dedt, Tushare financial indicator, deducted non-recurring profit; only sign, not assumed to be certified raw parent net profit; source definition https://tushare.pro/document/2?doc_id=79',
+          'financial_selection':'annual period YYYY04; latest fiscal year actually published before formation date, latest announcement within that period; no fallback from missing selected observation; fiscal year end <= formation, ann_date >= fiscal year end; require report age <=18 calendar months; no inferred values or post-effective-code backfill',
+          'pool':'SC01 BASIC_TRADABLE TOTAL, fixed original rank, bottom10 and other90; no reranking after financial filter',
+          'primary':'60 session difference-in-differences (small positive minus small nonpositive) minus (other positive minus other nonpositive), monthly equal weights, zero missing-return proxy',
+          'secondary':'small positive vs small nonpositive, small positive vs original small group and full original pool; other horizons 20/120/250 descriptive; exact within-size 1pp-bin comparisons for 60d with >=3 per sign; known-only vs original formation sample',
+          'missing_finance':'unknown kept as separate group; not interpreted as negative or positive, no selection on future financial availability',
+          'missing_outcomes':'reuse known-only, missing-zero, entry-known exit-missing full-loss stress, upper-limit entry cash; additional combined limit stress as SC01B. Not realized fills or terminal settlement.',
+          'support':'>=70% financial validity in both size groups, >=60 identifiable months, >=10 per four cells/month; primary only descriptive 95% moving calendar month block interval, 12-month block, 10000 draws seed 20261214; no promotion on same development set',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; PIT vintage authenticity, full five required raw statements, corporate action and terminal settlement not certified',
+          'deferred':'Kalman, GARCH, HMM, Monte Carlo, Bayesian models not started'}
+          emit('manifest',protocol)
+          c.execute("CREATE TEMP VIEW labels AS SELECT * FROM read_parquet('prior/position_labels.parquet') WHERE pool='BASIC_TRADABLE' AND factor='TOTAL'")
+          assert c.execute("SELECT count(*) FROM labels WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,formation_date,horizon FROM labels GROUP BY 1,2,3 HAVING count(*)>1)").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM labels WHERE horizon=60").fetchone()[0]==278915
+          assert c.execute("SELECT count(*) FROM labels WHERE horizon=60 AND pctl<=.10").fetchone()[0]==27842
+          a=c.execute("SELECT * FROM labels").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          a['small']=a.pctl<=.10
+          a['known']=a.ret_proxy
+          a['zero']=a.ret_proxy.fillna(0.)
+          a['stress']=a.ret_proxy.fillna(pd.Series(np.where(a.entry_known,-1.,0.),index=a.index))
+          a['entry_cash']=np.where(a.entry_at_upper_limit,0.,a.zero)
+          a['limit_stress']=np.where(a.entry_at_upper_limit,0.,np.where(a.entry_known & a.exit_at_lower_limit,-1.,a.stress))
+          ys=['known','zero','stress','entry_cash','limit_stress']
+          p=a[a.horizon.eq(60)]
+          full=p.groupby('formation_date')[ys].mean()
+          bottom=p[p.small].groupby('formation_date')[ys].mean()
+          replay=(bottom-full).reset_index()
+          orig=pd.read_csv('prior/monthly_cohorts.csv')
+          orig['formation_date']=pd.to_datetime(orig.formation_date)
+          orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
+          j=replay.merge(orig,on='formation_date',validate='one_to_one')
+          assert len(j)==114==len(orig)==len(replay)
+          errors={}
+          for s,t in [('known','excess_known'),('zero','excess_zero'),('stress','excess_stress')]:
+              err=float(np.max(np.abs(j[s]-j[t])));assert err<1e-10;errors[s]=err
+          emit('SC01_REPLAY',{'months':len(j),'positions':len(p),'bottom10':int(p.small.sum()),'max_abs_errors':errors})
+          c.execute("""CREATE TEMP VIEW pit0 AS SELECT code,period,ann_date,value,
+          CAST(try_strptime(CAST(ann_date AS VARCHAR),'%Y%m%d') AS DATE) published
+          FROM read_parquet('cap/pit_selected_dev_candidate.parquet') WHERE field='profit_dedt'""")
+          assert c.execute("SELECT count(*) FROM pit0 WHERE ann_date>20260924").fetchone()[0]==0
+          report('PIT_PROFILE',c.execute("""SELECT count(*) AS records,count(DISTINCT code) stocks,
+          count(*) FILTER(WHERE period%100=4) annual_records,
+          count(*) FILTER(WHERE published IS NULL) bad_dates,
+          count(*) FILTER(WHERE value IS NULL OR NOT isfinite(value)) missing_values,
+          min(period) first_period,max(period) last_period,min(published) first_ann,max(published) last_ann
+          FROM pit0""").df())
+          c.execute("""CREATE TEMP TABLE annual AS SELECT *,make_date(CAST(floor(period/100.0) AS BIGINT),12,31) fiscal_end
+          FROM pit0 WHERE period%100=4 AND period BETWEEN 201004 AND 202604""")
+          duplicates=c.execute("""SELECT code,period,ann_date,count(*) n FROM annual GROUP BY 1,2,3 HAVING count(*)>1""").df()
+          report('PIT_DUPLICATES',duplicates)
+          assert len(duplicates)==0,'same-day period versions ambiguous'
+          report('ANNUAL_TIMING',c.execute("""SELECT count(*) annual_records,
+          count(*) FILTER(WHERE published IS NULL OR published<fiscal_end) invalid_timing,
+          count(*) FILTER(WHERE value IS NULL OR NOT isfinite(value)) missing,
+          count(*) FILTER(WHERE published>=fiscal_end AND value>0 AND isfinite(value)) positive,
+          count(*) FILTER(WHERE published>=fiscal_end AND value<=0 AND isfinite(value)) nonpositive
+          FROM annual""").df())
+          c.execute("""CREATE TEMP TABLE formations AS SELECT DISTINCT canonical,formation_date,
+          CASE WHEN canonical='sz.001872' AND formation_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND formation_date<DATE '2019-12-16' THEN 'sz.000043'
+          ELSE canonical END effective_code FROM labels""")
+          # No look-ahead. Latest period has priority over revisions of older periods.
+          c.execute("""CREATE TEMP TABLE fin AS SELECT f.canonical,f.formation_date,f.effective_code,
+          p.period,p.published,p.fiscal_end,p.value AS profit_dedt,
+          CASE WHEN p.period IS NULL THEN 'NO_REPORT'
+          WHEN p.fiscal_end<f.formation_date-INTERVAL '18 months' THEN 'STALE_REPORT'
+          WHEN p.value IS NULL OR NOT isfinite(p.value) THEN 'MISSING_VALUE'
+          WHEN p.value>0 THEN 'POSITIVE' ELSE 'NONPOSITIVE' END quality
+          FROM formations f LEFT JOIN annual p ON f.effective_code=p.code
+          AND p.published<f.formation_date AND p.published>=p.fiscal_end AND p.fiscal_end<=f.formation_date
+          QUALIFY row_number() OVER(PARTITION BY f.canonical,f.formation_date ORDER BY p.period DESC NULLS LAST,p.published DESC NULLS LAST)=1""")
+          assert c.execute("SELECT count(*) FROM fin WHERE published>=formation_date").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM fin").fetchone()[0]==c.execute("SELECT count(*) FROM formations").fetchone()[0]
+          f=c.execute("SELECT * FROM fin").df();f.formation_date=pd.to_datetime(f.formation_date)
+          a=a.merge(f,on=['canonical','formation_date'],how='left',validate='many_to_one')
+          assert a.quality.notna().all()
+          a['q_valid']=a.quality.isin(['POSITIVE','NONPOSITIVE'])
+          a['size_bin']=np.ceil(100*a.pctl-1e-10).astype(int)
+          p=a[a.horizon.eq(60)].copy()
+          coverage=p.groupby('small').agg(positions=('canonical','size'),known_finance=('q_valid','sum')).reset_index()
+          coverage['coverage']=coverage.known_finance/coverage.positions
+          report('FINANCE_COVERAGE',coverage)
+          report('FINANCE_COVERAGE_BY_YEAR',p.assign(year=p.formation_date.dt.year).groupby(['year','small','quality']).size().rename('positions').reset_index(),120)
+          report('FINANCE_MISSING',p.groupby(['small','quality']).agg(positions=('canonical','size'),observed_returns=('ret_proxy','count'),zero_return=('zero','mean')).reset_index())
+          report('FINANCE_ALIAS',p[p.canonical.isin(['sz.001872','sz.001914'])].groupby(['canonical','effective_code','quality']).size().rename('n').reset_index())
+          # Fixed ranks and all four cells formed before outcomes; no future availability screening.
+          rows=[]
+          for (h,month),x in a.groupby(['horizon','formation_date']):
+              masks={'SP':x.small&x.quality.eq('POSITIVE'),'SN':x.small&x.quality.eq('NONPOSITIVE'),
+              'OP':~x.small&x.quality.eq('POSITIVE'),'ON':~x.small&x.quality.eq('NONPOSITIVE'),
+              'S_ALL':x.small,'S_KNOWN':x.small&x.q_valid,'O_ALL':~x.small,'O_KNOWN':~x.small&x.q_valid,
+              'POOL':pd.Series(True,index=x.index),'POOL_KNOWN':x.q_valid}
+              ns={k:int(v.sum()) for k,v in masks.items()}
+              supported=min(ns[k] for k in ['SP','SN','OP','ON'])>=10
+              for y in ys:
+                  r={k:x.loc[v,y].mean() for k,v in masks.items()}
+                  metrics={'small_profit_diff':r['SP']-r['SN'],'other_profit_diff':r['OP']-r['ON'],
+                  'interaction':(r['SP']-r['SN'])-(r['OP']-r['ON']),
+                  'positive_increment_vs_original_small':r['SP']-r['S_ALL'],
+                  'positive_vs_known_small':r['SP']-r['S_KNOWN'],
+                  'positive_vs_full_pool':r['SP']-r['POOL'],
+                  'natural_small_vs_pool':r['S_ALL']-r['POOL'],
+                  'known_finance_selection_shift':r['S_KNOWN']-r['S_ALL']}
+                  rows.append({'horizon':int(h),'month':month,'scenario':y,'support':supported,**{'n_'+k:n for k,n in ns.items()},**{'r_'+k:v for k,v in r.items()},**metrics})
+          b=pd.DataFrame(rows);report('monthly_cells',b,3)
+          columns=['small_profit_diff','other_profit_diff','interaction','positive_increment_vs_original_small','positive_vs_known_small','positive_vs_full_pool','natural_small_vs_pool','known_finance_selection_shift','r_SP','r_SN','r_OP','r_ON']
+          summary=b.groupby(['horizon','scenario'])[columns].mean().reset_index()
+          report('UNCONDITIONAL_CELL_SUMMARY',summary,25)
+          common=b[b.support].groupby(['horizon','scenario'])[columns].mean().reset_index()
+          report('SUPPORTED_CELL_SUMMARY',common,25)
+          report('COMMON_SUPPORT',b.groupby(['horizon','scenario']).support.agg(months='size',supported='sum').reset_index(),25)
+          # Within-size-bin matching limits finer-size composition differences.
+          matched=[];support_rows=[]
+          for small,x in p[p.q_valid].groupby('small'):
+              eligible=x[x.quality.eq('POSITIVE')].groupby('formation_date').size()
+              z=x.groupby(['formation_date','size_bin','quality']).agg(n=('canonical','size'),**{y:(y,'mean') for y in ys}).reset_index()
+              t=z[z.quality.eq('POSITIVE')].drop(columns='quality')
+              r=z[z.quality.eq('NONPOSITIVE')].drop(columns='quality')
+              z=t.merge(r,on=['formation_date','size_bin'],suffixes=('_pos','_non'))
+              z=z[(z.n_pos>=3)&(z.n_non>=3)].copy()
+              support_rows.append({'small':bool(small),'positive_eligible':int(eligible.sum()),'positive_matched':int(z.n_pos.sum()),'months':int(z.formation_date.nunique())})
+              for y in ys:z[y]=(z[y+'_pos']-z[y+'_non'])*z.n_pos
+              for month,gp in z.groupby('formation_date'):
+                  for y in ys:
+                      val=gp[y].sum(min_count=1)/gp.n_pos.sum()
+                      matched.append({'small':bool(small),'month':month,'scenario':y,'profit_diff':val,'n_pos':int(gp.n_pos.sum()),'n_non':int(gp.n_non.sum())})
+          md=pd.DataFrame(matched,columns=['small','month','scenario','profit_diff','n_pos','n_non'])
+          report('WITHIN_BIN_SUPPORT',pd.DataFrame(support_rows))
+          report('within_bin_monthly',md,5)
+          if len(md):
+              report('WITHIN_BIN_MEANS',md.groupby(['small','scenario']).agg(months=('month','size'),profit_diff=('profit_diff','mean')).reset_index())
+          # Continuous calendar block bootstrap, keep missing support as NaN.
+          months=pd.period_range(p.formation_date.min(),p.formation_date.max(),freq='M')
+          N=len(months);L=12;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          def addstats(metric,s,scenario):
+              q=s.copy();q.index=pd.DatetimeIndex(q.index).to_period('M')
+              assert q.index.is_unique
+              v=q.reindex(months).to_numpy(float);n=int(np.isfinite(v).sum())
+              mean=float(np.nanmean(v)) if n else np.nan
+              lo=hi=np.nan
+              if n>=60:
+                  x=v[ix];k=np.isfinite(x).sum(axis=1)
+                  vboot=np.divide(np.nansum(x,axis=1),k,out=np.full(len(k),np.nan),where=k>0)
+                  lo,hi=np.nanquantile(vboot,[.025,.975])
+              stats.append({'metric':metric,'scenario':scenario,'months':n,'mean':mean,'lower95':lo,'upper95':hi})
+              for yr in sorted(pd.DatetimeIndex(s.index).year.unique()):
+                  a=s[pd.DatetimeIndex(s.index).year!=yr]
+                  loo.append({'metric':metric,'scenario':scenario,'excluded_year':int(yr),'mean':a.mean(),'months':int(a.count())})
+          for y,x in b[b.horizon.eq(60)].groupby('scenario'):
+              x=x.set_index('month')
+              for k in columns:
+                  addstats(k,x[k].where(x.support),y)
+          for (small,y),x in md.groupby(['small','scenario']):
+              addstats('within_bin_small' if small else 'within_bin_other',x.set_index('month').profit_diff,y)
+          boot=pd.DataFrame(stats);report('BOOTSTRAP',boot,100)
+          report('leave_one_year_out',pd.DataFrame(loo),6)
+          report('YEAR_60',b[b.horizon.eq(60)&b.support].assign(year=lambda x:x.month.dt.year).groupby(['year','scenario'])[columns[:5]].mean().reset_index(),60)
+          a[['canonical','formation_date','horizon','effective_code','pctl','small','period','published','fiscal_end','profit_dedt','quality','entry_date','exit_date','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit','ret_proxy']].to_parquet(O/'quality_labels.parquet',index=False)
+          primary=boot[(boot.metric=='interaction')&(boot.scenario=='zero')].iloc[0]
+          def finite_or_none(x):return float(x) if np.isfinite(x) else None
+          eligible=bool(coverage.coverage.min()>=.70 and primary.months>=60)
+          stress=boot[(boot.metric=='interaction')&(boot.scenario=='stress')].iloc[0]
+          small=boot[(boot.metric=='small_profit_diff')&(boot.scenario=='zero')].iloc[0]
+          status={'status':'SC03A_DESCRIPTIVE_COMPLETE' if eligible else 'INSUFFICIENT_SUPPORT',
+          'primary_interaction':finite_or_none(primary['mean']),'primary_interval':[finite_or_none(primary.lower95),finite_or_none(primary.upper95)],
+          'primary_months':int(primary.months),'small_profit_diff':finite_or_none(small['mean']),
+          'stress_interaction':finite_or_none(stress['mean']),'finance_coverage_min':float(coverage.coverage.min()),
+          'finance_vintage_certified':False,'alpha_validated':False,'account_backtests':0,
+          'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Profit sign is one financial indicator only. No original five-field screen, causal inference or actual settlement. No automatic promotion.'}
+          emit('STATUS',status)
+          (O/'verdict.md').write_text('# SC03A\n\n'+json.dumps(status,indent=2,ensure_ascii=False)+'\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc03a-profitability
+          path: out/
+          retention-days: 30
