@@ -1,0 +1,299 @@
+name: SC20K SC-02B supply and peer diffusion
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc02b-supply-diffusion.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify isolated inputs and restore pinned industry database
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          for p in prior clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/input_${p}_verification.txt"; done
+          test -s prior/position_labels.parquet
+          test -s clean/clean_candidate_v12.parquet
+          test -s cap/cap_reconciled_candidate.parquet
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow scipy
+          python -m pip freeze > out/environment.txt
+      - name: Historical input preflight and conditional P1 exploratory regressions
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          from scipy import sparse
+          from scipy.sparse.linalg import lsqr
+          O=Path('out');c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=40):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          def query(tag,sql,n=40):
+              d=c.execute(sql).df();report(tag,d,n);return d
+          protocol={'stage':'SC02B P1','source':'SC-ALPHA V1.0 lines 27-29,34-36','cutoff':'2026-09-24','target':'original SC01 G bottom 20% by total capitalization; 20-30% negative control','Q':'1 - circulating market cap / total market cap; not free float, no missing-value inference','L':'share of fixed current-G industry peers, excluding self, whose mean daily share of full mainboard turnover amount over t-19..t exceeds t-79..t-20; suspensions observed as zero, missing observations not filled','peer_support':'at least 10 complete peers and >=80% of fixed peer set','industry':'latest snapshot with snap_date strictly before formation date; timestamp semantics remain unverified, candidate diagnostics only; no current-industry backfill','placebo':'all other-industry G peers in same integer 1-percentage-point total-cap rank bin; same minimum peer requirements; real and placebo compared on common rows','regression':'monthly OLS, industry and 1pp total cap rank FE, standardized Q,L and Q*L; omit numerically absorbed main term only; monthly >=100, overall valid >=70%, >=60 identifiable months','outcomes':'original 60-session adjusted quote proxy; missing zero primary; observed, exit-loss stress, entry-upper-limit cash, tails >=10%, <=-10%; conditional diagnostic, not executable alpha','bootstrap':'12 calendar-month moving blocks, 10000, seed 20261214, family3 quantiles .008333/.991667; keep empty months','formal_gate':'BLOCKED_NOT_CERTIFIED'}
+          emit('manifest',protocol)
+          query('INDUSTRY_SCHEMA',"DESCRIBE industry")
+          query('INDUSTRY_SNAPSHOT_COVERAGE',"""SELECT year(snap_date) yr,count(*) AS n,count(DISTINCT snap_date) dates,count(DISTINCT security_id) stocks,
+          count(*) FILTER(WHERE industry IS NULL OR trim(industry)='') missing,min(snap_date) first_snap,max(snap_date) last_snap
+          FROM industry WHERE snap_date<=DATE '2026-09-24' GROUP BY 1 ORDER BY 1""")
+          c.execute("""CREATE TEMP VIEW ids AS SELECT security_id,baostock_code code,list_date,delist_date,
+          CASE baostock_code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE baostock_code END canonical
+          FROM security_master WHERE list_date<=DATE '2026-09-24' AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""")
+          c.execute("""CREATE TEMP TABLE snapshots0 AS SELECT DISTINCT i.snap_date,i.security_id,m.canonical,m.code,trim(i.industry) industry
+          FROM industry i JOIN ids m USING(security_id) WHERE i.snap_date<=DATE '2026-09-24'
+          AND m.code=CASE WHEN m.canonical='sz.001872' AND i.snap_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN m.canonical='sz.001914' AND i.snap_date<DATE '2019-12-16' THEN 'sz.000043' ELSE m.canonical END
+          AND i.industry IS NOT NULL AND trim(i.industry)<>''""")
+          c.execute("""CREATE TEMP TABLE snapshots AS SELECT canonical,snap_date,
+          CASE WHEN count(DISTINCT industry)=1 THEN min(industry) END industry
+          FROM snapshots0 GROUP BY 1,2""")
+          query('INDUSTRY_CONFLICTS',"""SELECT canonical,snap_date,count(DISTINCT industry) variants
+          FROM snapshots0 GROUP BY 1,2 HAVING count(DISTINCT industry)>1 ORDER BY 2,1""",20)
+          query('INDUSTRY_HISTORY',"""WITH a AS (SELECT *,lag(industry) OVER(PARTITION BY canonical ORDER BY snap_date) previous FROM snapshots)
+          SELECT count(*) snapshot_keys,count(DISTINCT canonical) stocks,count(DISTINCT snap_date) dates,
+          count(*) FILTER(WHERE industry IS NULL) conflicting_keys,
+          count(*) FILTER(WHERE previous IS NOT NULL AND industry IS NOT NULL AND previous<>industry) changes
+          FROM a""")
+          c.execute("CREATE TEMP VIEW labels AS SELECT * FROM read_parquet('prior/position_labels.parquet')")
+          assert c.execute("SELECT count(*) FROM labels WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT pool,factor,formation_date,canonical,horizon FROM labels GROUP BY 1,2,3,4,5 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE g AS SELECT t.canonical,t.formation_date,t.pctl,t.cap_value M,f.cap_value F,
+          t.entry_date,t.exit_date,t.entry_known,t.exit_known,t.entry_at_upper_limit,t.exit_at_lower_limit,t.ret_proxy,
+          CAST(ceil(t.pctl*100-1e-10) AS INTEGER) size_bin
+          FROM labels t LEFT JOIN labels f ON t.canonical=f.canonical AND t.formation_date=f.formation_date AND t.horizon=f.horizon
+          AND f.pool='BASIC_TRADABLE' AND f.factor='CIRC'
+          WHERE t.pool='BASIC_TRADABLE' AND t.factor='TOTAL' AND t.horizon=60""")
+          assert c.execute("SELECT count(*) FROM g").fetchone()[0]==278915
+          assert c.execute("SELECT count(*) FROM g WHERE pctl<=.10").fetchone()[0]==27842
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,formation_date FROM g GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE gi AS SELECT g.*,s.snap_date,s.industry,
+          CASE WHEN g.M>0 AND isfinite(g.M) AND g.F>0 AND isfinite(g.F) AND g.F<=g.M THEN 1-g.F/g.M END Q
+          FROM g ASOF LEFT JOIN snapshots s ON g.canonical=s.canonical AND g.formation_date>s.snap_date""")
+          assert c.execute("SELECT count(*) FROM gi WHERE snap_date>=formation_date").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM gi").fetchone()[0]==278915
+          query('INDUSTRY_JOIN',"""SELECT year(formation_date) yr,count(*) G,
+          count(*) FILTER(WHERE industry IS NOT NULL) industry_known,
+          count(*) FILTER(WHERE Q IS NOT NULL) supply_known,
+          median(date_diff('day',snap_date,formation_date)) lag_median,
+          max(date_diff('day',snap_date,formation_date)) lag_max
+          FROM gi GROUP BY 1 ORDER BY 1""")
+          c.execute("""CREATE TEMP VIEW raw AS WITH a AS(
+          SELECT code,trade_date,k,amount,tradestatus,strict_ok,raw_close,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24')
+          SELECT *,CASE WHEN tradestatus=0 THEN 0.0 WHEN tradestatus=1 AND amount>=0 AND isfinite(amount) THEN amount END traded_amount
+          FROM a WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""")
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE calendar AS SELECT calendar_date trade_date FROM trade_calendar
+          WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24'""")
+          c.execute("""CREATE TEMP TABLE expected AS SELECT cal.trade_date,count(DISTINCT ids.canonical) expected_codes
+          FROM calendar cal JOIN ids ON cal.trade_date>=ids.list_date AND (ids.delist_date IS NULL OR cal.trade_date<=ids.delist_date)
+          AND ids.code=CASE WHEN ids.canonical='sz.001872' AND cal.trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN ids.canonical='sz.001914' AND cal.trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE ids.canonical END GROUP BY 1""")
+          c.execute("""CREATE TEMP TABLE market AS SELECT cal.trade_date,e.expected_codes,count(r.canonical) observed_codes,
+          count(r.traded_amount) valid_amount_codes,sum(r.traded_amount) market_amount,
+          count(r.canonical) FILTER(WHERE r.traded_amount IS NULL) invalid_amount
+          FROM calendar cal LEFT JOIN expected e USING(trade_date) LEFT JOIN raw r USING(trade_date)
+          GROUP BY 1,2""")
+          query('MARKET_AMOUNT_COVERAGE',"""SELECT year(trade_date) yr,count(*) sessions,
+          count(*) FILTER(WHERE expected_codes=observed_codes AND observed_codes=valid_amount_codes AND market_amount>0) exact_days,
+          min(observed_codes::DOUBLE/nullif(expected_codes,0)) min_observed_ratio,
+          median(observed_codes::DOUBLE/nullif(expected_codes,0)) median_observed_ratio,
+          sum(invalid_amount) invalid_amount_rows
+          FROM market GROUP BY 1 ORDER BY 1""")
+          # No absent security-day is imputed as suspension. Observed-market proxy
+          # separately retains coverage; it is not automatically full-market volume.
+          c.execute("""CREATE TEMP TABLE activity AS WITH a AS(
+          SELECT r.canonical,r.trade_date,r.k,
+          CASE WHEN m.market_amount>0 AND isfinite(m.market_amount) AND r.traded_amount IS NOT NULL
+          THEN r.traded_amount/m.market_amount END share,
+          (m.expected_codes=m.observed_codes AND m.observed_codes=m.valid_amount_codes AND m.market_amount>0) exact_market
+          FROM raw r JOIN market m USING(trade_date)),
+          b AS(SELECT *,avg(share) OVER recent recent_share,avg(share) OVER earlier earlier_share,
+          count(share) OVER recent recent_n,count(share) OVER earlier earlier_n,
+          count(*) FILTER(WHERE exact_market) OVER fullwindow exact_market_n
+          FROM a WINDOW recent AS(PARTITION BY canonical ORDER BY k RANGE BETWEEN 19 PRECEDING AND CURRENT ROW),
+          earlier AS(PARTITION BY canonical ORDER BY k RANGE BETWEEN 79 PRECEDING AND 20 PRECEDING),
+          fullwindow AS(PARTITION BY canonical ORDER BY k RANGE BETWEEN 79 PRECEDING AND CURRENT ROW))
+          SELECT canonical,trade_date,recent_share,earlier_share,recent_n,earlier_n,exact_market_n,
+          CASE WHEN recent_n=20 AND earlier_n=60 THEN CAST(recent_share>earlier_share AS INTEGER) END rising
+          FROM b WHERE trade_date IN (SELECT DISTINCT formation_date FROM gi)""")
+          c.execute("""CREATE TEMP TABLE peers AS SELECT gi.*,a.rising,a.recent_share,a.earlier_share,a.exact_market_n
+          FROM gi LEFT JOIN activity a ON gi.canonical=a.canonical AND gi.formation_date=a.trade_date""")
+          assert c.execute("SELECT count(*) FROM peers").fetchone()[0]==278915
+          # Group counts include incomplete peers; leave-one-out subtracts self from both denominator and numerator.
+          c.execute("""CREATE TEMP TABLE peer_features AS WITH a AS(
+          SELECT *,count(*) OVER wi-1 peer_total,
+          count(rising) OVER wi-CAST(rising IS NOT NULL AS INTEGER) peer_valid,
+          coalesce(sum(rising) OVER wi,0)-coalesce(rising,0) peer_rising,
+          count(*) OVER ws-count(*) OVER wsi other_total,
+          count(rising) OVER ws-count(rising) OVER wsi other_valid,
+          coalesce(sum(rising) OVER ws,0)-coalesce(sum(rising) OVER wsi,0) other_rising
+          FROM peers WHERE industry IS NOT NULL
+          WINDOW wi AS(PARTITION BY formation_date,industry),
+          ws AS(PARTITION BY formation_date,size_bin),wsi AS(PARTITION BY formation_date,size_bin,industry))
+          SELECT *,
+          CASE WHEN peer_total>0 AND peer_valid>=10 AND peer_valid>=.8*peer_total THEN peer_rising::DOUBLE/peer_valid END L,
+          CASE WHEN other_total>0 AND other_valid>=10 AND other_valid>=.8*other_total THEN other_rising::DOUBLE/other_valid END L_placebo
+          FROM a""")
+          c.execute("""CREATE TEMP TABLE panel AS SELECT p.*,f.peer_total,f.peer_valid,f.peer_rising,f.other_total,f.other_valid,f.other_rising,f.L,f.L_placebo
+          FROM peers p LEFT JOIN peer_features f USING(canonical,formation_date) WHERE p.pctl<=.30""")
+          assert c.execute("SELECT count(*) FROM panel WHERE peer_valid>peer_total OR other_valid>other_total OR L<0 OR L>1 OR L_placebo<0 OR L_placebo>1").fetchone()[0]==0
+          # Audit previous exact-calendar 60-session circulating fraction, not a selling-pressure feature.
+          c.execute("""CREATE TEMP VIEW histcap AS SELECT
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical,
+          trade_date,CASE WHEN q_ok AND NOT disagreement_10bp AND qlib_total_mv_reported>0 AND qlib_circ_mv_reported>0
+          AND qlib_circ_mv_reported<=qlib_total_mv_reported THEN qlib_circ_mv_reported/qlib_total_mv_reported END fraction
+          FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE code=CASE WHEN code IN ('sz.001872','sz.000022') THEN CASE WHEN trade_date<DATE '2018-12-26' THEN 'sz.000022' ELSE 'sz.001872' END
+          WHEN code IN ('sz.001914','sz.000043') THEN CASE WHEN trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE 'sz.001914' END ELSE code END""")
+          c.execute("""CREATE TEMP VIEW dates_k AS SELECT trade_date,row_number() OVER(ORDER BY trade_date) seq FROM calendar""")
+          d=c.execute("""SELECT p.*,h.fraction previous_fraction,
+          (1-p.Q)-h.fraction AS fraction_change60
+          FROM panel p JOIN dates_k t ON p.formation_date=t.trade_date LEFT JOIN dates_k prev ON prev.seq=t.seq-60
+          LEFT JOIN histcap h ON p.canonical=h.canonical AND prev.trade_date=h.trade_date""").df()
+          assert not d.duplicated(['canonical','formation_date']).any()
+          d.formation_date=pd.to_datetime(d.formation_date)
+          d['band']=np.where(d.pctl<=.20,'BOTTOM20','NEIGHBOR20_30')
+          d['zero']=d.ret_proxy.fillna(0.)
+          d['stress']=d.ret_proxy.fillna(pd.Series(np.where(d.entry_known,-1.,0.),index=d.index))
+          d['entry_cash']=np.where(d.entry_at_upper_limit,0.,d.zero)
+          d['up_tail']=(d.zero>=.10).astype(float);d['down_tail']=(d.zero<=-.10).astype(float)
+          d['valid']=np.isfinite(d.Q)&np.isfinite(d.L)
+          d['placebo_valid']=d.valid&np.isfinite(d.L_placebo)
+          d['exact_market80']=d.exact_market_n.eq(80)
+          report('P1_COVERAGE',d.groupby('band').agg(positions=('canonical','size'),industry_known=('industry','count'),q_known=('Q','count'),l_known=('L','count'),valid=('valid','sum'),placebo_common=('placebo_valid','sum'),market80_exact=('exact_market80','sum'),fraction_change60_known=('fraction_change60','count')).reset_index())
+          report('P1_MONTHLY_SUPPORT',d.groupby(['band','formation_date']).agg(positions=('canonical','size'),valid=('valid','sum'),placebo_common=('placebo_valid','sum'),market80_exact=('exact_market80','sum')).reset_index(),12)
+          d.to_parquet(O/'p1_features_labels.parquet',index=False)
+          # Strictly label market-total completeness and industry timestamp limitations;
+          # only exploratory associations may be produced with observed-market denominator.
+          def standardized(x):
+              v=np.asarray(x,float);s=v.std(ddof=0)
+              return (v-v.mean())/s if np.isfinite(s) and s>1e-12 else None
+          def model(x,outcome,feature):
+              x=x.dropna(subset=['Q',feature,outcome,'industry','size_bin'])
+              if len(x)<100:return None
+              q=standardized(x.Q);l=standardized(x[feature])
+              if q is None or l is None:return None
+              industry=pd.get_dummies(x.industry,dtype=float).to_numpy()
+              size=pd.get_dummies(x.size_bin,dtype=float).to_numpy()
+              fe=np.column_stack([np.ones(len(x)),industry,size])
+              # Project against both fixed effects, tolerate redundant FE columns.
+              A=np.column_stack([q,l,q*l,x[outcome].to_numpy(float)])
+              res=A-fe@np.linalg.lstsq(fe,A,rcond=1e-10)[0]
+              live=[i for i in [0,1] if np.linalg.norm(res[:,i])>1e-9*np.sqrt(len(x))]
+              X=res[:,live+[2]]
+              if np.linalg.norm(res[:,2])<=1e-9*np.sqrt(len(x)) or np.linalg.matrix_rank(X,tol=1e-9)<X.shape[1]:return None
+              beta=np.linalg.lstsq(X,res[:,3],rcond=1e-10)[0][-1]
+              return {'beta':float(beta),'n':len(x),'l_absorbed':int(1 not in live),'q_absorbed':int(0 not in live)}
+          monthly=[];tails=[]
+          for (band,month),x in d.groupby(['band','formation_date']):
+              for spec,sub,feature in [('real',x[x.valid],'L'),('common_real',x[x.placebo_valid],'L'),('placebo',x[x.placebo_valid],'L_placebo')]:
+                  for outcome in ['zero','ret_proxy','stress','entry_cash','up_tail','down_tail']:
+                      z=model(sub,outcome,feature)
+                      if z:monthly.append({'band':band,'month':month,'spec':spec,'outcome':outcome,**z})
+                  if spec=='real' and len(sub)>=100:
+                      q=standardized(sub.Q);l=standardized(sub.L)
+                      if q is not None and l is not None:
+                          score=q*l
+                          med=np.median(score)
+                          tails.append({'band':band,'month':month,'median_return_high_minus_low_interaction':float(sub.loc[score>med,'zero'].median()-sub.loc[score<=med,'zero'].median())})
+          m=pd.DataFrame(monthly,columns=['band','month','spec','outcome','beta','n','l_absorbed','q_absorbed'])
+          report('monthly_coefficients',m,8);report('tail_median_diagnostic',pd.DataFrame(tails),8)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M')
+          N=len(months);L=12;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def boot(x):
+              if x.empty:return None
+              s=x.set_index(pd.DatetimeIndex(x.month).to_period('M')).beta
+              assert s.index.is_unique
+              a=s.reindex(months).to_numpy(float);n=int(np.isfinite(a).sum())
+              if n<60:return {'months':n,'mean':float(np.nanmean(a)) if n else None,'interval':None}
+              samples=a[ix];counts=np.isfinite(samples).sum(axis=1)
+              v=np.divide(np.nansum(samples,axis=1),counts,out=np.full(len(counts),np.nan),where=counts>0)
+              lo,hi=np.nanquantile(v,[.008333,.991667])
+              return {'months':n,'mean':float(np.nanmean(a)),'interval':[float(lo),float(hi)]}
+          results=[];loo=[]
+          for key,x in m.groupby(['band','spec','outcome']):
+              z=boot(x)
+              if z:results.append({'band':key[0],'spec':key[1],'outcome':key[2],**z})
+              for year in sorted(x.month.dt.year.unique()):
+                  y=x[x.month.dt.year!=year]
+                  if len(y):loo.append({'band':key[0],'spec':key[1],'outcome':key[2],'excluded_year':int(year),'mean':float(y.beta.mean()),'months':len(y)})
+          emit('P1_COEFFICIENTS',results);report('leave_one_year_out',pd.DataFrame(loo),8)
+          target=d[d.band=='BOTTOM20']
+          support=float(target.valid.mean())
+          primary=next((z for z in results if z['band']=='BOTTOM20' and z['spec']=='real' and z['outcome']=='zero'),None)
+          # Pooled pressure check: month x industry FE via within transformation,
+          # integer size FE and industry-specific Q slopes via sparse least squares.
+          def pooled(x,outcome):
+              x=x.dropna(subset=['Q','L',outcome,'industry','size_bin']).copy()
+              ok=x.groupby('formation_date').canonical.transform('size')>=100
+              x=x[ok]
+              if x.formation_date.nunique()<60:return None
+              for v in ['Q','L']:
+                  s=x.groupby('formation_date')[v].transform('std')
+                  x[v+'_z']=(x[v]-x.groupby('formation_date')[v].transform('mean'))/s
+              x=x[np.isfinite(x.Q_z)&np.isfinite(x.L_z)].copy()
+              if len(x)==0:return None
+              x['interaction']=x.Q_z*x.L_z
+              # Sparse indicators: group-specific intercepts, common integer size FE, industry x q.
+              group=pd.factorize(list(zip(x.formation_date,x.industry)))[0]
+              industry=pd.factorize(x.industry)[0];size=pd.factorize(x.size_bin)[0]
+              n=len(x);rr=np.arange(n)
+              def indicator(code,values):
+                  return sparse.csr_matrix((values,(rr,code)),shape=(n,int(code.max())+1))
+              X=sparse.hstack([indicator(group,np.ones(n)),indicator(size,np.ones(n)),indicator(industry,x.Q_z.to_numpy()),sparse.csr_matrix(x[['L_z','interaction']].to_numpy())],format='csr')
+              y=x[outcome].to_numpy(float)
+              fit=lsqr(X,y,atol=1e-10,btol=1e-10,iter_lim=3000)
+              return {'beta':float(fit[0][-1]),'n':n,'months':int(x.formation_date.nunique()),'lsqr_stop':int(fit[1]),'iterations':int(fit[2])}
+          pressure={v:pooled(target[target.valid],v) for v in ['zero','stress','entry_cash']}
+          emit('P1_POOLED_PRESSURE',pressure)
+          status={'P1':'EXPLORATORY_DIAGNOSTIC_ONLY' if primary and primary['months']>=60 and support>=.70 else 'INSUFFICIENT_SUPPORT',
+          'support_fraction':support,'primary':primary,'full_market80_exact_fraction':float(target.exact_market80.mean()),
+          'industry_availability_certified':False,'reason':'source declares monthly snapshots but lacks independently verified original publication/version timestamps; observed full-market amount coverage audited, not silently assumed; no causal or alpha promotion',
+          'P0':'INCONCLUSIVE_NOT_PROMOTED','P2':'BLOCKED','alpha_validated':False,'strategy_runs':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24'}
+          emit('STATUS',status)
+          (O/'verdict.md').write_text('# SC02B\n\n'+json.dumps(status,ensure_ascii=False,indent=2)+'\n\nP1 estimates use date-bounded candidate industry snapshots. No cash/share settlement or actual fills certified.\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc02b-supply-diffusion
+          path: out/
+          retention-days: 30
