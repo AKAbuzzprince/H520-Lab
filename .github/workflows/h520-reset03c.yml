@@ -38,17 +38,46 @@ jobs:
           D['SEG5_60']=D.SEG5_60.where(D.common60)
           D['log_age']=np.log1p(D.age.clip(lower=0))
           def fe(a,groups):
+              # Exact Frisch-Waugh elimination of cell dummies, then solve the
+              # stock Schur complement with one reference per connected component.
+              # Handles weakly connected and singleton stock/cell components.
+              from scipy.sparse import coo_matrix,diags
+              from scipy.sparse.csgraph import connected_components
+              from scipy.linalg import cho_factor,cho_solve
               a=np.array(a,dtype=np.float64,copy=True,order='C')
-              counts=[np.bincount(g) for g in groups]
-              for it in range(500):
-                  mx=0.
-                  for g,n in zip(groups,counts):
-                      for j in range(a.shape[1]):
-                          m=np.bincount(g,weights=a[:,j])/n
-                          mx=max(mx,float(np.max(np.abs(m))))
-                          a[:,j]-=m[g]
-                  if mx<1e-9:return a,it+1
-              raise RuntimeError('FE failed to converge')
+              stock,cell=groups
+              ns=np.bincount(stock).astype(float);nc=np.bincount(cell).astype(float)
+              assert (ns>0).all() and (nc>0).all()
+              B=coo_matrix((np.ones(len(stock)),(stock,cell)),shape=(len(ns),len(nc))).tocsr()
+              B.sum_duplicates()
+              Bn=B.multiply(1/np.sqrt(nc)).tocsr()
+              cross=(Bn@Bn.T).tocsr()
+              ncomp,comp=connected_components(cross,directed=False)
+              ref=np.unique(comp,return_index=True)[1]
+              keep=np.ones(len(ns),bool);keep[ref]=False
+              # First residualize cell effects.
+              for j in range(a.shape[1]):
+                  a[:,j]-=(np.bincount(cell,weights=a[:,j])/nc)[cell]
+              rhs=np.column_stack([np.bincount(stock,weights=a[:,j]) for j in range(a.shape[1])])
+              beta=np.zeros((len(ns),a.shape[1]))
+              if keep.any():
+                  schur=(diags(ns)-cross).tocsr()[keep][:,keep].toarray()
+                  schur=(schur+schur.T)*.5
+                  beta[keep]=cho_solve(cho_factor(schur,lower=True,check_finite=True),rhs[keep],check_finite=True)
+              a-=beta[stock]
+              for j in range(a.shape[1]):
+                  a[:,j]-=(np.bincount(cell,weights=a[:,j])/nc)[cell]
+              err=max(float(np.max(np.abs(np.bincount(g,weights=a[:,j])/n))) for g,n in [(stock,ns),(cell,nc)] for j in range(a.shape[1]))
+              assert err<1e-8, f'FE orthogonality residual {err}'
+              return a,{'solver':'Schur-Cholesky','components':int(ncomp),'max_group_mean_residual':err}
+          # Independently compare exact residuals with dense dummy least squares
+          # on a connected and a disconnected panel before touching real data.
+          for st,ce in [(np.array([0,0,1,1,2,2]),np.array([0,1,1,2,0,2])),(np.array([0,0,1,1,2,3]),np.array([0,1,0,1,2,3]))]:
+              q=np.arange(len(st)*3,dtype=float).reshape(-1,3)**1.3
+              X=np.column_stack([np.eye(st.max()+1)[st],np.eye(ce.max()+1)[ce]])
+              expected=q-X@np.linalg.lstsq(X,q,rcond=None)[0]
+              got,qa=fe(q,[st,ce]);assert np.allclose(got,expected,atol=1e-10,rtol=1e-10)
+          emit('RESET03C_SOLVER_QA',{'dense_dummy_parity':2,'tolerance':1e-8})
           def fit(d,ep,kind,features):
               a=d[d.control&d.industry.notna()&d[ep].notna()&np.isfinite(d[features].to_numpy(float)).all(axis=1)].copy()
               x=a[features].to_numpy(dtype=float,copy=True);sd=x.std(axis=0);assert (sd>0).all();x=(x-x.mean(axis=0))/sd
@@ -67,7 +96,7 @@ jobs:
               V=(ns/(ns-1))*np.sum(np.bincount(stock,weights=q)**2)+(nd/(nd-1))*np.sum(np.bincount(date,weights=q)**2)-np.sum(q*q)
               V*= (n-1)/(n-p)
               se=float(np.sqrt(V)) if V>0 else None
-              row={'endpoint':ep,'model':kind,'rows':n,'stocks':ns,'dates':nd,'effect':float(beta[0]),'se_cluster':se,'ci95':[(float(beta[0])-1.96*se),(float(beta[0])+1.96*se)] if se else None,'p':float(2*norm.sf(abs(beta[0]/se))) if se else None,'iterations':it,'within_T_sd':float(X[:,0].std()),'treated':int(a['T'].sum())}
+              row={'endpoint':ep,'model':kind,'rows':n,'stocks':ns,'dates':nd,'effect':float(beta[0]),'se_cluster':se,'ci95':[(float(beta[0])-1.96*se),(float(beta[0])+1.96*se)] if se else None,'p':float(2*norm.sf(abs(beta[0]/se))) if se else None,'solver_qa':it,'within_T_sd':float(X[:,0].std()),'treated':int(a['T'].sum())}
               return row
           emit('RESET03C_PROTOCOL',{'source':'RESET03A frozen artifacts; no new market data','estimand':'row-weighted stock/date and stock/date-industry FE, different from date-equal matching; two-way stock/date clustered CR1 approximate; no bootstrap of FE, no causal claim','designs':'BODY state7 vs state3; PERSIST vs FIRST; REENTRY vs INTERRUPTED in observed risk set; age control for latter two; same four endpoints, Holm within each FE sensitivity family; unknown phases excluded only for state contrasts','limits':'missing endpoints not imputed, no nearest neighbor reoptimization, reused development, float cap proxy and historical industry timestamp caveat'})
           results=[]
