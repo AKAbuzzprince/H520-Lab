@@ -1,0 +1,244 @@
+name: SC20K SC-01 exploratory size cohorts with data preflight
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc01-size-diagnostic.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify pinned inputs
+        run: |
+          set -euo pipefail
+          (cd cap && sha256sum -c SHA256SUMS.txt)
+          (cd clean && sha256sum -c SHA256SUMS.txt)
+          test -s cap/cap_reconciled_candidate.parquet
+          test -s clean/clean_candidate_v12.parquet
+          mkdir -p input sc01
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 3 --max-time 900 -o input/cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          echo '50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757  input/cn_data.zip' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > sc01/environment.txt
+      - name: Audit identity and adjusted price; conditionally run exploratory size diagnostics
+        run: |
+          set -euo pipefail
+          cat > sc01/research.py <<'PY'
+          import json,zipfile,hashlib
+          import numpy as np,pandas as pd,duckdb,pyarrow as pa,pyarrow.parquet as pq
+          from pathlib import Path
+          O=Path('sc01');cut=pd.Timestamp('2026-09-24');start=pd.Timestamp('2017-01-01')
+          c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2))
+              print(tag,json.dumps(obj,ensure_ascii=False),flush=True)
+          def report(tag,sql,limit=30):
+              d=c.execute(sql).df();d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,json.dumps({'rows':len(d),'records':json.loads(d.head(limit).to_json(orient='records',date_format='iso'))},ensure_ascii=False),flush=True)
+              return d
+          protocol={'stage':'SC01_EXPLORATORY_ONLY','cutoff':'2026-09-24','formation':'last actual exchange session of each complete calendar month, 2017 onward; no data after cutoff','entry_exit':'next session close to H sessions later close, adjusted quote proxy, not actual fills or certified total return','horizons':[20,60,120,250],'size_groups':[.05,.10,.20,.30,.50,1.0],'primary':'total capitalization, basic tradability pool, bottom 10% minus full same-pool equal-weight, 60 trading sessions','secondary':'circulating capitalization, six bins, other horizons and unrestricted pool; no parameter selection or formal significance claims','pools':{'ALL_SEASONED':'raw valid active, listed >=250 exchange sessions','BASIC_TRADABLE':'same plus current non-ST, trailing 20-session mean turnover amount >=20m RMB, 20 calendar observations, valid daily limits and formation close inside limits'},'rank':'ascending capitalization, canonical code breaks ties; ranks fixed at formation, no future availability filter','missing_outcomes':'retain every formed position; observed price proxy, zero-return missing scenario and entry-observed/exit-missing -100% stress scenario; neither scenario is actual settlement or a statistical bound','weighting':'equal-weight within formation cohort; equal-weight across months','primary_inference':'descriptive moving-block bootstrap, 12-month blocks, 10000 samples, seed 20261214; no promotion','alias_rules':[{'old':'sz.000022','new':'sz.001872','effective':'2018-12-26','source':'https://static.cninfo.com.cn/finalpage/2018-12-26/1205690369.PDF'},{'old':'sz.000043','new':'sz.001914','effective':'2019-12-16','source':'https://www.szse.cn/disclosure/notice/general/t20191211_572534.html'}],'exploratory_preflight':{'all_1031_active_alias_caps_recovered':True,'active_total_cap_coverage_min':.999,'adjusted_link_comparison_coverage_min':.99,'adjusted_link_p99_abs_diff_max':.005,'adjusted_link_abs_diff_gt_50bp_share_max':.005},'formal_gate':'unchanged BLOCKED_NOT_CERTIFIED; source independence, full corporate action cash/share ledger, actual delisting settlement, PIT full statements remain unresolved. No account backtest, no trading recommendation.'}
+          emit('PROTOCOL',protocol)
+          c.execute("CREATE TEMP VIEW cl AS SELECT * FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date<=DATE '2026-09-24'")
+          c.execute("CREATE TEMP VIEW cp AS SELECT * FROM read_parquet('cap/cap_reconciled_candidate.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'")
+          c.execute("""CREATE TEMP TABLE calendar AS SELECT calendar_date trade_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2010-01-04' AND DATE '2026-09-24'""")
+          assert c.execute("SELECT count(*) FROM cl JOIN calendar USING(trade_date) WHERE cl.k<>calendar.k").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM cl GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP VIEW ids AS SELECT security_id,baostock_code AS source_code,CASE baostock_code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE baostock_code END canonical,list_date,delist_date FROM security_master WHERE list_date<=DATE '2026-09-24' AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""")
+          c.execute("""CREATE TEMP TABLE raw0 AS SELECT cl.*,ids.canonical,ids.list_date,ids.delist_date,
+          CASE WHEN ids.canonical='sz.001872' AND cl.trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN ids.canonical='sz.001914' AND cl.trade_date<DATE '2019-12-16' THEN 'sz.000043'
+          ELSE ids.canonical END expected_code
+          FROM cl JOIN ids USING(security_id) WHERE cl.trade_date>=DATE '2016-01-01'""")
+          dup=report('CANONICAL_DUPLICATES',"""SELECT canonical,trade_date,count(*) AS n,count(*) FILTER(WHERE tradestatus=1) active,
+          max(raw_close) FILTER(WHERE tradestatus=1)-min(raw_close) FILTER(WHERE tradestatus=1) active_price_range
+          FROM raw0 GROUP BY 1,2 HAVING count(*)>1 ORDER BY 1,2""")
+          if len(dup):
+              assert not (dup.active_price_range.fillna(0)>.011).any(),'conflicting active alias prices'
+          c.execute("""CREATE TEMP TABLE raw AS SELECT * FROM raw0 QUALIFY row_number() OVER(PARTITION BY canonical,trade_date ORDER BY (tradestatus=1) DESC,(code=expected_code) DESC,code)=1""")
+          c.execute("""CREATE TEMP TABLE listing AS SELECT canonical,min(list_date) list_date FROM ids GROUP BY 1""")
+          # Use actual archive layout; read only development feature values.
+          z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
+          cal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
+          first=int(cal.searchsorted(start,side='left'));last=int(cal.searchsorted(cut,side='right'))
+          assert cal.is_unique and cal.is_monotonic_increasing and cal[last-1]==cut
+          bcal=pd.DatetimeIndex(c.execute("SELECT trade_date FROM calendar WHERE trade_date>=DATE '2017-01-01' ORDER BY k").fetchnumpy()['trade_date'])
+          assert cal[first:last].equals(bcal)
+          fields=['close','factor','total_mv','circ_mv','up_limit','down_limit']
+          schema=pa.schema([('canonical',pa.string()),('trade_date',pa.date32())]+[('q_'+f,pa.float64()) for f in fields])
+          w=pq.ParquetWriter(O/'qlib_selected_dev.parquet',schema,compression='zstd')
+          failures=[]
+          codes=c.execute("SELECT DISTINCT canonical FROM raw WHERE trade_date>=DATE '2017-01-01' ORDER BY 1").fetchnumpy()['canonical'].tolist()
+          for code in codes:
+              ticker=code.split('.')[1]+'.'+code.split('.')[0].upper()
+              vals={}
+              for field in fields:
+                  name=f'cn_data/features/{ticker}/{field}.day.bin'
+                  dest=np.full(last-first,np.nan,dtype='float64')
+                  if name not in names:
+                      failures.append((code,field,'NO_FILE'));vals[field]=dest;continue
+                  try:
+                      n=z.getinfo(name).file_size;assert n>=4 and n%4==0
+                      with z.open(name) as f:
+                          offset=float(np.frombuffer(f.read(4),dtype='<f4')[0])
+                          assert np.isfinite(offset) and offset>=0 and offset==int(offset)
+                          offset=int(offset);length=n//4-1;assert offset+length<=len(cal)
+                          lo=max(first,offset);hi=min(last,offset+length)
+                          if hi>lo:
+                              f.seek(4+4*(lo-offset));buf=f.read(4*(hi-lo));assert len(buf)==4*(hi-lo)
+                              dest[lo-first:hi-first]=np.frombuffer(buf,dtype='<f4')
+                  except Exception as e:
+                      failures.append((code,field,str(e)[:200]))
+                  vals[field]=dest
+              keep=np.logical_or.reduce([np.isfinite(vals[f]) for f in fields])
+              if keep.any():
+                  data={'canonical':[code]*int(keep.sum()),'trade_date':cal[first:last][keep].date}
+                  data.update({'q_'+f:vals[f][keep] for f in fields})
+                  w.write_table(pa.Table.from_pydict(data,schema=schema))
+          w.close()
+          pd.DataFrame(failures,columns=['canonical','field','reason']).to_csv(O/'decode_failures.csv',index=False)
+          c.execute("CREATE TEMP VIEW q AS SELECT * FROM read_parquet('sc01/qlib_selected_dev.parquet')")
+          assert c.execute("SELECT count(*) FROM q WHERE trade_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM q GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          # Listing age uses earliest documented listing of same security, calendar only.
+          c.execute("""CREATE TEMP TABLE list_k AS SELECT l.canonical,l.list_date,min(cal.k) list_k FROM listing l LEFT JOIN calendar cal ON cal.trade_date>=l.list_date GROUP BY 1,2""")
+          c.execute("""CREATE TEMP TABLE base AS WITH a AS(
+          SELECT r.canonical,r.code,r.trade_date,r.k,r.raw_close,r.tradestatus,r.isST,r.strict_ok,r.provisional_link,r.linked_return,r.link_reason,r.amount,r.delist_date,
+          lk.list_k,avg(CASE WHEN r.tradestatus=1 AND isfinite(r.amount) AND r.amount>0 THEN r.amount ELSE 0 END) OVER w adv20,
+          count(*) OVER w days20,q.* EXCLUDE(canonical,trade_date),
+          cp.h_ok,cp.hf_total_mv_reported,cp.hf_circ_mv_reported,cp.disagreement_10bp
+          FROM raw r LEFT JOIN q USING(canonical,trade_date) LEFT JOIN cp ON r.code=cp.code AND r.trade_date=cp.trade_date
+          LEFT JOIN list_k lk USING(canonical)
+          WINDOW w AS(PARTITION BY r.canonical ORDER BY r.k RANGE BETWEEN 19 PRECEDING AND CURRENT ROW)),
+          b AS (SELECT *,coalesce(strict_ok AND q_close>0 AND isfinite(q_close) AND abs(q_close-raw_close)<=.011,false) q_raw_match,
+          coalesce(q_total_mv>0 AND isfinite(q_total_mv),false) q_total_valid,
+          coalesce(q_circ_mv>0 AND isfinite(q_circ_mv) AND q_circ_mv<=q_total_mv*1.0001,false) q_circ_valid
+          FROM a)
+          SELECT *,
+          CASE WHEN q_raw_match AND q_factor>0 AND isfinite(q_factor) THEN q_close*q_factor END adjusted_proxy,
+          CASE WHEN coalesce(disagreement_10bp,false) THEN NULL WHEN q_raw_match AND q_total_valid THEN q_total_mv WHEN coalesce(h_ok,false) THEN hf_total_mv_reported END cap_total,
+          CASE WHEN q_raw_match AND q_total_valid AND q_circ_valid AND NOT coalesce(h_ok AND hf_circ_mv_reported>0 AND abs(q_circ_mv/hf_circ_mv_reported-1)>.001,false) THEN q_circ_mv
+          WHEN NOT q_total_valid AND coalesce(h_ok,false) AND hf_circ_mv_reported>0 AND hf_circ_mv_reported<=hf_total_mv_reported*1.0001 THEN hf_circ_mv_reported END cap_circ
+          FROM b WHERE trade_date>=DATE '2017-01-01'""")
+          alias=report('ALIAS_RECOVERY',"""SELECT code,canonical,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND cap_total IS NOT NULL) recovered,
+          count(*) FILTER(WHERE tradestatus=1 AND q_raw_match) raw_matched FROM base WHERE code IN ('sz.000022','sz.000043') GROUP BY 1,2 ORDER BY 1""")
+          coverage=report('PREFLIGHT_CAP',"""SELECT count(*) FILTER(WHERE tradestatus=1) active,
+          count(*) FILTER(WHERE tradestatus=1 AND cap_total IS NOT NULL) cap_total,
+          count(*) FILTER(WHERE tradestatus=1 AND cap_circ IS NOT NULL) cap_circ,
+          count(*) FILTER(WHERE tradestatus=1 AND adjusted_proxy IS NOT NULL) adj_proxy
+          FROM base""").iloc[0]
+          report('CAP_REMAINING',"""SELECT code,canonical,count(*) n FROM base WHERE tradestatus=1 AND cap_total IS NULL GROUP BY 1,2 ORDER BY 1""")
+          diag=report('PREFLIGHT_RETURNS',"""WITH a AS(SELECT *,lag(adjusted_proxy) OVER w prev_adj,lag(k) OVER w pk,lag(code) OVER w pc FROM base WINDOW w AS(PARTITION BY canonical ORDER BY k)),
+          b AS(SELECT *,CASE WHEN adjusted_proxy>0 AND prev_adj>0 AND k=pk+1 AND code=pc THEN adjusted_proxy/prev_adj-1 END qret FROM a)
+          SELECT count(*) FILTER(WHERE provisional_link AND k=pk+1 AND code=pc) links,
+          count(*) FILTER(WHERE provisional_link AND qret IS NOT NULL AND linked_return IS NOT NULL) compared,
+          quantile_cont(abs(qret-linked_return),.99) FILTER(WHERE provisional_link AND qret IS NOT NULL) p99_diff,
+          count(*) FILTER(WHERE provisional_link AND qret IS NOT NULL AND abs(qret-linked_return)>.005) diff_50bp,
+          count(*) FILTER(WHERE provisional_link AND qret IS NOT NULL AND abs(qret-linked_return)>.02) diff_200bp
+          FROM b""").iloc[0]
+          gate={'alias_active':int(alias.active.sum()),'alias_recovered':int(alias.recovered.sum()),'active_cap_ratio':float(coverage.cap_total/coverage.active),'link_compare_ratio':float(diag.compared/diag.links),'link_p99_diff':float(diag.p99_diff) if pd.notna(diag.p99_diff) else None,'link_diff50_share':float(diag.diff_50bp/max(1,diag.compared))}
+          gate['passed']=bool(gate['alias_active']==1031 and gate['alias_recovered']==1031 and gate['active_cap_ratio']>=.999 and gate['link_compare_ratio']>=.99 and gate['link_p99_diff'] is not None and gate['link_p99_diff']<=.005 and gate['link_diff50_share']<=.005)
+          emit('EXPLORATORY_GATE',gate)
+          if not gate['passed']:
+              emit('RESULT_STATUS',{'status':'EXPLORATORY_GATE_BLOCKED','formal_gate':'BLOCKED_NOT_CERTIFIED','alpha_tests':0,'strategy_runs':0})
+              raise SystemExit(0)
+          # Full exchange month-end calendar, not truncation-induced month-end.
+          month_ends=pd.Series(cal,index=cal).groupby(cal.to_period('M')).max()
+          forms=pd.DataFrame({'formation_date':month_ends[(month_ends>=start)&(month_ends<=cut)].to_numpy()})
+          c.register('forms_df',forms)
+          c.execute("""CREATE TEMP TABLE formations AS SELECT cal.trade_date,cal.k FROM calendar cal JOIN forms_df f ON cal.trade_date=CAST(f.formation_date AS DATE)""")
+          c.execute("""CREATE TEMP TABLE pool AS SELECT b.*,f.k formation_k
+          FROM base b JOIN formations f USING(trade_date) WHERE b.tradestatus=1 AND b.strict_ok AND b.k-b.list_k>=250""")
+          c.execute("""CREATE TEMP TABLE u AS SELECT 'ALL_SEASONED' pool,p.* FROM pool p UNION ALL
+          SELECT 'BASIC_TRADABLE' pool,p.* FROM pool p WHERE p.isST=0 AND p.days20=20 AND p.adv20>=20000000 AND p.q_up_limit>0 AND p.q_down_limit>0
+          AND isfinite(p.q_up_limit) AND isfinite(p.q_down_limit) AND p.raw_close<p.q_up_limit-.005 AND p.raw_close>p.q_down_limit+.005""")
+          report('FORMATION_SUPPORT',"""SELECT pool,count(distinct trade_date) formations,count(*) stock_formations,
+          count(*) FILTER(WHERE cap_total IS NULL) total_missing,count(*) FILTER(WHERE cap_circ IS NULL) circ_missing
+          FROM u GROUP BY 1 ORDER BY 1""")
+          c.execute("""CREATE TEMP TABLE ranked AS WITH p AS(
+          SELECT pool,canonical,trade_date formation_date,formation_k,'TOTAL' AS factor,cap_total AS cap_value FROM u WHERE cap_total>0
+          UNION ALL SELECT pool,canonical,trade_date,formation_k,'CIRC',cap_circ FROM u WHERE cap_circ>0),
+          r AS(SELECT *,row_number() OVER w::DOUBLE / count(*) OVER(PARTITION BY pool,formation_date,factor) pctl FROM p WINDOW w AS(PARTITION BY pool,formation_date,factor ORDER BY cap_value,canonical))
+          SELECT *,CASE WHEN pctl<=.05 THEN '01_0_5' WHEN pctl<=.10 THEN '02_5_10' WHEN pctl<=.20 THEN '03_10_20' WHEN pctl<=.30 THEN '04_20_30' WHEN pctl<=.50 THEN '05_30_50' ELSE '06_50_100' END size_bin
+          FROM r""".replace("row_number() OVER w::DOUBLE","CAST(row_number() OVER w AS DOUBLE)"))
+          # Explicit calendar indices, never shift by stock's observed trading rows.
+          c.execute("""CREATE TEMP TABLE labels AS WITH a AS(
+          SELECT r.*,h.horizon,ce.trade_date entry_date,cx.trade_date exit_date,
+          e.adjusted_proxy entry_proxy,x.adjusted_proxy exit_proxy,
+          coalesce(e.tradestatus=1 AND e.adjusted_proxy>0 AND isfinite(e.adjusted_proxy),false) entry_known,
+          coalesce(x.tradestatus=1 AND x.adjusted_proxy>0 AND isfinite(x.adjusted_proxy),false) exit_known,
+          coalesce(e.raw_close>=e.q_up_limit-.005,false) entry_at_upper_limit,
+          coalesce(x.raw_close<=x.q_down_limit+.005,false) exit_at_lower_limit
+          FROM ranked r CROSS JOIN (VALUES(20),(60),(120),(250)) h(horizon)
+          JOIN calendar ce ON ce.k=r.formation_k+1 JOIN calendar cx ON cx.k=r.formation_k+1+h.horizon
+          LEFT JOIN base e ON r.canonical=e.canonical AND ce.trade_date=e.trade_date
+          LEFT JOIN base x ON r.canonical=x.canonical AND cx.trade_date=x.trade_date)
+          SELECT *,CASE WHEN entry_known AND exit_known THEN exit_proxy/entry_proxy-1 END ret_proxy
+          FROM a""")
+          assert c.execute("SELECT count(*) FROM labels WHERE exit_date>DATE '2026-09-24' OR entry_date<=formation_date").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM labels WHERE ret_proxy IS NOT NULL AND (NOT isfinite(ret_proxy) OR ret_proxy< -1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE expanded AS SELECT *,size_bin AS grp FROM labels
+          UNION ALL SELECT *,'BOTTOM10' AS grp FROM labels WHERE pctl<=.10
+          UNION ALL SELECT *,'POOL' AS grp FROM labels""")
+          c.execute("""CREATE TEMP TABLE daily AS SELECT pool,factor,horizon,formation_date,grp,count(*) n,
+          count(ret_proxy) known,count(*) FILTER(WHERE NOT entry_known) entry_unknown,count(*) FILTER(WHERE entry_known AND NOT exit_known) exit_unknown,
+          count(*) FILTER(WHERE entry_at_upper_limit) entry_upper,count(*) FILTER(WHERE exit_at_lower_limit) exit_lower,
+          avg(ret_proxy) proxy_known,avg(coalesce(ret_proxy,0)) missing_zero,
+          avg(CASE WHEN ret_proxy IS NOT NULL THEN ret_proxy WHEN entry_known THEN -1.0 ELSE 0.0 END) exit_loss_stress
+          FROM expanded GROUP BY 1,2,3,4,5""")
+          c.execute("""CREATE TEMP TABLE contrast AS SELECT d.*,p.proxy_known pool_known,p.missing_zero pool_zero,p.exit_loss_stress pool_stress,
+          d.proxy_known-p.proxy_known excess_known,d.missing_zero-p.missing_zero excess_zero,d.exit_loss_stress-p.exit_loss_stress excess_stress
+          FROM daily d JOIN daily p USING(pool,factor,horizon,formation_date) WHERE p.grp='POOL'""")
+          report('SIZE_CURVES',"""SELECT pool,factor,horizon,grp,count(*) cohorts,sum(n) positions,sum(known) known_positions,
+          sum(entry_unknown) entry_unknown,sum(exit_unknown) exit_unknown,avg(proxy_known) gross_known,avg(missing_zero) gross_zero,
+          avg(exit_loss_stress) gross_stress,avg(excess_known) excess_known,avg(excess_zero) excess_zero,avg(excess_stress) excess_stress
+          FROM contrast GROUP BY 1,2,3,4 ORDER BY 1,2,3,4""",limit=200)
+          report('REGIME_CURVES',"""SELECT CASE WHEN formation_date<DATE '2024-01-01' THEN '2017_2023' WHEN formation_date<DATE '2024-05-01' THEN '2024_JAN_APR' ELSE '2024_MAY_ONWARD' END regime,
+          pool,factor,horizon,grp,count(*) cohorts,sum(n) positions,sum(known) known_positions,avg(missing_zero) gross_zero,avg(excess_zero) excess_zero,avg(excess_stress) excess_stress
+          FROM contrast WHERE grp IN ('BOTTOM10','POOL') GROUP BY 1,2,3,4,5 ORDER BY 1,2,3,4,5""",limit=100)
+          c.execute("COPY (SELECT * FROM contrast ORDER BY pool,factor,horizon,formation_date,grp) TO 'sc01/monthly_cohorts.csv' (HEADER,DELIMITER ',')")
+          c.execute("COPY (SELECT canonical,pool,factor,formation_date,horizon,entry_date,exit_date,pctl,size_bin,cap_value,entry_known,exit_known,entry_at_upper_limit,exit_at_lower_limit,ret_proxy FROM labels ORDER BY formation_date,pool,factor,canonical,horizon) TO 'sc01/position_labels.parquet' (FORMAT PARQUET,COMPRESSION ZSTD)")
+          primary=c.execute("""SELECT formation_date,excess_known,excess_zero,excess_stress,n,known,entry_unknown,exit_unknown
+          FROM contrast WHERE pool='BASIC_TRADABLE' AND factor='TOTAL' AND horizon=60 AND grp='BOTTOM10' ORDER BY formation_date""").df()
+          rng=np.random.default_rng(20261214)
+          stats={}
+          for col in ['excess_known','excess_zero','excess_stress']:
+              a=primary[col].to_numpy(dtype=float)
+              if len(a)<24 or not np.isfinite(a).all():
+                  stats[col]={'cohorts':len(a),'interval':None,'reason':'insufficient or nonfinite cohorts'};continue
+              n=len(a);L=12;blocks=(n+L-1)//L
+              starts=rng.integers(0,n-L+1,size=(10000,blocks))
+              ix=(starts[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:n]
+              boot=a[ix].mean(axis=1)
+              stats[col]={'cohorts':n,'mean':float(a.mean()),'ci95':[float(v) for v in np.quantile(boot,[.025,.975])],'positive_month_fraction':float((a>0).mean())}
+          emit('PRIMARY_DIAGNOSTIC',stats)
+          emit('RESULT_STATUS',{'status':'EXPLORATORY_SIZE_DIAGNOSTIC_COMPLETE','formal_gate':'BLOCKED_NOT_CERTIFIED','alpha_validated':False,'account_backtests':0,'cutoff':'2026-09-24','missing_returns':'not discarded from formation; stress scenarios not actual settlements','limits':'adjusted price proxy only; no verified transaction/cash/share ledger; historical terminal outcomes and PIT full statements outstanding'})
+          PY
+          python -u sc01/research.py
+          rm -f sc01/qlib_selected_dev.parquet
+          (cd sc01 && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          echo SC01_WORKFLOW_FINISHED_CHECK_RESULT_STATUS
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc01-size-diagnostic
+          path: sc01/
+          retention-days: 30
