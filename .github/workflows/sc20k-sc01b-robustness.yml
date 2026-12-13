@@ -1,0 +1,176 @@
+name: SC20K SC-01B independent robustness and exposure audit
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc01b-robustness.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify frozen artifacts
+        run: |
+          set -euo pipefail
+          (cd prior && sha256sum -c SHA256SUMS.txt)
+          (cd clean && sha256sum -c SHA256SUMS.txt)
+          test -s prior/position_labels.parquet
+          test -s prior/monthly_cohorts.csv
+          test -s clean/clean_candidate_v12.parquet
+          mkdir -p out
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Replay prior labels and test regime and exposure sensitivity
+        run: |
+          set -euo pipefail
+          cat > out/audit.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.to_json(orient='records',date_format='iso'),flush=True)
+          emit('PROTOCOL',{'stage':'SC01B_POST_DIAGNOSTIC_ROBUSTNESS','source_run':49136450867,'cutoff':'2026-09-24','primary':'BASIC_TRADABLE TOTAL bottom10 versus other90, 60 sessions; original same-pool contrast independently replayed','secondary':'250 sessions, common-month horizon comparison, 20/120 sessions replay','matching':'within formation month, pooled terciles of raw price, trailing 20-session average amount, 20-link volatility and trailing 20-session price-proxy return; require 5 controls and 3 treated per cell; equal treated weights within supported cells, then equal month weights; no parameter search','missing':'reproduce original zero and exit-loss stress; separate entry-upper-limit no-entry proxy; no fills claimed','cost':'illustrative 0.752% full-roundtrip friction charged to small-cap cohort only, benchmark gross; not account simulation','uncertainty':'descriptive block bootstrap 6/12/18 months, fixed seed; dependent development samples, no out-of-sample inference; matching associations not causal','formal_gate':'BLOCKED_NOT_CERTIFIED'})
+          c.execute("""CREATE TEMP VIEW labels AS SELECT * FROM read_parquet('prior/position_labels.parquet')""")
+          assert c.execute("SELECT count(*) FROM labels WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT pool,factor,formation_date,canonical,horizon FROM labels GROUP BY 1,2,3,4,5 HAVING count(*)>1)").fetchone()[0]==0
+          d=c.execute("""SELECT canonical,formation_date,horizon,pctl,size_bin,entry_known,exit_known,entry_at_upper_limit,exit_at_lower_limit,ret_proxy
+          FROM labels WHERE pool='BASIC_TRADABLE' AND factor='TOTAL'""").df()
+          d['formation_date']=pd.to_datetime(d.formation_date)
+          d['treated']=d.pctl<=.10
+          d['zero']=d.ret_proxy.fillna(0.)
+          d['stress']=d.ret_proxy.fillna(pd.Series(np.where(d.entry_known,-1.,0.),index=d.index))
+          d['limit_entry_zero']=np.where(d.entry_at_upper_limit,0.,d.zero)
+          d['limit_stress']=np.where(d.entry_at_upper_limit,0.,np.where(d.entry_known & d.exit_at_lower_limit,-1.,d.stress))
+          ycols=['ret_proxy','zero','stress','limit_entry_zero','limit_stress']
+          cols=['formation_date','horizon']
+          pool=d.groupby(cols)[ycols].mean()
+          bot=d[d.treated].groupby(cols)[ycols].mean()
+          rest=d[~d.treated].groupby(cols)[ycols].mean()
+          m=(bot-pool).reset_index()
+          n=d[d.treated].groupby(cols).size().rename('positions')
+          k=d[d.treated].groupby(cols).ret_proxy.count().rename('known')
+          m=m.merge(n.reset_index(),on=cols).merge(k.reset_index(),on=cols)
+          m['vs_rest_zero']=(bot-rest).zero.reindex(pd.MultiIndex.from_frame(m[cols])).to_numpy()
+          m['cost_small_only']=m.zero-.00752
+          m['year']=m.formation_date.dt.year
+          m.to_csv(O/'monthly_replay.csv',index=False)
+          pri=pd.read_csv('prior/monthly_cohorts.csv')
+          pri['formation_date']=pd.to_datetime(pri.formation_date)
+          pri=pri[(pri.pool=='BASIC_TRADABLE')&(pri.factor=='TOTAL')&(pri.grp=='BOTTOM10')]
+          j=m.merge(pri,on=cols,validate='one_to_one')
+          assert len(j)==len(m)==len(pri)
+          checks={a:float(np.max(np.abs(j[a]-j[b]))) for a,b in [('ret_proxy','excess_known'),('zero','excess_zero'),('stress','excess_stress')]}
+          assert all(v<1e-9 for v in checks.values()),checks
+          emit('REPLAY_CHECK',{'cohorts':len(j),'max_abs_error':checks})
+          report('HORIZON_REPLAY',m.groupby('horizon')[ycols+['vs_rest_zero','cost_small_only']].mean().reset_index())
+          p=m[m.horizon==60].sort_values('formation_date')
+          report('YEAR_ATTRIBUTION',p.groupby('year').agg(months=('zero','size'),excess_zero=('zero','mean'),excess_stress=('stress','mean'),limit_stress=('limit_stress','mean')).reset_index())
+          loo=[]
+          for year in sorted(p.year.unique()):
+              q=p[p.year!=year]
+              loo.append({'excluded_year':int(year),'months':len(q),'zero':q.zero.mean(),'stress':q.stress.mean()})
+          report('LEAVE_ONE_YEAR_OUT',pd.DataFrame(loo))
+          common=set.intersection(*(set(m[m.horizon==h].formation_date) for h in [20,60,120,250]))
+          report('COMMON_MONTH_HORIZONS',m[m.formation_date.isin(common)].groupby('horizon').agg(months=('zero','size'),zero=('zero','mean'),stress=('stress','mean')).reset_index())
+          def boot(a,L):
+              a=np.asarray(a,float);a=a[np.isfinite(a)]
+              if len(a)<2*L:return None
+              rng=np.random.default_rng(20261214+L)
+              starts=rng.integers(0,len(a)-L+1,size=(10000,(len(a)+L-1)//L))
+              idx=(starts[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:len(a)]
+              q=np.quantile(a[idx].mean(axis=1),[.025,.975])
+              return [float(q[0]),float(q[1])]
+          out=[]
+          for col in ['zero','stress','limit_entry_zero','limit_stress','cost_small_only']:
+              for L in [6,12,18]:
+                  out.append({'metric':col,'block_months':L,'mean':float(p[col].mean()),'interval':boot(p[col],L)})
+          emit('BLOCK_SENSITIVITY',out)
+          # Ex-ante feature extraction; effective ticker dates fixed by SC01.
+          c.execute("""CREATE TEMP VIEW raw AS WITH a AS(
+          SELECT code,trade_date,k,raw_close,strict_ok,tradestatus,amount,linked_return,clean_seg,research_close,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24')
+          SELECT * FROM a WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""")
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE covariates AS WITH x AS(
+          SELECT canonical,trade_date,k,raw_close,strict_ok,
+          avg(CASE WHEN tradestatus=1 AND isfinite(amount) AND amount>0 THEN amount ELSE 0 END) OVER w adv,
+          count(*) OVER w nobs,
+          stddev_samp(linked_return) OVER w vol,
+          count(linked_return) OVER w nret,
+          lag(k,20) OVER l pk,lag(clean_seg,20) OVER l pseg,clean_seg,
+          lag(research_close,20) OVER l pp,research_close
+          FROM raw WINDOW w AS(PARTITION BY canonical ORDER BY k RANGE BETWEEN 19 PRECEDING AND CURRENT ROW),
+          l AS(PARTITION BY canonical ORDER BY k))
+          SELECT canonical,trade_date formation_date,raw_close price,adv,vol,
+          CASE WHEN k-pk=20 AND clean_seg=pseg AND pp>0 AND research_close>0 THEN research_close/pp-1 END momentum
+          FROM x WHERE strict_ok AND nobs=20 AND nret=20 AND trade_date IN
+          (SELECT DISTINCT formation_date FROM labels WHERE pool='BASIC_TRADABLE' AND factor='TOTAL' AND horizon=60)""")
+          f=c.execute("SELECT * FROM covariates").df();f.formation_date=pd.to_datetime(f.formation_date)
+          a=d[d.horizon==60].merge(f,on=['canonical','formation_date'],how='left',validate='one_to_one')
+          names=['price','adv','vol','momentum']
+          ok=np.isfinite(a[names].to_numpy(float)).all(axis=1)&(a.price>0)&(a.adv>0)&(a.vol>=0)
+          coverage=a.assign(cov_ok=ok).groupby('treated').agg(positions=('canonical','size'),feature_complete=('cov_ok','sum')).reset_index()
+          report('COVARIATE_SUPPORT',coverage)
+          a=a.loc[ok].copy()
+          for name in names:
+              # Deterministic ranks on formation-date cross-section, no return data.
+              a=a.sort_values(['formation_date',name,'canonical'])
+              rank=a.groupby('formation_date').cumcount()
+              size=a.groupby('formation_date').canonical.transform('size')
+              a[name+'_bin']=(rank*3//size).astype(int)
+          specs={name:[name+'_bin'] for name in names}
+          specs['JOINT']=[name+'_bin' for name in names]
+          all_treat=d[(d.horizon==60)&d.treated].groupby('formation_date').size()
+          result=[];monthly=[]
+          for spec,bins in specs.items():
+              keys=['formation_date']+bins
+              grouped=a.groupby(keys+['treated']).agg(n=('canonical','size'),zero=('zero','mean'),stress=('stress','mean'),limit_stress=('limit_stress','mean')).reset_index()
+              t=grouped[grouped.treated].drop(columns='treated')
+              r=grouped[~grouped.treated].drop(columns='treated')
+              x=t.merge(r,on=keys,suffixes=('_t','_c'))
+              x=x[(x.n_t>=3)&(x.n_c>=5)].copy()
+              for col in ['zero','stress','limit_stress']:
+                  x[col]=(x[col+'_t']-x[col+'_c'])*x.n_t
+              q=x.groupby('formation_date')[['n_t','n_c','zero','stress','limit_stress']].sum()
+              for col in ['zero','stress','limit_stress']:q[col]/=q.n_t
+              q['eligible_treated']=all_treat.reindex(q.index)
+              q['support']=q.n_t/q.eligible_treated
+              q['spec']=spec
+              monthly.append(q.reset_index())
+              result.append({'spec':spec,'months':len(q),'treated_supported':int(q.n_t.sum()),'treated_total':int(all_treat.sum()),'support_fraction':float(q.n_t.sum()/all_treat.sum()),'zero':float(q.zero.mean()) if len(q) else None,'stress':float(q.stress.mean()) if len(q) else None,'limit_stress':float(q.limit_stress.mean()) if len(q) else None,'stress_ci12':boot(q.stress,12)})
+          pd.concat(monthly,ignore_index=True).to_csv(O/'matched_months.csv',index=False)
+          emit('MATCHED_CONTROL_DIAGNOSTIC',result)
+          emit('STATUS',{'status':'ROBUSTNESS_DIAGNOSTIC_COMPLETE','formal_gate':'BLOCKED_NOT_CERTIFIED','alpha_validated':False,'account_backtests':0,'cutoff':'2026-09-24','limits':'PIT statements, industry exposures, verified cash/share settlements and actual fills not certified; matched subset may have limited overlap; no out-of-sample data'})
+          PY
+          python -m py_compile out/audit.py
+          python -u out/audit.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc01b-robustness
+          path: out/
+          retention-days: 30
