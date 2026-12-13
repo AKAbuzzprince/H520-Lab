@@ -1,0 +1,92 @@
+name: H520 RESET03C stock fixed effect robustness
+on:
+  push:
+    paths: ['.github/workflows/h520-reset03c.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fixed-effects:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: inputs
+      - name: Stock and date fixed effects with two-way clustered uncertainty
+        run: |
+          set -euo pipefail
+          python -m pip install numpy pandas pyarrow scipy
+          mkdir -p reset03c
+          cat > reset03c/fe.py <<'PY'
+          import numpy as np,pandas as pd,json
+          from pathlib import Path
+          from scipy.stats import norm
+          out=Path('reset03c')
+          def emit(tag,x):
+              print(tag,json.dumps(x,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o)),flush=True)
+          names=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60']
+          paths=sorted(Path('inputs').rglob('events.parquet'));assert len(paths)==5
+          D=pd.concat([pd.read_parquet(p,columns=['code','date','industry','state','control','label','age','riskset','r5','r20','SEG5_60','common60']+names) for p in paths],ignore_index=True)
+          assert D.date.max()<='2026-09-24' and not D.duplicated(['code','date']).any()
+          assert D.state.isin([3,7]).sum()==2529717
+          D['LOSS5']=np.where(D.r5.notna(),(D.r5<=-.1).astype(float),np.nan)
+          D['SEG5_60']=D.SEG5_60.where(D.common60)
+          D['log_age']=np.log1p(D.age.clip(lower=0))
+          def fe(a,groups):
+              a=np.array(a,dtype=np.float64,copy=True,order='C')
+              counts=[np.bincount(g) for g in groups]
+              for it in range(500):
+                  mx=0.
+                  for g,n in zip(groups,counts):
+                      for j in range(a.shape[1]):
+                          m=np.bincount(g,weights=a[:,j])/n
+                          mx=max(mx,float(np.max(np.abs(m))))
+                          a[:,j]-=m[g]
+                  if mx<1e-9:return a,it+1
+              raise RuntimeError('FE failed to converge')
+          def fit(d,ep,kind,features):
+              a=d[d.control&d.industry.notna()&d[ep].notna()&np.isfinite(d[features].to_numpy(float)).all(axis=1)].copy()
+              x=a[features].to_numpy(dtype=float,copy=True);sd=x.std(axis=0);assert (sd>0).all();x=(x-x.mean(axis=0))/sd
+              # Regress on original 0/1 state; keep raw coefficient units.
+              m=np.column_stack([a['T'].to_numpy(float),x,a[ep].to_numpy(float)])
+              stock=pd.factorize(a.code,sort=True)[0];date=pd.factorize(a.date,sort=True)[0]
+              cell=date if kind=='STOCK_DATE' else pd.factorize(pd.MultiIndex.from_frame(a[['date','industry']]),sort=True)[0]
+              # Stock, date-industry alternating projection; every row weighted equally.
+              z,it=fe(m,[stock,cell]);del m,x
+              X=z[:,:-1];y=z[:,-1];G=X.T@X;assert np.linalg.cond(G)<1e10
+              inv=np.linalg.inv(G);beta=inv@(X.T@y);res=y-X@beta
+              # Coefficient-specific influence scores: CGM two-way cluster on stock/date,
+              # intersections are unique stock-days. CR1 group factors; FE dof not fully corrected.
+              q=(X@inv[:,0])*res
+              ns=len(np.unique(stock));nd=len(np.unique(date));n=len(a);p=X.shape[1]
+              V=(ns/(ns-1))*np.sum(np.bincount(stock,weights=q)**2)+(nd/(nd-1))*np.sum(np.bincount(date,weights=q)**2)-np.sum(q*q)
+              V*= (n-1)/(n-p)
+              se=float(np.sqrt(V)) if V>0 else None
+              row={'endpoint':ep,'model':kind,'rows':n,'stocks':ns,'dates':nd,'effect':float(beta[0]),'se_cluster':se,'ci95':[(float(beta[0])-1.96*se),(float(beta[0])+1.96*se)] if se else None,'p':float(2*norm.sf(abs(beta[0]/se))) if se else None,'iterations':it,'within_T_sd':float(X[:,0].std()),'treated':int(a['T'].sum())}
+              return row
+          emit('RESET03C_PROTOCOL',{'source':'RESET03A frozen artifacts; no new market data','estimand':'row-weighted stock/date and stock/date-industry FE, different from date-equal matching; two-way stock/date clustered CR1 approximate; no bootstrap of FE, no causal claim','designs':'BODY state7 vs state3; PERSIST vs FIRST; REENTRY vs INTERRUPTED in observed risk set; age control for latter two; same four endpoints, Holm within each FE sensitivity family; unknown phases excluded only for state contrasts','limits':'missing endpoints not imputed, no nearest neighbor reoptimization, reused development, float cap proxy and historical industry timestamp caveat'})
+          results=[]
+          for design,mask,treated,eps,features in [('BODY',D.state.isin([3,7]),D.state==7,['LOSS5','SEG5_60'],names),('PERSIST',D.label.isin(['FIRST','PERSIST']),D.label=='PERSIST',['LOSS5'],names+['log_age']),('REENTRY',D.riskset&D.label.isin(['REENTRY','INTERRUPTED']),D.label=='REENTRY',['r20'],names+['log_age'])]:
+              d=D.loc[mask].copy();d['T']=treated[mask].astype(int)
+              for ep in eps:
+                  for kind in ['STOCK_DATE','STOCK_DATE_INDUSTRY']:
+                      row=fit(d,ep,kind,features);row['design']=design;results.append(row);emit('RESET03C_FE',row)
+          for kind in ['STOCK_DATE','STOCK_DATE_INDUSTRY']:
+              rows=[r for r in results if r['model']==kind and r['p'] is not None];prev=0.
+              for i,r in enumerate(sorted(rows,key=lambda r:r['p'])):
+                  prev=max(prev,min(1.,(4-i)*r['p']));r['holm_p']=prev
+          for row in results:emit('RESET03C_RESULT',row)
+          (out/'results.json').write_text(json.dumps(results,allow_nan=False))
+          emit('RESET03C_COMPLETE',{'strategy_modified':False,'market_requests':0,'independent_validation':False})
+          PY
+          OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 python -u reset03c/fe.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-reset03c
+          path: reset03c/
