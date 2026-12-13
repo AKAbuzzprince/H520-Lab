@@ -1,0 +1,410 @@
+name: H520 RESET04D signal supply density
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-reset04d.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        block:
+          - {label: '2017-18', warm: '2016-09-01', start: '2017-01-01', signal_end: '2018-12-31', end: '2019-04-30'}
+          - {label: '2019-20', warm: '2018-09-01', start: '2019-01-01', signal_end: '2020-12-31', end: '2021-04-30'}
+          - {label: '2021-22', warm: '2020-09-01', start: '2021-01-01', signal_end: '2022-12-31', end: '2023-04-30'}
+          - {label: '2023-24', warm: '2022-09-01', start: '2023-01-01', signal_end: '2024-12-31', end: '2025-04-30'}
+          - {label: '2025-26', warm: '2024-09-01', start: '2025-01-01', signal_end: '2026-09-24', end: '2026-09-24'}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 pyarrow
+      - name: Build prefix-safe state and direct segment evidence
+        env:
+          NAKED_BLOCK: ${{ matrix.block.label }}
+          NAKED_WARM: ${{ matrix.block.warm }}
+          NAKED_START: ${{ matrix.block.start }}
+          NAKED_SIGNAL_END: ${{ matrix.block.signal_end }}
+          NAKED_END: ${{ matrix.block.end }}
+        run: |
+          mkdir -p naked01
+          cat > naked01/experiment.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json,math
+          from collections import Counter,defaultdict
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          out=open('naked01/results.jsonl','w')
+          def emit(tag,d):
+              s=json.dumps(d,allow_nan=False,default=lambda o:o.item() if isinstance(o,np.generic) else str(o))
+              print(tag,s,flush=True);out.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n');out.flush()
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def lag(x,n):return np.r_[np.full(n,np.nan),x[:-n]]
+          def stat(days,values,bonf=1):
+              if not len(values):return {'n':0,'mean':None,'ci95':None,'ci_adjusted':None}
+              d=pd.Series(values,index=days).groupby(level=0).mean()
+              x=d.reindex(np.arange(int(d.index.min()),int(d.index.max())+1)).to_numpy(float);N=len(x)
+              rng=np.random.default_rng(520);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  y=x[ii];y=y[np.isfinite(y)]
+                  if len(y):draw.append(float(y.mean()))
+              return {'n':len(d),'mean':float(d.mean()),'ci95':np.quantile(draw,[.025,.975]).tolist(),'ci_adjusted':np.quantile(draw,[.025/bonf,1-.025/bonf]).tolist()}
+          def engine(warm,start,end,label,signal_end):
+              dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+              assert dates.is_unique and len(dates)>60
+              c.execute("DROP TABLE IF EXISTS scope")
+              c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[signal_end,start])
+              master=c.execute("SELECT * FROM scope").df()
+              assert len(master)>0
+              b=c.execute("""WITH selected AS (
+                SELECT b.*,s.baostock_code FROM bars b JOIN scope s USING(security_id)
+                WHERE trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+              ), factors AS (SELECT f.* FROM adj_factors f JOIN scope s USING(security_id))
+              SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+              FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date
+              ORDER BY b.baostock_code,b.trade_date""",[warm,end]).df()
+              assert not b.duplicated(['baostock_code','trade_date']).any()
+              assert not (b.factor_date>b.trade_date).any()
+              emit('REPL_COVERAGE',{'label':label,'warm':warm,'start':start,'end':end,'listed_codes':int(master.baostock_code.nunique()),'with_rows':int(b.baostock_code.nunique()),'rows':len(b),'dates':len(dates),'year_rows':{str(k):int(v) for k,v in b.groupby(b.trade_date.dt.year).size().items()}})
+              # Point-in-time industry snapshots strictly before session; exclude own stock.
+              c.register('peerbars',b[['security_id','baostock_code','trade_date','open','close','preclose','factor','tradestatus','isST']])
+              peer=c.execute("""WITH d AS (
+                SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+                WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE
+              ), x AS (
+                SELECT z.*,d.k,ind.industry,z.close*z.factor AS ac
+                FROM peerbars z JOIN d ON z.trade_date=d.calendar_date
+                ASOF LEFT JOIN industry ind ON ind.security_id=z.security_id AND ind.snap_date<z.trade_date
+              ), y AS (
+                SELECT *,CASE WHEN k-lag(k) OVER w=1 AND tradestatus=1 AND lag(tradestatus) OVER w=1
+                  AND isST=0 AND ac>0 AND lag(ac) OVER w>0 AND preclose>0
+                  AND abs(preclose*factor/lag(ac) OVER w-1)<=.005
+                  THEN ln(ac/lag(ac) OVER w) END AS r,
+                  CASE WHEN tradestatus=1 AND isST=0 AND open>0 AND close>0 THEN ln(close/open) END AS oc
+                FROM x WINDOW w AS(PARTITION BY security_id ORDER BY k)
+              ), z AS (
+                SELECT *,sum(r) OVER(PARTITION BY k,industry) AS isum,count(r) OVER(PARTITION BY k,industry) AS inum,
+                  sum(r) OVER(PARTITION BY k) AS msum,count(r) OVER(PARTITION BY k) AS mnum,
+                  sum(oc) OVER(PARTITION BY k,industry) AS iosum,count(oc) OVER(PARTITION BY k,industry) AS ionum,
+                  sum(oc) OVER(PARTITION BY k) AS mosum,count(oc) OVER(PARTITION BY k) AS monum FROM y
+              ) SELECT baostock_code,trade_date,industry,
+                CASE WHEN industry IS NOT NULL AND inum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)>=5
+                  THEN (isum-coalesce(r,0))/(inum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)) END AS ir,
+                CASE WHEN mnum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)>=100
+                  THEN (msum-coalesce(r,0))/(mnum-(CASE WHEN r IS NULL THEN 0 ELSE 1 END)) END AS mr,
+                CASE WHEN industry IS NOT NULL AND ionum-(CASE WHEN oc IS NULL THEN 0 ELSE 1 END)>=5 THEN (iosum-coalesce(oc,0))/(ionum-(CASE WHEN oc IS NULL THEN 0 ELSE 1 END)) END AS ioc,
+                CASE WHEN monum-(CASE WHEN oc IS NULL THEN 0 ELSE 1 END)>=100 THEN (mosum-coalesce(oc,0))/(monum-(CASE WHEN oc IS NULL THEN 0 ELSE 1 END)) END AS moc
+                FROM z ORDER BY baostock_code,trade_date""",[warm,end]).df()
+              c.unregister('peerbars')
+              assert not peer.duplicated(['baostock_code','trade_date']).any()
+              pg=peer.groupby('baostock_code',sort=False)
+              emit('OVER_PEER_QA',{'period':label,'rows':len(peer),'industry_known':int(peer.industry.notna().sum()),'industry_return':int(peer.ir.notna().sum()),'market_return':int(peer.mr.notna().sum()),'benchmark':'leave-one-out equal-weight log return; historical industry snapshot strictly earlier; source publication timing unverified'})
+              # Complete daily cross-section; no cooldown, no 520-derived selection.
+              def lead(x,n):return np.r_[x[n:],np.full(n,np.nan)]
+              def rol(x,n,kind='mean'):return getattr(pd.Series(x).rolling(n,min_periods=n),kind)().to_numpy()
+              def log(x):
+                  with np.errstate(divide='ignore',invalid='ignore'):return np.where(x>0,np.log(x),np.nan)
+              names=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60']
+              def label_states(valid,weak,repair):
+                  # Only a witnessed nonweak -> weak transition starts a known episode.
+                  n=len(valid);label=np.full(n,'UNKNOWN',dtype='<U12');begin=np.full(n,-1,int);age=np.full(n,-1,int);risk=np.zeros(n,bool)
+                  active=False;seen=False;previous=False;known=False;startidx=-1
+                  for t in range(n):
+                      if not valid[t]:
+                          active=False;seen=False;previous=False;known=False;startidx=-1;continue
+                      if not weak[t]:
+                          label[t]='NONWEAK';active=False;seen=False;previous=False;known=False;startidx=-1;continue
+                      if not active:
+                          active=True;seen=False;previous=False
+                          known=t>0 and valid[t-1] and not weak[t-1]
+                          startidx=t if known else -1
+                      if known:
+                          begin[t]=startidx;age[t]=t-startidx+1
+                          risk[t]=seen and not previous
+                          if repair[t]:label[t]='PERSIST' if previous else ('REENTRY' if seen else 'FIRST')
+                          else:label[t]='INTERRUPTED' if seen else 'PRE_FIRST'
+                      seen=seen or repair[t];previous=bool(repair[t])
+                  return label,begin,age,risk
+              v=np.array([1,1,1,1,1,1,1,0,1,1,1,1,1],bool)
+              w=np.array([1,0,1,1,1,1,1,1,1,0,1,1,1],bool)
+              re=np.array([1,0,0,1,1,0,1,0,1,0,1,0,1],bool)
+              l,beg,age,ris=label_states(v,w,re)
+              assert l.tolist()==['UNKNOWN','NONWEAK','PRE_FIRST','FIRST','PERSIST','INTERRUPTED','REENTRY','UNKNOWN','UNKNOWN','NONWEAK','FIRST','INTERRUPTED','REENTRY']
+              assert ris[6] and ris[12] and not ris[8] and beg[6]==2 and age[6]==5
+              for t in range(1,len(v)+1):
+                  z=label_states(v[:t],w[:t],re[:t])
+                  assert all(np.array_equal(a[:t],b) for a,b in zip((l,beg,age,ris),z))
+              rows=[];audit=Counter()
+              eligible_count=np.zeros(len(dates),dtype=np.int64);signal_count=eligible_count.copy()
+              window=(dates>=pd.Timestamp(start))&(dates<=pd.Timestamp(signal_end))&(np.arange(len(dates))>=60)
+              for code,raw in b.groupby('baostock_code',sort=False):
+                  g=raw.set_index('trade_date').reindex(dates)
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                  priceok=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(fac)&(fac>0)
+                  trad=priceok&np.isfinite(turn)&(turn>=0)&(turn<=100)
+                  ac=np.where(priceok,cl*fac,np.nan);ao=np.where(priceok,op*fac,np.nan);prev=lag(ac,1)
+                  bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&priceok&(lag(status,1)==1)
+                  ma5,ma20=roll(ac,5),roll(ac,20)
+                  S=ma5<ma20;R1=ac>lag(ac,5);R2=ac>ma5
+                  state=4*S.astype(np.int8)+2*R1.astype(np.int8)+R2.astype(np.int8)
+                  q=window&priceok&(st==0)&(roll(priceok.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)
+                  eligible_count+=q.astype(np.int64)
+                  signal_count+=(q&(state==7)).astype(np.int64)
+                  if not q.any():continue
+                  # Exact NAKED01 price/fill proxy for comparable endpoints.
+                  upper=np.floor(pre*1.10*100+.50000001)/100
+                  slimit=np.where((st==1)&(dates<pd.Timestamp('2026-07-06')),.05,.10)
+                  slow=np.minimum(np.floor(pre*(1-slimit)*100+.50000001)/100,pre-.01)
+                  known=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)&np.isin(st,[0,1])
+                  buy=known&(st==0)&(op<upper-1e-8)
+                  capprice=np.floor(cl*1.10*100+.50000001)/100
+                  entry=(lead(buy.astype(float),1)==1)&(lead(op,1)<=capprice+1e-8)
+                  sell=known&np.isfinite(cl)&(cl>0)&(cl>slow+1e-8)
+                  rr=log(ac/prev);rr[bridge]=np.nan
+                  implied=np.divide(vol*100,turn,out=np.full_like(vol,np.nan),where=(turn>0)&trad&(st==0))
+                  vwap=np.divide(amt,vol,out=np.full_like(vol,np.nan),where=(vol>0))
+                  implied[~((vwap>=lo*.99)&(vwap<=hi*1.01))]=np.nan
+                  med=pd.Series(implied).rolling(5,min_periods=3).median().to_numpy()
+                  cap=np.where(np.isfinite(med)&(med>0)&(np.abs(implied/med-1)<=.10),cl*implied,np.nan)
+                  room=lag(rol(np.where(priceok&~bridge,hi*fac,np.nan),60,'max'),1)/ac-1
+                  X=np.column_stack([log(cap),log(roll(np.where(trad,amt,np.nan),20)),roll(np.where(trad,turn,np.nan),20),rr,log(ac/lag(ac,5)),log(ac/lag(ac,20)),log(ac/lag(ac,60)),rol(rr,20,'std'),np.sqrt(roll(np.minimum(rr,0)**2,20)),room])
+                  control=(roll(priceok.astype(float),61)==1)&(roll(bridge.astype(float),61)==0)&np.isfinite(X).all(axis=1)
+                  pp=pg.get_group(code).set_index('trade_date').reindex(dates)
+                  industry=pp.industry.to_numpy()
+                  valid=priceok&(st==0)&(roll(priceok.astype(float),21)==1)&(roll(bridge.astype(float),21)==0)
+                  labels,phase,age,risk=label_states(valid,S,R1&R2)
+                  # Include current nonrepair risk set; later re-entry never defines today's control.
+                  # Witnessed continuous weak/nonweak regime, including ordinary repair controls.
+                  ix=np.arange(len(dates))
+                  startflag=valid&np.r_[False,valid[:-1]]&np.r_[False,S[1:]!=S[:-1]]
+                  laststart=np.maximum.accumulate(np.where(startflag,ix,-1))
+                  lastbad=np.maximum.accumulate(np.where(~valid,ix,-1))
+                  regime=np.where((laststart>=0)&(laststart>lastbad),laststart,-1)
+                  k=np.flatnonzero(q&np.isin(state,[3,7]))
+                  if not len(k):continue
+                  d=pd.DataFrame(X[k],columns=names,dtype=np.float32)
+                  d['k']=k.astype(np.int32);d['state']=state[k];d['industry']=industry[k];d['control']=control[k];d['entry']=entry[k]
+                  d['code']=code;d['date']=dates[k].strftime('%Y-%m-%d')
+                  d['label']=np.where(state[k]==3,'ORDINARY',labels[k])
+                  d['phase']=np.where(phase[k]>=0,dates[np.maximum(phase[k],0)].strftime('%Y-%m-%d'),'')
+                  d['age']=age[k];d['riskset']=risk[k]
+                  d['regime']=np.where(regime[k]>=0,dates[np.maximum(regime[k],0)].strftime('%Y-%m-%d'),'')
+                  assert not ((d.label=='REENTRY')&~d.riskset).any()
+                  d['pre20_5']=(log(lag(ac,5)/lag(ac,20)))[k].astype(np.float32)
+                  d['pre60_20']=(log(lag(ac,20)/lag(ac,60)))[k].astype(np.float32)
+                  for h in [1,3,5,10,20,30,60]:
+                      matured=np.arange(len(dates))+h<len(dates)
+                      path=(lead(roll(priceok.astype(float),h),h)==1)&(lead(roll(bridge.astype(float),h),h)==0)
+                      ok=matured&entry&(lead(sell.astype(float),h)==1)&path
+                      gross=lead(ac,h)/lead(ao,1)-1
+                      d['r'+str(h)]=np.where(ok,gross,np.nan)[k].astype(np.float32)
+                      d['mature'+str(h)]=matured[k]
+                      # Intraday excursion is a price-path diagnostic, not an executable exit.
+                      if h in (5,20):
+                          base=lead(ao,1)
+                          low=lead(rol(np.where(priceok,lo*fac,np.nan),h,'min'),h)/base-1
+                          high=lead(rol(np.where(priceok,hi*fac,np.nan),h,'max'),h)/base-1
+                          pathok=matured&entry&path&np.isfinite(low)&np.isfinite(high)
+                          d['MAE'+str(h)]=np.where(pathok,np.minimum(low,0),np.nan)[k].astype(np.float32)
+                          d['MFE'+str(h)]=np.where(pathok,np.maximum(high,0),np.nan)[k].astype(np.float32)
+                          # T+1 restriction prevents entry-day realized sale; barriers are observations only.
+                          first_up=np.full(len(dates),h+1);first_down=first_up.copy();first_tie=np.zeros(len(dates),bool)
+                          for day in range(1,h+1):
+                              up=lead(hi*fac,day)/base-1>=.10;dn=lead(lo*fac,day)/base-1<=-.10
+                              first_up=np.where(up&(first_up==h+1),day,first_up)
+                              first_down=np.where(dn&(first_down==h+1),day,first_down)
+                              first_tie|=up&dn&(first_up==day)&(first_down==day)
+                          d['FIRST_UP'+str(h)]=np.where(pathok,(first_up<first_down).astype(float),np.nan)[k].astype(np.float32)
+                          d['FIRST_DOWN'+str(h)]=np.where(pathok,(first_down<first_up).astype(float),np.nan)[k].astype(np.float32)
+                          d['AMBIG'+str(h)]=np.where(pathok,first_tie.astype(float),np.nan)[k].astype(np.float32)
+                      audit['boundary'+str(h)]+=int((q&~matured).sum())
+                      audit['entry_block'+str(h)]+=int((q&matured&~entry).sum())
+                      audit['exit_block'+str(h)]+=int((q&matured&entry&~(lead(sell.astype(float),h)==1)).sum())
+                      audit['path_block'+str(h)]+=int((q&matured&entry&(lead(sell.astype(float),h)==1)&~path).sum())
+                  # Direct close-to-close segments on an identical complete 60-session price path.
+                  # Preserve mature-but-missing and individual feasible segments, with common cohort flag.
+                  allpath=(lead(roll(priceok.astype(float),60),60)==1)&(lead(roll(bridge.astype(float),60),60)==0)
+                  common=entry&allpath&(lead(sell.astype(float),60)==1)
+                  d['common60']=common[k]
+                  for a,b0 in [(5,10),(10,20),(20,30),(30,60),(5,60)]:
+                      endpoint=(lead(roll(priceok.astype(float),b0),b0)==1)&(lead(roll(bridge.astype(float),b0),b0)==0)
+                      ret=lead(ac,b0)/lead(ac,a)-1
+                      d[f'SEG{a}_{b0}']=np.where(entry&endpoint,ret,np.nan)[k].astype(np.float32)
+                  base6=lead(ao,6);end60=lead(ac,60)
+                  # Delayed entry feasibility uses the signal+5 close, no hindsight reclassification.
+                  cap6=lead(np.floor(cl*1.10*100+.50000001)/100,5)
+                  delay=(lead(buy.astype(float),6)==1)&(lead(op,6)<=cap6+1e-8)&allpath&(lead(sell.astype(float),60)==1)
+                  d['DELAY6_60']=np.where(delay,end60/base6,np.nan)[k].astype(np.float32)-1
+                  audit['eligible']+=len(k);audit['controls_known']+=int(control[k].sum());audit['industry_known']+=int(pd.notna(industry[k]).sum())
+                  rows.append(d)
+              d=pd.concat(rows,ignore_index=True);del rows
+              emit('RESET02_SCOPE',{'period':label,'raw_rows':len(b),**dict(audit),'states':{str(k):int(v) for k,v in d.state.value_counts().items()},'dates':int(d.k.nunique())})
+              assert not d.duplicated(['code','date']).any()
+              # Preserve immutable event panel for the later strict matching and stock FE phase.
+              keep=['code','date','industry','state','regime','phase','control','entry','r20','SEG5_60','common60']+names
+              d[keep].to_parquet('naked01/events.parquet',index=False,compression='zstd')
+              daily=pd.DataFrame({'date':dates[window].strftime('%Y-%m-%d'),'eligible':eligible_count[window],'signal':signal_count[window]})
+              assert (daily.eligible>0).all() and (daily.signal<=daily.eligible).all()
+              check=d[d.state==7].groupby('date').size().reindex(daily.date,fill_value=0).to_numpy()
+              assert np.array_equal(check,daily.signal.to_numpy())
+              daily.to_csv('naked01/density.csv',index=False)
+              return {'rows':len(d),'signal':int(daily.signal.sum()),'eligible':int(daily.eligible.sum()),'dates':len(daily)}
+          import os
+          label=os.environ['NAKED_BLOCK'];warm=os.environ['NAKED_WARM'];start=os.environ['NAKED_START'];signal_end=os.environ['NAKED_SIGNAL_END'];end=os.environ['NAKED_END']
+          emit('RESET04D_PROTOCOL',{'scope':'frozen snapshot and eligibility q, all eligible mainboard stock-days counted before repair selection; numerator state7; no density cutoff, no new trading rules'})
+          z=engine(warm,start,end,label,signal_end)
+          emit('RESET04D_BLOCK_COMPLETE',{'period':label,**z})
+          out.close()
+          PY
+          python -m py_compile naked01/experiment.py
+          python -u naked01/experiment.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h520-reset04d-events-${{ matrix.block.label }}
+          path: |
+            naked01/events.parquet
+            naked01/density.csv
+            naked01/results.jsonl
+  aggregate:
+    needs: replication
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset04d-events-*
+          path: inputs
+      - name: Continuous density interaction with frozen weights
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow scipy
+          mkdir -p reset04d
+          cat > reset04d/analysis.py <<'PY'
+          import json,hashlib
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          from scipy.stats import norm
+          out=Path('reset04d')
+          def emit(tag,x):
+              z=json.dumps(x,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))
+              print(tag,z,flush=True)
+              with (out/'results.jsonl').open('a') as f:f.write(json.dumps({'tag':tag,'result':json.loads(z)})+'\n')
+          emit('RESET04D_PREREG',{'primary':'direct close5-to-close60 SEG5_60, state7 vs state3, continuous interaction per +10pp full eligible cross-sectional state7 share; stock and date-industry FE; row-equal and date-equal estimators, Holm two tests; no market gate, no optimized cutoff','density':'state7 among all q eligible mainboard stocks before state/risk selection, not conditional on observed future return or industry availability; date-industry FE absorbs density main effect; center at pre-outcome calendar mean; one stock contribution not removed in primary; leave-one-out density robustness not a new primary','weights':'same mixed-cell complete sample for row/date/date-industry weights; date-industry equal nested within date; known continuous weak/nonweak regime subset with row and regime-equal weights, equal regime within stock-regime observation unit; nonweak regime needed for ordinary control; phase sensitivity is symmetric regime analogue, not identical to weak-only phase weights','gates':'>=1000 dates, >=20% eligible preoutcome observations of each arm retained in mixed complete cells, density 10-90 spread >=2pp, condition number <1e10 and positive clustered variance; 0.5pp per 10pp density as provisional economic threshold; negative interaction supports scarcity association only, not causality or transaction alpha','limits':'same frozen development sample; industry publication unverified, forward complete paths conditional on tradability, density may reflect common risk factors; all sensitivity tests descriptive; no strategy tuning'})
+          paths=sorted(Path('inputs').rglob('events.parquet'));assert len(paths)==5
+          D=pd.concat([pd.read_parquet(p) for p in paths],ignore_index=True)
+          Q=pd.concat([pd.read_csv(p) for p in Path('inputs').rglob('density.csv')],ignore_index=True).sort_values('date')
+          assert not D.duplicated(['code','date']).any() and not Q.date.duplicated().any()
+          assert D.date.max()<='2026-09-24' and len(Q)==2364
+          assert len(D)==2529717 and int((D.state==7).sum())==922739 and int(Q.signal.sum())==922739
+          Q['density']=Q.signal/Q.eligible
+          center=float(Q.density.mean());spread=float(Q.density.quantile(.9)-Q.density.quantile(.1))
+          Q.to_csv(out/'density.csv',index=False)
+          D=D.merge(Q,on='date',validate='many_to_one')
+          D['T']=(D.state==7).astype(int)
+          D['I']=D['T']*(D.density-center)/.1
+          # Leave-one-out share: its difference from full share is tiny, but audit mechanical self-inclusion.
+          D['I_loo']=D['T']*((D.signal-D['T'])/(D.eligible-1)-center)/.1
+          features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60']
+          A=D[D.control&D.industry.notna()&np.isfinite(D[features].to_numpy(float)).all(axis=1)].copy()
+          base=A['T'].value_counts().to_dict()
+          A=A[A.common60&A.SEG5_60.notna()].copy()
+          counts=A.groupby(['date','industry'])['T'].agg(['sum','count'])
+          good=counts[(counts['sum']>0)&(counts['sum']<counts['count'])].index
+          A=A[pd.MultiIndex.from_frame(A[['date','industry']]).isin(good)].copy()
+          valid=A['T'].value_counts().to_dict()
+          gates={'dates':A.date.nunique()>=1000,'overlap':all(valid.get(k,0)/max(base.get(k,0),1)>=.2 for k in [0,1]),'density_spread':spread>=.02}
+          emit('RESET04D_INPUT',{'rows':len(A),'raw_rows':len(D),'eligible_total':int(Q.eligible.sum()),'center':center,'density_quantiles':Q.density.quantile([0,.1,.25,.5,.75,.9,1]).tolist(),'density_10_90_spread':spread,'base':base,'complete_mixed':valid,'gates':gates,'inputs':[{'path':str(p),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()} for p in paths]})
+          def fe(a,groups,w):
+              # Exact Frisch-Waugh elimination of cell dummies, then solve the
+              # stock Schur complement with one reference per connected component.
+              # Handles weakly connected and singleton stock/cell components.
+              from scipy.sparse import coo_matrix,diags
+              from scipy.sparse.csgraph import connected_components
+              from scipy.linalg import cho_factor,cho_solve
+              a=np.array(a,dtype=np.float64,copy=True,order='C')
+              stock,cell=groups
+              ns=np.bincount(stock,weights=w);nc=np.bincount(cell,weights=w)
+              assert (ns>0).all() and (nc>0).all()
+              B=coo_matrix((w,(stock,cell)),shape=(len(ns),len(nc))).tocsr()
+              B.sum_duplicates()
+              Bn=B.multiply(1/np.sqrt(nc)).tocsr()
+              cross=(Bn@Bn.T).tocsr()
+              ncomp,comp=connected_components(cross,directed=False)
+              ref=np.unique(comp,return_index=True)[1]
+              keep=np.ones(len(ns),bool);keep[ref]=False
+              # First residualize cell effects.
+              for j in range(a.shape[1]):
+                  a[:,j]-=(np.bincount(cell,weights=w*a[:,j])/nc)[cell]
+              rhs=np.column_stack([np.bincount(stock,weights=w*a[:,j]) for j in range(a.shape[1])])
+              beta=np.zeros((len(ns),a.shape[1]))
+              if keep.any():
+                  schur=(diags(ns)-cross).tocsr()[keep][:,keep].toarray()
+                  schur=(schur+schur.T)*.5
+                  beta[keep]=cho_solve(cho_factor(schur,lower=True,check_finite=True),rhs[keep],check_finite=True)
+              a-=beta[stock]
+              for j in range(a.shape[1]):
+                  a[:,j]-=(np.bincount(cell,weights=w*a[:,j])/nc)[cell]
+              err=max(float(np.max(np.abs(np.bincount(g,weights=w*a[:,j])/n))) for g,n in [(stock,ns),(cell,nc)] for j in range(a.shape[1]))
+              assert err<1e-8, f'FE orthogonality residual {err}'
+              return a,{'solver':'Schur-Cholesky','components':int(ncomp),'max_group_mean_residual':err}
+
+          # Exact weighted residual parity against dummy WLS on connected/disconnected toy panels.
+          for st,ce in [(np.array([0,0,1,1,2,2]),np.array([0,1,1,2,0,2])),(np.array([0,0,1,1,2,3]),np.array([0,1,0,1,2,3]))]:
+              q=np.arange(len(st)*3,dtype=float).reshape(-1,3)**1.3;w=np.arange(1,len(st)+1,dtype=float)
+              X=np.column_stack([np.eye(st.max()+1)[st],np.eye(ce.max()+1)[ce]])
+              expected=q-X@np.linalg.lstsq(X*np.sqrt(w)[:,None],q*np.sqrt(w)[:,None],rcond=None)[0]
+              got,qa=fe(q,[st,ce],w);assert np.allclose(got,expected,atol=1e-10,rtol=1e-10)
+          emit('RESET04D_SOLVER_QA',{'weighted_dummy_parity':2})
+          def fit(d,w,method,interaction='I'):
+              w=np.asarray(w,dtype=float);w=w/w.mean()
+              x=d[features].to_numpy(dtype=float,copy=True);x=(x-x.mean(axis=0))/x.std(axis=0)
+              st=pd.factorize(d.code,sort=True)[0];dt=pd.factorize(d.date,sort=True)[0]
+              cell=pd.factorize(pd.MultiIndex.from_frame(d[['date','industry']]),sort=True)[0]
+              z,qa=fe(np.column_stack([d['T'].to_numpy(float),d[interaction].to_numpy(float),x,d.SEG5_60.to_numpy(float)]),[st,cell],w)
+              X=z[:,:-1];y=z[:,-1];G=X.T@(w[:,None]*X)
+              if np.linalg.cond(G)>=1e10:return {'method':method,'reason':'rank or condition failure'}
+              inv=np.linalg.inv(G);b=inv@(X.T@(w*y));res=y-X@b
+              ns=len(np.unique(st));nd=len(np.unique(dt));n=len(d);p=X.shape[1]
+              q=w*(X@inv[:,1])*res
+              V=((ns/(ns-1))*np.sum(np.bincount(st,weights=q)**2)+(nd/(nd-1))*np.sum(np.bincount(dt,weights=q)**2)-np.sum(q*q))*(n-1)/(n-p)
+              if not np.isfinite(V) or V<=0:return {'method':method,'reason':'nonpositive clustered variance','interaction':float(b[1])}
+              se=float(np.sqrt(V));point=float(b[1]);crit=float(norm.ppf(.9875))
+              return {'method':method,'effect':point,'se':se,'p':float(2*norm.sf(abs(point/se))),'ci95':[point-1.96*se,point+1.96*se],'ci97_5':[point-crit*se,point+crit*se],'state_at_mean_density':float(b[0]),'rows':n,'stocks':ns,'dates':nd,'weight_ess':float(w.sum()**2/(w@w)),'solver_qa':qa}
+          row=np.ones(len(A))
+          dw=1/A.groupby('date')['T'].transform('size').to_numpy(float)
+          results=[fit(A,row,'ROW_EQUAL'),fit(A,dw,'DATE_EQUAL')]
+          for r in results:r['gates']=gates
+          prev=0.
+          for i,r in enumerate(sorted([r for r in results if 'p' in r],key=lambda r:r['p'])):
+              prev=max(prev,min(1.,(2-i)*r['p']));r['holm_p']=prev
+          for r in results:emit('RESET04D_RESULT',r)
+          cellsize=A.groupby(['date','industry'])['T'].transform('size').to_numpy(float)
+          ncell=A.groupby('date').industry.transform('nunique').to_numpy(float)
+          emit('RESET04D_SENSITIVITY',fit(A,1/(cellsize*ncell),'DATE_INDUSTRY_EQUAL'))
+          emit('RESET04D_SENSITIVITY',fit(A,row,'ROW_EQUAL_LOO','I_loo'))
+          B=A[A.regime!=''].copy()
+          ct=B.groupby(['date','industry'])['T'].agg(['sum','count'])
+          good=ct[(ct['sum']>0)&(ct['sum']<ct['count'])].index
+          B=B[pd.MultiIndex.from_frame(B[['date','industry']]).isin(good)].copy()
+          emit('RESET04D_REGIME_SCOPE',{'rows':len(B),'retention':len(B)/len(A),'labels':B['T'].value_counts().to_dict()})
+          if len(B)>1000:
+              emit('RESET04D_SENSITIVITY',fit(B,np.ones(len(B)),'KNOWN_REGIME_ROW_EQUAL'))
+              rw=1/B.groupby(['code','regime'])['T'].transform('size').to_numpy(float)
+              emit('RESET04D_SENSITIVITY',fit(B,rw,'KNOWN_REGIME_EQUAL'))
+          emit('RESET04D_COMPLETE',{'primary_estimable':sum('p' in r for r in results),'strategy_modified':False,'independent_validation':False})
+          PY
+          python -m py_compile reset04d/analysis.py
+          OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 python -u reset04d/analysis.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-reset04d
+          path: reset04d/
