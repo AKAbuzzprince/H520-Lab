@@ -77,24 +77,47 @@ jobs:
           count(*) FILTER(WHERE total_share>0 AND total_mv>0 AND hf_close>0 AND abs(total_mv/(total_share*hf_close)-1)>.0001) total_mv_identity_failure,
           count(*) FILTER(WHERE float_share>0 AND circ_mv>0 AND hf_close>0 AND abs(circ_mv/(float_share*hf_close)-1)>.0001) circ_mv_identity_failure,
           count(*) FILTER(WHERE free_share>float_share*1.0001 OR float_share>total_share*1.0001) share_order_failure FROM h0""")
-          dup=report('HF_KEYS',"SELECT count(*) duplicate_keys FROM (SELECT code,trade_date FROM h0 GROUP BY 1,2 HAVING count(*)>1)")
-          assert dup[0]['duplicate_keys']==0
-          c.execute("""CREATE TEMP TABLE joined AS SELECT b.*,h0.* EXCLUDE(code,trade_date),h0.code IS NOT NULL AS covered
-          FROM b LEFT JOIN h0 USING(code,trade_date)""")
+          # Exact duplicates may collapse; conflicting values must remain quarantined.
+          c.execute("""CREATE TEMP TABLE h_distinct AS SELECT DISTINCT * FROM h0""")
+          c.execute("""CREATE TEMP TABLE h_key AS SELECT code,trade_date,count(*) variants FROM h_distinct GROUP BY 1,2""")
+          report('HF_DUPLICATE_DIAG',"""WITH raw AS (SELECT code,trade_date,count(*) n FROM h0 GROUP BY 1,2)
+          SELECT count(*) FILTER(WHERE raw.n>1) duplicate_keys,
+          count(*) FILTER(WHERE raw.n>1 AND h_key.variants=1) exact_duplicate_keys,
+          count(*) FILTER(WHERE h_key.variants>1) conflicting_keys,
+          sum(raw.n-h_key.variants) exact_redundant_rows,
+          sum(h_key.variants) FILTER(WHERE h_key.variants>1) conflicting_distinct_rows
+          FROM raw JOIN h_key USING(code,trade_date)""")
+          c.execute("""COPY (SELECT d.*,k.variants FROM h_distinct d JOIN h_key k USING(code,trade_date) WHERE k.variants>1 ORDER BY code,trade_date) TO 'sc00/hf_conflicting_rows.csv' (HEADER,DELIMITER ',')""")
+          c.execute("""CREATE TEMP TABLE h AS SELECT d.*,
+          coalesce(isfinite(total_share) AND total_share>0 AND isfinite(total_mv) AND total_mv>0 AND isfinite(hf_close) AND hf_close>0 AND abs(total_mv/(total_share*hf_close)-1)<=.0001,false) AS total_cap_ok,
+          coalesce(isfinite(float_share) AND float_share>0 AND isfinite(circ_mv) AND circ_mv>0 AND float_share<=total_share*1.0001 AND abs(circ_mv/(float_share*hf_close)-1)<=.0001,false) AS float_cap_ok,
+          coalesce(isfinite(free_share) AND free_share>0 AND free_share<=float_share*1.0001 AND float_share<=total_share*1.0001,false) AS free_cap_ok
+          FROM h_distinct d JOIN h_key k USING(code,trade_date) WHERE k.variants=1""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM h GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          report('HF_CLEAN_DIAG',"""SELECT count(*) retained_keys,count(*) FILTER(WHERE NOT total_cap_ok) total_cap_invalid,
+          count(*) FILTER(WHERE NOT float_cap_ok) float_cap_invalid,count(*) FILTER(WHERE NOT free_cap_ok) free_cap_invalid FROM h""")
+          c.execute("""COPY (SELECT * FROM h WHERE NOT total_cap_ok OR NOT float_cap_ok OR NOT free_cap_ok ORDER BY code,trade_date) TO 'sc00/hf_invalid_cap_rows.csv' (HEADER,DELIMITER ',')""")
+          c.execute("""CREATE TEMP TABLE joined AS SELECT b.*,h.* EXCLUDE(code,trade_date),h.code IS NOT NULL AS covered,
+          coalesce(h.total_cap_ok AND isfinite(b.close) AND abs(b.close-h.hf_close)<=.011,false) AS cap_match_ok
+          FROM b LEFT JOIN h USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM joined").fetchone()[0]==c.execute("SELECT count(*) FROM b").fetchone()[0]
           report('YEARLY_JOIN',"""SELECT year(trade_date) yr,count(*) source_rows,count(*) FILTER(WHERE tradestatus=1) active,
           count(*) FILTER(WHERE tradestatus=1 AND covered) hf_matched,
-          count(*) FILTER(WHERE tradestatus=1 AND covered AND total_share>0 AND total_mv>0) cap_available,
+          count(*) FILTER(WHERE tradestatus=1 AND cap_match_ok) cap_available,
           count(*) FILTER(WHERE tradestatus=1 AND covered AND (abs(close-hf_close)>.011 OR abs(open-hf_open)>.011 OR abs(preclose-hf_preclose)>.011)) price_mismatch,
           count(*) FILTER(WHERE tradestatus=1 AND delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') delisted_active,
           count(*) FILTER(WHERE tradestatus=1 AND covered AND delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') delisted_active_matched
           FROM joined GROUP BY 1 ORDER BY 1""")
-          report('DELIST_CAP_JOIN',"""WITH x AS(SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND total_share>0 AND total_mv>0) cap_rows,
-          arg_max(total_mv,trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_available_cap,max(trade_date) FILTER(WHERE tradestatus=1) last_active,
-          max(trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2)
+          report('DELIST_CAP_JOIN',"""WITH x AS(SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND cap_match_ok) cap_rows,
+          arg_max(total_mv,trade_date) FILTER(WHERE tradestatus=1 AND cap_match_ok) last_available_cap,max(trade_date) FILTER(WHERE tradestatus=1) last_active,
+          max(trade_date) FILTER(WHERE tradestatus=1 AND cap_match_ok) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2)
           SELECT count(*) delisted_with_bars,count(*) FILTER(WHERE cap_rows=0) no_cap_at_all,count(*) FILTER(WHERE last_active=last_cap) cap_on_last_active,count(*) FILTER(WHERE cap_rows=active AND active>0) fully_covered_active FROM x""")
-          c.execute("""COPY (SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND total_share>0 AND total_mv>0) cap_rows,max(trade_date) FILTER(WHERE tradestatus=1) last_active,max(trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2 ORDER BY 2,1) TO 'sc00/delisted_cap_coverage.csv' (HEADER,DELIMITER ',')""")
-          report('HF_SAMPLE_DATES',"""SELECT trade_date,count(*) FILTER(WHERE tradestatus=1) baseline_active,count(*) FILTER(WHERE tradestatus=1 AND covered) matched,count(*) FILTER(WHERE tradestatus=1 AND covered AND total_share>0) share_rows
+          c.execute("""COPY (SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND cap_match_ok) cap_rows,max(trade_date) FILTER(WHERE tradestatus=1) last_active,max(trade_date) FILTER(WHERE tradestatus=1 AND cap_match_ok) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2 ORDER BY 2,1) TO 'sc00/delisted_cap_coverage.csv' (HEADER,DELIMITER ',')""")
+          report('HF_SAMPLE_DATES',"""SELECT trade_date,count(*) FILTER(WHERE tradestatus=1) baseline_active,count(*) FILTER(WHERE tradestatus=1 AND covered) matched,count(*) FILTER(WHERE tradestatus=1 AND cap_match_ok) share_rows
           FROM joined WHERE trade_date IN (DATE '2017-12-29',DATE '2020-12-31',DATE '2024-04-30',DATE '2025-12-31',DATE '2026-09-24') GROUP BY 1 ORDER BY 1""")
+          report('MISSING_CAP_BY_REASON',"""SELECT CASE WHEN NOT covered THEN 'NOT_COVERED_OR_CONFLICTING' WHEN NOT coalesce(total_cap_ok,false) THEN 'INVALID_CAP' WHEN NOT cap_match_ok THEN 'PRICE_MISMATCH' ELSE 'CANDIDATE_VALID' END reason,count(*) n,count(distinct code) stocks FROM joined WHERE tradestatus=1 GROUP BY 1 ORDER BY 1""")
+          report('INDEX_COVERAGE',"""SELECT baostock_code,count(*) n,min(trade_date) first_date,max(trade_date) last_date FROM index_daily WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1 ORDER BY 1""")
+          report('ETF_COVERAGE',"""SELECT symbol,count(*) n,min(trade_date) first_date,max(trade_date) last_date FROM etf_daily WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' AND regexp_matches(symbol,'511010|511260') GROUP BY 1 ORDER BY 1""")
           # Secondary source is candidate-only: manifest checks before schema inspection. No PIT claim from field names.
           expected={'fundamentals.parquet':'fb9ed6ec048047278fcf5d4beadd722ded3c945612e354fd5adc7ee17b611e29','valuation.parquet':'226b114f4fb05cc39dc869bda127d5e1e5ccb7d34b07bac42ec5ffcc1ab3dfc5','dividends.parquet':'19122560a1311be4641cce038a9582903d8b6dce906e29e6992a74aeca81f8bb','announcements.parquet':'5a167bd44c0199a48995cf495a7adc99a6c1c279bf9ec08ae39e9197e3934f90','metadata.json':'ff7a4d76068a9ae3e904844d48209fd1f50e2e7a917ee35b7e387c767af49c65'}
           evidence={}
@@ -108,7 +131,7 @@ jobs:
           gate={'status':'BLOCKED_NOT_CERTIFIED','data_cutoff':'2026-09-24','research_only':True,'strategy_runs':0,'return_calculations':0,'frozen_period_used':False,
           'historical_delisting':'internal inventory only; official exchange reconciliation and terminal trading/settlement outstanding',
           'daily_risk_warning':'binary source isST audited; ST vs *ST vs delisting-period distinction not certified',
-          'capitalization':'coverage and arithmetic audited; effective-date share changes, provider independence, units and missing delisted stock histories need independent confirmation',
+          'capitalization':'exact duplicates collapsed on selected audit fields, conflicting keys quarantined, cap arithmetic/price match required; source completeness, effective-date share changes and units not certified',
           'PIT_financials':'secondary schema only; five fields, announcement versions and availability not certified',
           'corporate_actions':'CLEAN V1.2 provisional; cash/share ledger not certified',
           'secondary_files':evidence}
@@ -116,7 +139,7 @@ jobs:
           print('SC00_GATE0',json.dumps(gate,ensure_ascii=False),flush=True)
           PY
           python -u sc00/audit_data_integrity.py
-          (cd sc00 && sha256sum *.csv *.json *.py *.txt > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          (cd sc00 && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           echo SC00_AUDIT_COMPLETE_GATE_STILL_BLOCKED
       - uses: actions/upload-artifact@v4
         if: always()
