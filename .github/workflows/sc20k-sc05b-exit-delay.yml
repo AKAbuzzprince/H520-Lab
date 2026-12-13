@@ -85,13 +85,14 @@ jobs:
               j=p.merge(q,on=['canonical','formation_date'],how='outer',indicator=True)
               assert len(j)==114*K and j._merge.eq('both').all()
           codes=sorted(t.canonical.unique())
-          c.register('target_codes',pd.DataFrame({'canonical':codes}))
+          pd.DataFrame({'canonical':codes}).to_parquet('input/target_codes.parquet',index=False)
+          c.execute("CREATE TEMP VIEW target_codes AS SELECT * FROM read_parquet('input/target_codes.parquet')").fetchall()
           c.execute("""CREATE TEMP TABLE raw AS WITH r AS (
           SELECT *,CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical FROM cl)
           SELECT r.* FROM r JOIN target_codes USING(canonical)
           WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
           WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""")
-          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchall()[0][0]==0
           z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
           qcal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
           assert qcal.is_unique and qcal.is_monotonic_increasing
@@ -124,7 +125,8 @@ jobs:
               parts.append(pd.DataFrame(data))
           report('decode_failures',pd.DataFrame(fail,columns=['canonical','field','reason']))
           q=pd.concat(parts,ignore_index=True);assert q.trade_date.max()<=cut and not q.duplicated(['canonical','trade_date']).any()
-          c.register('q',q)
+          q.to_parquet('input/q_dev.parquet',index=False)
+          c.execute("CREATE TEMP VIEW q AS SELECT * FROM read_parquet('input/q_dev.parquet')").fetchall()
           base=c.execute("""SELECT r.canonical,r.trade_date,r.k,r.raw_close,r.tradestatus,r.strict_ok,q.q_up_limit,q.q_down_limit,
           CASE WHEN r.strict_ok AND q.q_close>0 AND isfinite(q.q_close) AND abs(q.q_close-r.raw_close)<=.011
           AND q.q_factor>0 AND isfinite(q.q_factor) THEN q.q_close*q.q_factor END adjusted_proxy,
