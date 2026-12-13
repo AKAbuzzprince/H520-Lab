@@ -1,0 +1,159 @@
+name: SC20K SC-05A concentration feasibility
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc05a-concentration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: original
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc02a-pool-bridge
+          run-id: 49138309363
+          github-token: ${{ github.token }}
+          path: bridge
+      - name: Verify isolated development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in original bridge; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s original/position_labels.parquet
+          test -s original/monthly_cohorts.csv
+          test -s bridge/p0_positions.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Frozen extreme-rank cohort diagnostics
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC05A_CONCENTRATION_DIAGNOSTIC','cutoff':'2026-09-24','source_runs':[49136450867,49138309363],'source_artifacts':[16684859579,16685828264],
+          'primary':'original G bottom10, first four smallest total-cap ranks vs entire original G bottom10, equal monthly formation weights, 60-session missing-zero quote proxy',
+          'secondary':'first two, first twenty as concentration comparator; fixed first two/four passing signal-close affordability condition 100*raw_close+5<=20000/K, compare to both original bottom10 and affordability-eligible bottom10; deterministic total cap ascending and canonical tie, no reranking after observing returns',
+          'affordability':'necessary signal-close proxy only; not actual next-session affordability, actual fees, lot allocations, execution or cash ledger. Vacant slots remain zero; no substitute after future outcomes become known.',
+          'scenarios':'missing-zero primary, observed-only, exit-loss stress, entry-upper cash, combined limit stress; illustrative 75.2bp and 100bp deducted once per nominal selected slot in sensitivity only, not actual fee model',
+          'diagnostics':'cohort return median, fraction negative, <=-10%, p05, worst, distinct issuers, largest issuer contribution, entry/exit missing and limit flags, concentration risk, cost sensitivity; overlapping cohort observations not independent account paths',
+          'inference':'12-calendar-month moving block bootstrap, 10000 draws seed 20261214, descriptive 95% interval; fixed primary, secondary exploratory; leave-one-year-out; no MC account simulation, no HMM, no holdout',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; cannot infer realized account performance or validate alpha'})
+          c.execute("CREATE TEMP VIEW l AS SELECT * FROM read_parquet('original/position_labels.parquet') WHERE pool='BASIC_TRADABLE' AND factor='TOTAL' AND horizon=60")
+          a=c.execute("SELECT * FROM l").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          assert len(a)==278915 and a.formation_date.nunique()==114 and (a.pctl<=.10).sum()==27842
+          assert not a.duplicated(['canonical','formation_date']).any()
+          assert (a.formation_date<a.entry_date).all() and (a.entry_date<a.exit_date).all() and (a.exit_date<=pd.Timestamp('2026-09-24')).all()
+          u=c.execute("SELECT canonical,formation_date,G,raw_close,cap_value FROM read_parquet('bridge/p0_positions.parquet') WHERE G").df()
+          u.formation_date=pd.to_datetime(u.formation_date)
+          j=a.merge(u,on=['canonical','formation_date'],how='outer',suffixes=('','_u'),indicator=True,validate='one_to_one')
+          assert j._merge.eq('both').all()
+          np.testing.assert_allclose(j.cap_value,j.cap_value_u,rtol=0,atol=1e-10)
+          assert np.isfinite(j.raw_close).all() and (j.raw_close>0).all()
+          d=j.drop(columns=['_merge','cap_value_u'])
+          d['known']=d.ret_proxy
+          d['zero']=d.ret_proxy.fillna(0.)
+          d['stress']=d.ret_proxy.fillna(pd.Series(np.where(d.entry_known,-1.,0.),index=d.index))
+          d['entry_cash']=np.where(d.entry_at_upper_limit,0.,d.zero)
+          d['limit_stress']=np.where(d.entry_at_upper_limit,0.,np.where(d.entry_known & d.exit_at_lower_limit,-1.,d.stress))
+          d['small']=d.pctl<=.10
+          ys=['known','zero','stress','entry_cash','limit_stress']
+          orig=pd.read_csv('original/monthly_cohorts.csv')
+          orig.formation_date=pd.to_datetime(orig.formation_date)
+          orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
+          replay=(d[d.small].groupby('formation_date')[['known','zero','stress']].mean()-d.groupby('formation_date')[['known','zero','stress']].mean()).reset_index()
+          ck=replay.merge(orig[['formation_date','excess_known','excess_zero','excess_stress']],on='formation_date',validate='one_to_one')
+          assert len(ck)==114
+          for y in ['known','zero','stress']:np.testing.assert_allclose(ck[y],ck['excess_'+y],atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'rows':len(d),'months':len(ck),'bottom10':int(d.small.sum())})
+          b=d[d.small].sort_values(['formation_date','cap_value','canonical']).copy()
+          b['rank']=b.groupby('formation_date').cumcount()+1
+          n=b.groupby('formation_date').size()
+          assert n.min()>=20
+          assert (b.pctl<=.10).all()
+          rows=[];selected=[];capacity=[]
+          for t,g in b.groupby('formation_date',sort=True):
+              for K,afford in [(2,False),(4,False),(20,False),(2,True),(4,True)]:
+                  name=('AFFORD_' if afford else 'RAW_')+str(K)
+                  universe=g[100*g.raw_close+5<=20000/K] if afford else g
+                  x=universe.head(K).copy()
+                  assert len(x)<=K
+                  x['spec']=name;x['slots']=K
+                  selected.append(x[['canonical','formation_date','spec','slots','rank','pctl','raw_close','cap_value','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit','ret_proxy','zero','stress','entry_cash','limit_stress']])
+                  capacity.append({'month':t,'spec':name,'slots':K,'eligible':len(universe),'selected':len(x),'unfilled':K-len(x),'original_topK_affordable':int((100*g.head(K).raw_close+5<=20000/K).sum()) if K in [2,4] else None})
+                  for y in ys:
+                      # known-only mean has its own denominator and is not a slot portfolio.
+                      val=x[y].mean() if y=='known' else x[y].sum()/K
+                      base=g[y].mean();eligible_base=universe[y].mean()
+                      rows.append({'month':t,'spec':name,'metric':y,'K':K,'filled':len(x),'selected_proxy':val,'bottom10':base,'eligible_bottom10':eligible_base,'difference':val-base,'eligible_difference':val-eligible_base})
+          s=pd.concat(selected,ignore_index=True);cap=pd.DataFrame(capacity);m=pd.DataFrame(rows)
+          s.to_parquet(O/'selected_labels.parquet',index=False)
+          report('capacity_monthly',cap,5)
+          report('CAPACITY',cap.groupby('spec').agg(months=('month','size'),slots=('slots','sum'),selected=('selected','sum'),unfilled=('unfilled','sum'),min_eligible=('eligible','min'),original_topK_affordable=('original_topK_affordable','sum')).reset_index())
+          report('monthly',m,5)
+          summary=[]
+          for (spec,y),x in m.groupby(['spec','metric']):
+              r=x.selected_proxy.dropna()
+              if len(r):
+                  summary.append({'spec':spec,'metric':y,'months':len(r),'mean':r.mean(),'median':r.median(),'p05':r.quantile(.05),'worst':r.min(),'negative_fraction':(r<0).mean(),'down10_fraction':(r<=-.10).mean(),'bottom10_mean':x.bottom10.mean(),'mean_diff':x.difference.mean(),'affordable_mean_diff':x.eligible_difference.mean()})
+          report('COHORT_SUMMARY',pd.DataFrame(summary))
+          events=s.assign(entry_unknown=~s.entry_known,exit_unknown=s.entry_known&~s.exit_known)
+          report('EXECUTION_FLAGS',events.groupby('spec').agg(positions=('canonical','size'),issuers=('canonical','nunique'),entry_unknown=('entry_unknown','sum'),exit_unknown=('exit_unknown','sum'),entry_upper=('entry_at_upper_limit','sum'),exit_lower=('exit_at_lower_limit','sum')).reset_index())
+          issuer=s.assign(contribution=s.zero/s.slots/114).groupby(['spec','canonical']).agg(positions=('canonical','size'),contribution=('contribution','sum')).reset_index()
+          issuer['abs_contribution']=issuer.contribution.abs()
+          report('ISSUER_TOP',issuer.sort_values(['spec','abs_contribution'],ascending=[True,False]).groupby('spec').head(5).reset_index(drop=True))
+          friction=[]
+          for (spec,y),x in m[m.metric.isin(['zero','stress','entry_cash','limit_stress'])].groupby(['spec','metric']):
+              for bp in [0,75.2,100]:
+                  r=x.selected_proxy-bp/10000*x.filled/x.K
+                  friction.append({'spec':spec,'metric':y,'cost_bp':bp,'mean':r.mean(),'median':r.median(),'negative_fraction':(r<0).mean(),'down10_fraction':(r<=-.10).mean(),'mean_vs_gross_bottom10':(r-x.bottom10).mean()})
+          report('FRICTION',pd.DataFrame(friction),65)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M');N=len(months);L=12
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for (spec,y),x in m.groupby(['spec','metric']):
+              v=x.set_index(pd.DatetimeIndex(x.month).to_period('M')).difference.reindex(months).to_numpy(float)
+              nn=int(np.isfinite(v).sum());lo=hi=np.nan
+              if nn>=60:
+                  z=v[ix];cnt=np.isfinite(z).sum(axis=1)
+                  avg=np.divide(np.nansum(z,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                  lo,hi=np.nanquantile(avg,[.025,.975])
+              stats.append({'spec':spec,'metric':y,'months':nn,'mean_diff':float(np.nanmean(v)) if nn else np.nan,'lower95':lo,'upper95':hi})
+              for yr in sorted(x.month.dt.year.unique()):
+                  zz=x[x.month.dt.year.ne(yr)]
+                  loo.append({'spec':spec,'metric':y,'excluded_year':int(yr),'mean_diff':zz.difference.mean()})
+          q=pd.DataFrame(stats);report('BOOTSTRAP',q);report('leave_one_year_out',pd.DataFrame(loo),5)
+          r=q[(q.spec=='RAW_4')&(q.metric=='zero')].iloc[0]
+          def finite(x):return float(x) if np.isfinite(x) else None
+          status={'status':'SC05A_DIAGNOSTIC_COMPLETE','primary':{'months':int(r.months),'mean_diff':finite(r.mean_diff),'interval':[finite(r.lower95),finite(r.upper95)]},'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24','note':'Equal-slot overlapping formation cohorts only, not wealth paths. No actual next-day affordability, fills, cash or terminal settlements certified.'}
+          emit('STATUS',status)
+          (O/'verdict.md').write_text('# SC05A\n\n'+json.dumps(status,ensure_ascii=False,indent=2)+'\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc05a-concentration
+          path: out/
+          retention-days: 30
