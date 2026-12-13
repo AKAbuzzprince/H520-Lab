@@ -1,0 +1,205 @@
+name: DATA-CORE V1.1 bridge reconciliation and state precision
+on:
+  push:
+    paths:
+      - '.github/workflows/data-core-v11.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Restore immutable development snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --max-time 900 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+      - name: Full mainboard integrity, candidate repair and propagation audit
+        run: |
+          set -euo pipefail
+          mkdir -p data-core
+          cat > data-core/audit.py <<'PY'
+          import duckdb, numpy as np, pandas as pd, json, hashlib
+          from pathlib import Path
+          O=Path('data-core')
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          c.execute("SET memory_limit='5GB'")
+          c.execute("SET threads=4")
+          def emit(k,x):
+              s=json.dumps(x,default=lambda v:v.item() if isinstance(v,np.generic) else str(v),allow_nan=False)
+              print(k,s,flush=True)
+              with (O/'results.jsonl').open('a') as f:f.write(json.dumps({'tag':k,'result':json.loads(s)})+'\n')
+          def report(k,sql):
+              d=c.execute(sql).df()
+              d.to_csv(O/(k+'.csv'),index=False)
+              emit(k,json.loads(d.to_json(orient='records',date_format='iso')))
+          emit('DATA_CORE_PROTOCOL',{'source_sha256':'95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778','scope':'historical listed mainboard, 2011-01-04 through 2026-09-24; 2010 warmup only; no sealed data','bridge':'abs(preclose*factor/(previous close*previous factor)-1)>0.005, adjacent active sessions; compare 0.001 and 0.01 as QA only','candidate':'chain close/preclose only on adjacent valid sessions; reanchor after invalid/gap; no returns across segment break; raw execution prices untouched; unverified reference price semantics, not certified total-return series','impact':'paired calendar-aware MA5/20 state and 20/60 day close-close label diagnostic, not exact RESET03A replay; no optimization','gate':'no duplicate primary keys, no invalid inputs within candidate continuous segment; external validation pending; no production promotion'})
+          report('SCHEMA',"SELECT table_name,column_name,data_type FROM information_schema.columns WHERE table_name IN ('bars','adj_factors','security_master','trade_calendar') ORDER BY table_name,ordinal_position")
+          report('KEYS',"""SELECT 'bars' AS tbl,count(*) AS duplicates FROM (SELECT security_id,trade_date FROM bars WHERE trade_date<=DATE '2026-09-24' GROUP BY 1,2 HAVING count(*)>1)
+          UNION ALL SELECT 'adj_factors',count(*) FROM (SELECT security_id,ex_date FROM adj_factors WHERE ex_date<=DATE '2026-09-24' GROUP BY 1,2 HAVING count(*)>1)
+          UNION ALL SELECT 'security_master',count(*) FROM (SELECT security_id FROM security_master GROUP BY 1 HAVING count(*)>1)
+          UNION ALL SELECT 'trade_calendar',count(*) FROM (SELECT calendar_date FROM trade_calendar WHERE calendar_date<=DATE '2026-09-24' GROUP BY 1 HAVING count(*)>1)""")
+          assert c.execute("SELECT count(*) FROM (SELECT security_id,trade_date FROM bars WHERE trade_date<=DATE '2026-09-24' GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT security_id,ex_date FROM adj_factors WHERE ex_date<=DATE '2026-09-24' GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cols={x[0].lower():x[0] for x in c.execute('DESCRIBE bars').fetchall()}
+          pct='b."'+cols['pctchg']+'"' if 'pctchg' in cols else 'CAST(NULL AS DOUBLE)'
+          c.execute("""CREATE TEMP TABLE cal AS SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) AS k FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2010-01-04' AND DATE '2026-09-24'""")
+          c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2011-01-04') AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""")
+          c.execute(f"""CREATE TEMP TABLE base AS
+          WITH b0 AS (SELECT b.security_id,s.baostock_code AS code,b.trade_date,cal.k,b.open,b.high,b.low,b.close,b.preclose,b.volume,b.amount,b.turn,b.tradestatus,b.isST,b.adjustflag,{pct} AS pctchg
+          FROM bars b JOIN scope s USING(security_id) JOIN cal ON cal.calendar_date=b.trade_date
+          WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)),
+          f0 AS (SELECT * FROM adj_factors WHERE ex_date<=DATE '2026-09-24')
+          SELECT b0.*,f0.ex_date,coalesce(f0.back_factor,1.0) AS factor,f0.back_factor IS NULL AS factor_missing
+          FROM b0 ASOF LEFT JOIN f0 ON b0.security_id=f0.security_id AND b0.trade_date>=f0.ex_date""")
+          c.execute("""CREATE TEMP TABLE aligned AS WITH a AS (
+          SELECT *,coalesce(tradestatus=1 AND isfinite(open) AND isfinite(high) AND isfinite(low) AND isfinite(close) AND isfinite(preclose) AND least(open,high,low,close,preclose)>0 AND high>=greatest(open,close) AND low<=least(open,close) AND volume>0 AND amount>0,false) AS raw_ok,
+          coalesce(isfinite(factor) AND factor>0,false) AS fac_ok FROM base),
+          b AS (SELECT *,lag(k) OVER w AS pk,lag(close) OVER w AS pcl,lag(factor) OVER w AS pf,lag(raw_ok) OVER w AS prior_raw,lag(fac_ok) OVER w AS prior_fac,lag(tradestatus) OVER w AS prior_status FROM a WINDOW w AS(PARTITION BY security_id ORDER BY k)),
+          z AS (SELECT *,coalesce(raw_ok AND prior_raw AND k=pk+1,false) AS pair,
+          CASE WHEN raw_ok AND prior_raw AND k=pk+1 AND fac_ok AND prior_fac THEN preclose*factor/(pcl*pf)-1 END AS bridge_error,
+          CASE WHEN raw_ok AND prior_raw AND k=pk+1 THEN preclose/pcl-1 END AS reference_shift,
+          CASE WHEN fac_ok AND prior_fac AND k=pk+1 THEN factor/pf-1 END AS factor_shift
+          FROM b)
+          SELECT *,coalesce(abs(bridge_error)>.005,false) AS bad_bridge,
+          CASE WHEN raw_ok AND isfinite(pctchg) THEN abs((close/preclose-1)*100-pctchg) END AS pct_error_pp
+          FROM z""")
+          report('COVERAGE',"""SELECT count(*) n,count(distinct code) stocks,count(distinct trade_date) dates,min(trade_date) first_date,max(trade_date) last_date FROM aligned WHERE trade_date>=DATE '2011-01-04'""")
+          report('QUALITY_BY_YEAR',"""SELECT year(trade_date) yr,count(*) n,count(*) FILTER(WHERE raw_ok) raw_ok,count(*) FILTER(WHERE pair) adjacent_pairs,count(*) FILTER(WHERE factor_missing) factor_default_rows,count(*) FILTER(WHERE NOT fac_ok) invalid_factor,count(*) FILTER(WHERE abs(bridge_error)>.001) bridge_10bp,count(*) FILTER(WHERE bad_bridge) bridge_50bp,count(*) FILTER(WHERE abs(bridge_error)>.01) bridge_100bp,count(*) FILTER(WHERE pct_error_pp>.05) pct_mismatch,count(*) FILTER(WHERE pct_error_pp IS NOT NULL) pct_comparable,count(*) FILTER(WHERE tradestatus=0 AND (volume>0 OR amount>0)) suspended_volume FROM aligned WHERE trade_date>=DATE '2011-01-04' GROUP BY 1 ORDER BY 1""")
+          report('BRIDGE_CLASS',"""SELECT CASE WHEN abs(reference_shift)>.005 AND abs(coalesce(factor_shift,0))<=.005 THEN 'REFERENCE_SHIFT_WITHOUT_FACTOR_CHANGE' WHEN abs(reference_shift)<=.005 AND abs(coalesce(factor_shift,0))>.005 THEN 'FACTOR_CHANGE_WITHOUT_REFERENCE_SHIFT' ELSE 'BOTH_OR_OTHER' END class,count(*) n,count(distinct code) stocks,max(abs(bridge_error)) max_error FROM aligned WHERE bad_bridge AND trade_date>=DATE '2011-01-04' GROUP BY 1 ORDER BY 1""")
+          c.execute("""COPY (SELECT code,trade_date,k,open,close,preclose,pcl,factor,pf,ex_date,adjustflag,tradestatus,reference_shift,factor_shift,bridge_error,pct_error_pp FROM aligned WHERE bad_bridge AND trade_date>=DATE '2011-01-04' ORDER BY code,trade_date) TO 'data-core/bridge_anomalies.csv' (HEADER,DELIMITER ',')""")
+          report('TOP_ANOMALIES',"""SELECT code,trade_date,close,preclose,pcl,factor,pf,ex_date,bridge_error FROM aligned WHERE bad_bridge AND trade_date>=DATE '2011-01-04' ORDER BY abs(bridge_error) DESC LIMIT 12""")
+          report('CODE_600652',"""SELECT code,trade_date,close,preclose,pcl,factor,pf,ex_date,bridge_error FROM aligned WHERE code='sh.600652' AND bad_bridge AND trade_date>=DATE '2011-01-04' ORDER BY trade_date LIMIT 30""")
+          # Independent candidate chain, only within uninterrupted valid segments.
+          c.execute("""CREATE TEMP TABLE chain AS WITH a AS (
+          SELECT *,sum(CASE WHEN pair THEN 0 ELSE 1 END) OVER(PARTITION BY security_id ORDER BY k ROWS UNBOUNDED PRECEDING) AS seg FROM aligned),
+          b AS (SELECT *,first_value(close) OVER w AS anchor,
+          sum(CASE WHEN pair THEN ln(close/preclose) ELSE 0 END) OVER w AS acc
+          FROM a WINDOW w AS(PARTITION BY security_id,seg ORDER BY k ROWS UNBOUNDED PRECEDING))
+          SELECT *,CASE WHEN raw_ok THEN anchor*exp(acc) END AS new_close,CASE WHEN raw_ok AND fac_ok THEN close*factor END AS old_close FROM b""")
+          report('CANDIDATE_QA',"""WITH x AS (SELECT *,lag(new_close) OVER(PARTITION BY security_id ORDER BY k) AS prev_new FROM chain)
+          SELECT count(*) FILTER(WHERE pair) pairs,count(*) FILTER(WHERE pair AND (NOT isfinite(new_close) OR new_close<=0 OR abs(new_close/prev_new/(close/preclose)-1)>1e-9)) AS failed_identity,
+          count(*) FILTER(WHERE raw_ok AND (new_close IS NULL OR NOT isfinite(new_close) OR new_close<=0)) AS invalid_candidate,
+          count(*) FILTER(WHERE pair AND bad_bridge) candidate_reconnected_anomaly_pairs,
+          count(*) FILTER(WHERE raw_ok AND NOT pair) reanchors
+          FROM x WHERE trade_date>=DATE '2011-01-04'""")
+          # 03A-like windows, consecutive calendar required. Not exact riskset or executable label replay.
+          c.execute("""CREATE TEMP TABLE impact AS WITH w AS (
+          SELECT *,lag(k,20) OVER z AS k20,lag(k,60) OVER z AS k60,
+          count(new_close) OVER w21 AS nc21,count(old_close) OVER w21 AS oc21,sum(CAST(bad_bridge AS INTEGER)) OVER w21 AS br21,
+          count(new_close) OVER w61 AS nc61,count(old_close) OVER w61 AS oc61,sum(CAST(bad_bridge AS INTEGER)) OVER w61 AS br61,
+          avg(new_close) OVER w5 AS nm5,avg(new_close) OVER w20 AS nm20,
+          avg(old_close) OVER w5 AS om5,avg(old_close) OVER w20 AS om20,
+          lag(new_close,5) OVER z AS nlag5,lag(old_close,5) OVER z AS olag5,
+          lead(k,20) OVER z AS fk20,lead(k,60) OVER z AS fk60,
+          lead(new_close,20) OVER z AS fn20,lead(old_close,20) OVER z AS fo20,
+          lead(new_close,60) OVER z AS fn60,lead(old_close,60) OVER z AS fo60,
+          count(new_close) OVER f20 AS fnc20,count(old_close) OVER f20 AS foc20,sum(CAST(bad_bridge AS INTEGER)) OVER f20 AS fbr20,
+          count(new_close) OVER f60 AS fnc60,count(old_close) OVER f60 AS foc60,sum(CAST(bad_bridge AS INTEGER)) OVER f60 AS fbr60
+          FROM chain WINDOW z AS (PARTITION BY security_id ORDER BY k),
+          w5 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+          w20 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+          w21 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW),
+          w61 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 60 PRECEDING AND CURRENT ROW),
+          f20 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 20 FOLLOWING),
+          f60 AS (PARTITION BY security_id ORDER BY k ROWS BETWEEN 1 FOLLOWING AND 60 FOLLOWING)),
+          q AS (SELECT *,coalesce(raw_ok AND isST=0 AND k-k20=20 AND nc21=21,false) AS nq,
+          coalesce(raw_ok AND isST=0 AND k-k20=20 AND oc21=21 AND br21=0,false) AS oq,
+          coalesce(raw_ok AND isST=0 AND k-k60=60 AND nc61=61,false) AS nq61,
+          coalesce(raw_ok AND isST=0 AND k-k60=60 AND oc61=61 AND br61=0,false) AS oq61,
+          4*CAST(nm5<nm20 AS INTEGER)+2*CAST(new_close>nlag5 AS INTEGER)+CAST(new_close>nm5 AS INTEGER) AS ns,
+          4*CAST(om5<om20 AS INTEGER)+2*CAST(old_close>olag5 AS INTEGER)+CAST(old_close>om5 AS INTEGER) AS os,
+          CASE WHEN fk20-k=20 AND fnc20=20 AND raw_ok THEN fn20/new_close-1 END AS nr20,
+          CASE WHEN fk20-k=20 AND foc20=20 AND fbr20=0 AND raw_ok AND fac_ok THEN fo20/old_close-1 END AS or20,
+          CASE WHEN fk60-k=60 AND fnc60=60 AND raw_ok THEN fn60/new_close-1 END AS nr60,
+          CASE WHEN fk60-k=60 AND foc60=60 AND fbr60=0 AND raw_ok AND fac_ok THEN fo60/old_close-1 END AS or60
+          FROM w) SELECT * FROM q WHERE trade_date>=DATE '2011-01-04'""")
+          report('IMPACT_BY_YEAR',"""SELECT year(trade_date) yr,count(*) FILTER(WHERE oq) old_eligible21,count(*) FILTER(WHERE nq) candidate_eligible21,count(*) FILTER(WHERE nq AND NOT oq) recovered21,count(*) FILTER(WHERE oq61) old_eligible61,count(*) FILTER(WHERE nq61) candidate_eligible61,count(*) FILTER(WHERE nq61 AND NOT oq61) recovered61,count(*) FILTER(WHERE oq AND nq AND os!=ns) common_state_changed,count(*) FILTER(WHERE oq AND os=7) old_state7,count(*) FILTER(WHERE nq AND ns=7) candidate_state7,count(*) FILTER(WHERE oq AND nq AND os=7 AND ns!=7) old7_lost,count(*) FILTER(WHERE oq AND nq AND os!=7 AND ns=7) common7_added,count(*) FILTER(WHERE nq AND NOT oq AND ns=7) recovered7,count(*) FILTER(WHERE or20 IS NOT NULL AND nr20 IS NOT NULL AND oq AND nq) common_r20,count(*) FILTER(WHERE or20 IS NOT NULL AND nr20 IS NOT NULL AND oq AND nq AND abs(or20-nr20)>.005) changed_r20_50bp,count(*) FILTER(WHERE or60 IS NOT NULL AND nr60 IS NOT NULL AND oq AND nq) common_r60,count(*) FILTER(WHERE or60 IS NOT NULL AND nr60 IS NOT NULL AND oq AND nq AND abs(or60-nr60)>.005) changed_r60_50bp FROM impact GROUP BY 1 ORDER BY 1""")
+          report('IMPACT_SUMMARY',"""SELECT count(*) FILTER(WHERE oq) old_eligible21,count(*) FILTER(WHERE nq) candidate_eligible21,count(*) FILTER(WHERE nq AND NOT oq) recovered21,count(*) FILTER(WHERE oq AND NOT nq) old_only21,count(*) FILTER(WHERE oq61) old_eligible61,count(*) FILTER(WHERE nq61) candidate_eligible61,count(*) FILTER(WHERE oq AND nq AND os!=ns) common_state_changed,count(*) FILTER(WHERE oq AND os=7) old_state7,count(*) FILTER(WHERE nq AND ns=7) candidate_state7,count(*) FILTER(WHERE oq AND nq AND os=7 AND ns!=7) old7_lost,count(*) FILTER(WHERE oq AND nq AND os!=7 AND ns=7) common7_added,count(*) FILTER(WHERE nq AND NOT oq AND ns=7) recovered7,count(*) FILTER(WHERE oq AND nq AND or20 IS NOT NULL AND nr20 IS NOT NULL) common_r20,median(abs(or20-nr20)) FILTER(WHERE oq AND nq) median_abs_r20_delta,quantile_cont(abs(or20-nr20),.99) FILTER(WHERE oq AND nq) p99_abs_r20_delta,count(*) FILTER(WHERE oq AND nq AND abs(or20-nr20)>.005) changed_r20_50bp,count(*) FILTER(WHERE oq AND nq AND or60 IS NOT NULL AND nr60 IS NOT NULL) common_r60,count(*) FILTER(WHERE oq AND nq AND abs(or60-nr60)>.005) changed_r60_50bp FROM impact""")
+          # Reconcile alternate definitions, not a claim to reproduce Astra's unspecified 2201.
+          c.execute("""CREATE TEMP TABLE detail AS WITH x AS (
+          SELECT *,lag(factor_missing) OVER w AS prior_missing,
+          CASE WHEN close>0 AND preclose>0 AND pcl>0 AND fac_ok AND prior_fac THEN preclose*factor/(pcl*pf)-1 END AS obs_error
+          FROM aligned WINDOW w AS(PARTITION BY security_id ORDER BY k))
+          SELECT * FROM x WHERE trade_date>=DATE '2011-01-04'""")
+          report('BRIDGE_RECONCILE',"""SELECT count(*) FILTER(WHERE abs(obs_error)>.005) observed_all_rows,
+          count(*) FILTER(WHERE raw_ok AND prior_raw AND abs(obs_error)>.005) observed_valid_pair,
+          count(*) FILTER(WHERE raw_ok AND prior_raw AND k=pk+1 AND abs(obs_error)>.005) calendar_adjacent_valid,
+          count(*) FILTER(WHERE k<>pk+1 AND abs(obs_error)>.005) across_missing_calendar,
+          count(*) FILTER(WHERE (NOT raw_ok OR NOT coalesce(prior_raw,false)) AND abs(obs_error)>.005) invalid_or_suspended_pair,
+          count(*) FILTER(WHERE abs(obs_error)>.005 AND prior_missing AND NOT factor_missing) initial_factor_appearance_all,
+          count(*) FILTER(WHERE bad_bridge AND prior_missing AND NOT factor_missing) initial_factor_appearance_adjacent,
+          count(*) FILTER(WHERE bad_bridge AND NOT coalesce(prior_missing,false) AND NOT factor_missing) already_anchored_adjacent
+          FROM detail""")
+          report('BRIDGE_BY_ANCHOR',"""SELECT CASE WHEN prior_missing AND NOT factor_missing THEN 'FIRST_OBSERVED_FACTOR'
+          WHEN NOT coalesce(prior_missing,false) AND NOT factor_missing THEN 'BOTH_FACTORS_PRESENT'
+          ELSE 'OTHER' END AS category, count(*) n, count(distinct code) stocks,
+          max(abs(bridge_error)) max_error, median(abs(bridge_error)) median_error
+          FROM detail WHERE bad_bridge GROUP BY 1 ORDER BY 1""")
+          c.execute("""COPY (SELECT code,trade_date,pk,k,raw_ok,prior_raw,tradestatus,prior_status,factor,pf,ex_date,factor_missing,prior_missing,preclose,pcl,obs_error,bridge_error FROM detail WHERE abs(obs_error)>.005 ORDER BY code,trade_date) TO 'data-core/all_observed_bridge_anomalies.csv' (HEADER,DELIMITER ',')""")
+          # Identify actual bit flips versus floating point ties in common eligible rows.
+          c.execute("""CREATE TEMP TABLE flips AS WITH d AS (
+          SELECT code,trade_date,os,ns,om5/om20-1 AS o_s,nm5/nm20-1 AS n_s,old_close/olag5-1 AS o_r1,new_close/nlag5-1 AS n_r1,old_close/om5-1 AS o_r2,new_close/nm5-1 AS n_r2
+          FROM impact WHERE oq AND nq AND os!=ns), f AS (
+          SELECT *,((os & 4)!=(ns & 4)) AS flip_s,((os & 2)!=(ns & 2)) AS flip_r1,((os & 1)!=(ns & 1)) AS flip_r2 FROM d)
+          SELECT *,
+          (NOT flip_s OR greatest(abs(o_s),abs(n_s))<=1e-9)
+          AND (NOT flip_r1 OR greatest(abs(o_r1),abs(n_r1))<=1e-9)
+          AND (NOT flip_r2 OR greatest(abs(o_r2),abs(n_r2))<=1e-9) AS all_flips_near_tie
+          FROM f""")
+          report('STATE_PRECISION',"""SELECT count(*) changed,count(*) FILTER(WHERE all_flips_near_tie) all_near_tie,
+          count(*) FILTER(WHERE NOT all_flips_near_tie) non_tie,
+          count(*) FILTER(WHERE flip_s) s_flips,count(*) FILTER(WHERE flip_r1) r1_flips,count(*) FILTER(WHERE flip_r2) r2_flips,
+          count(*) FILTER(WHERE os=7 AND ns!=7 AND all_flips_near_tie) lost7_tie,
+          count(*) FILTER(WHERE os!=7 AND ns=7 AND all_flips_near_tie) added7_tie,
+          count(*) FILTER(WHERE os=7 AND ns!=7 AND NOT all_flips_near_tie) lost7_nontie,
+          count(*) FILTER(WHERE os!=7 AND ns=7 AND NOT all_flips_near_tie) added7_nontie FROM flips""")
+          c.execute("""COPY (SELECT * FROM flips ORDER BY code,trade_date) TO 'data-core/state_flips.parquet' (FORMAT PARQUET,COMPRESSION ZSTD)""")
+          report('RETURN_OUTLIERS',"""SELECT code,trade_date,or20,nr20,or60,nr60 FROM impact WHERE oq AND nq AND (abs(or20-nr20)>.005 OR abs(or60-nr60)>.005) ORDER BY code,trade_date""")
+          # Ten actual viewer observations from ellendan/a-share-prices; two top anomalies unavailable.
+          ext=pd.DataFrame([
+          ('sh.600651','2011-05-05',10.85,10.70,10.86,-1.47),
+          ('sh.600602','2016-06-07',10.27,10.36,10.23,1.27),
+          ('sh.600621','2011-06-03',7.23,7.29,7.24,.69),
+          ('sh.600603','2017-09-27',9.15,9.08,9.14,-.66),
+          ('sh.600608','2019-04-15',5.21,5.13,5.15,-.3883),
+          ('sh.600615','2019-04-15',14.13,13.92,14.00,-.5714),
+          ('sz.000001','2012-10-19',13.42,13.43,13.41,.15),
+          ('sh.600868','2017-04-20',5.45,5.35,5.46,-2.01),
+          ('sh.600604','2013-06-26',7.80,7.76,7.79,-.39),
+          ('sh.600617','2015-04-20',20.42,22.45,20.41,10.0),
+          ('sh.600652','2013-07-08',None,None,None,None),
+          ('sh.600614','2013-07-03',None,None,None,None)],
+          columns=['code','date','hf_open','hf_close','hf_preclose','hf_pct'])
+          ext['source']='https://huggingface.co/datasets/ellendan/a-share-prices'
+          ext['source_repo_sha']='c74a2d70361e8cae2a9093e1e293e31e6c421d62'
+          ext['retrieval']='Dataset Viewer exact code/date filter; source revision metadata observed, viewer conversion revision not independently pinned'
+          ext.to_csv(O/'hf_reference_observations.csv',index=False)
+          c.register('external_reference',ext)
+          report('HF_CROSSCHECK',"""SELECT e.code,e.date,e.hf_open,e.hf_close,e.hf_preclose,e.hf_pct,d.open,d.close,d.preclose,d.pctchg,d.bridge_error,d.prior_missing,
+          CASE WHEN e.hf_close IS NULL THEN 'NOT_COVERED' WHEN d.code IS NULL THEN 'LOCAL_MISSING' WHEN abs(e.hf_close-d.close)<=.000001 AND abs(e.hf_preclose-d.preclose)<=.000001 AND abs(e.hf_open-d.open)<=.000001 THEN 'OHLC_REFERENCE_MATCH' ELSE 'MISMATCH' END AS status
+          FROM external_reference e LEFT JOIN detail d ON d.code=e.code AND d.trade_date=CAST(e.date AS DATE) ORDER BY e.code""")
+          emit('DATA_CORE_V11_COMPLETE',{'candidate_certified':False,'raw_database_modified':False,'external_sample':12,'source_independence_verified':False,'external_corporate_actions_verified':False,'state_precision_is_diagnostic_only':True,'prior_strategy_replayed':False,'cutoff':'2026-09-24'})
+          c.close()
+          with (O/'SHA256SUMS.txt').open('w') as f:
+              for p in sorted(O.iterdir()):
+                  if not p.is_file() or p.name=='SHA256SUMS.txt':continue
+                  h=hashlib.sha256()
+                  with p.open('rb') as src:
+                      for x in iter(lambda:src.read(1<<20),b''):h.update(x)
+                  f.write(h.hexdigest()+'  '+p.name+'\n')
+          PY
+          python -m py_compile data-core/audit.py
+          rm -rf data-core/__pycache__
+          python -u data-core/audit.py
+          (cd data-core && sha256sum -c SHA256SUMS.txt)
+          echo DATA_CORE_V11_HASH_MANIFEST_VERIFIED
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: data-core-v11-audit
+          path: data-core/
+          retention-days: 30
