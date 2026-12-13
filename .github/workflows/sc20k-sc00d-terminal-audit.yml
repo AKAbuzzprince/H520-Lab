@@ -1,0 +1,155 @@
+name: SC20K SC-00D residual and economic-return audit
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc00d-terminal-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify inputs and restore pinned development sources
+        run: |
+          set -euo pipefail
+          (cd cap && sha256sum -c SHA256SUMS.txt)
+          (cd clean && sha256sum -c SHA256SUMS.txt)
+          mkdir -p input sc00d
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 3 --max-time 900 -o input/cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          echo '50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757  input/cn_data.zip' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > sc00d/environment.txt
+      - name: Audit residual cap gaps, independent return consistency and terminal coverage
+        run: |
+          set -euo pipefail
+          cat > sc00d/audit.py <<'PY'
+          import json,zipfile,io
+          import numpy as np,pandas as pd,duckdb,pyarrow as pa,pyarrow.parquet as pq
+          from pathlib import Path
+          O=Path('sc00d');cut=pd.Timestamp('2026-09-24');start=pd.Timestamp('2017-01-01')
+          c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def report(tag,sql,limit=100):
+              d=c.execute(sql).df();d.to_csv(O/(tag+'.csv'),index=False)
+              r=json.loads(d.head(limit).to_json(orient='records',date_format='iso'))
+              print(tag,json.dumps({'rows':len(d),'records':r},ensure_ascii=False),flush=True)
+              return d
+          c.execute("CREATE TEMP VIEW cap AS SELECT * FROM read_parquet('cap/cap_reconciled_candidate.parquet')")
+          c.execute("CREATE TEMP VIEW cl AS SELECT * FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'")
+          assert c.execute("SELECT count(*) FROM cap WHERE trade_date>DATE '2026-09-24' OR trade_date<DATE '2017-01-01'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM cap GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          report('CAP_GAPS',"""SELECT a.code,year(a.trade_date) yr,count(*) missing_rows,min(a.trade_date) first_missing,max(a.trade_date) last_missing
+          FROM cap a WHERE NOT coalesce(q_ok,false) AND NOT coalesce(h_ok,false) GROUP BY 1,2 ORDER BY 1,2""")
+          report('CAP_CONFLICTS',"""SELECT code,trade_date,qlib_total_mv_reported,hf_total_mv_reported FROM cap WHERE disagreement_10bp ORDER BY code,trade_date""")
+          d=pd.read_csv('cap/delist_detail.csv')
+          d.loc[(d['union_cap']<d['active'])|(d['active']==0)].to_csv(O/'delist_residual.csv',index=False)
+          print('DELIST_RESIDUAL',d.loc[(d['union_cap']<d['active'])|(d['active']==0)].to_json(orient='records'),flush=True)
+          z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
+          cal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
+          first=int(cal.searchsorted(start,side='left'));last=int(cal.searchsorted(cut,side='right'))
+          assert cal[last-1]==cut and cal.is_unique and cal.is_monotonic_increasing
+          codes=c.execute("SELECT DISTINCT code FROM cl ORDER BY code").fetchnumpy()['code'].tolist()
+          schema=pa.schema([('code',pa.string()),('trade_date',pa.date32()),('q_close',pa.float64()),('q_factor',pa.float64())])
+          w=pq.ParquetWriter(O/'qlib_price_diagnostic.parquet',schema,compression='zstd')
+          err=[]
+          for code in codes:
+              ticker=code.split('.')[1]+'.'+code.split('.')[0].upper()
+              a={}
+              for field in ['close','factor']:
+                  name=f'cn_data/features/{ticker}/{field}.day.bin'
+                  dest=np.full(last-first,np.nan,dtype='float64')
+                  if name not in names:
+                      err.append((code,field,'NO_FILE'));a[field]=dest;continue
+                  try:
+                      n=z.getinfo(name).file_size
+                      assert n>=4 and n%4==0
+                      with z.open(name) as f:
+                          offset=float(np.frombuffer(f.read(4),dtype='<f4')[0])
+                          assert np.isfinite(offset) and offset>=0 and offset==int(offset)
+                          offset=int(offset);length=n//4-1;assert offset+length<=len(cal)
+                          lo=max(first,offset);hi=min(last,offset+length)
+                          if hi>lo:
+                              f.seek(4+4*(lo-offset))
+                              raw=f.read(4*(hi-lo));assert len(raw)==4*(hi-lo)
+                              dest[lo-first:hi-first]=np.frombuffer(raw,dtype='<f4')
+                  except Exception as e:
+                      err.append((code,field,str(e)[:200]))
+                  a[field]=dest
+              keep=np.isfinite(a['close'])|np.isfinite(a['factor'])
+              if keep.any():
+                  w.write_table(pa.Table.from_pydict({'code':[code]*int(keep.sum()),'trade_date':cal[first:last][keep].date,'q_close':a['close'][keep],'q_factor':a['factor'][keep]},schema=schema))
+          w.close()
+          pd.DataFrame(err,columns=['code','field','reason']).to_csv(O/'decode_errors.csv',index=False)
+          c.execute("CREATE TEMP VIEW qp AS SELECT * FROM read_parquet('sc00d/qlib_price_diagnostic.parquet')")
+          assert c.execute("SELECT count(*) FROM qp WHERE trade_date>DATE '2026-09-24'").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE x AS WITH y AS (
+          SELECT cl.code,cl.trade_date,cl.raw_close,cl.strict_ok,cl.provisional_link,cl.link_reason,cl.quote_return,cl.linked_return,qp.q_close,qp.q_factor,
+          lag(qp.q_close) OVER w prev_q_close,lag(cl.raw_close) OVER w prev_raw_close,lag(qp.q_factor) OVER w prev_q_factor
+          FROM cl LEFT JOIN qp USING(code,trade_date)
+          WINDOW w AS(PARTITION BY cl.code ORDER BY cl.trade_date))
+          SELECT *,coalesce(isfinite(q_close) AND q_close>0 AND isfinite(prev_q_close) AND prev_q_close>0,false) q_pair,
+          CASE WHEN q_close>0 AND prev_q_close>0 AND isfinite(q_close) AND isfinite(prev_q_close) THEN q_close/prev_q_close-1 END q_ret
+          FROM y""")
+          report('PRICE_CONVENTION',"""SELECT count(*) FILTER(WHERE strict_ok) valid_raw,
+          count(*) FILTER(WHERE strict_ok AND q_close>0 AND q_factor>0 AND isfinite(q_close) AND isfinite(q_factor)) comparable,
+          quantile_cont(abs(q_close/q_factor/raw_close-1),.5) FILTER(WHERE strict_ok AND q_close>0 AND q_factor>0 AND isfinite(q_close) AND isfinite(q_factor)) median_factor_scaled_error,
+          quantile_cont(abs(q_close/q_factor/raw_close-1),.99) FILTER(WHERE strict_ok AND q_close>0 AND q_factor>0 AND isfinite(q_close) AND isfinite(q_factor)) p99_factor_scaled_error,
+          quantile_cont(abs(q_close/raw_close-1),.5) FILTER(WHERE strict_ok AND q_close>0 AND isfinite(q_close)) median_raw_error FROM x""")
+          report('RETURN_RECONCILE',"""SELECT year(trade_date) yr,count(*) FILTER(WHERE provisional_link) provisional_links,
+          count(*) FILTER(WHERE provisional_link AND q_pair) compared,
+          quantile_cont(abs(q_ret-linked_return),.99) FILTER(WHERE provisional_link AND q_pair) p99_difference,
+          count(*) FILTER(WHERE provisional_link AND q_pair AND abs(q_ret-linked_return)>.001) diff_10bp,
+          count(*) FILTER(WHERE provisional_link AND q_pair AND abs(q_ret-linked_return)>.005) diff_50bp,
+          count(*) FILTER(WHERE provisional_link AND q_pair AND abs(q_ret-linked_return)>.02) diff_200bp
+          FROM x GROUP BY 1 ORDER BY 1""")
+          report('RETURN_EXCEPTIONS',"""SELECT code,link_reason,count(*) n,max(abs(q_ret-linked_return)) max_diff,min(trade_date) first_date,max(trade_date) last_date
+          FROM x WHERE provisional_link AND q_pair AND abs(q_ret-linked_return)>.005 GROUP BY 1,2 ORDER BY max_diff DESC""",limit=25)
+          report('QUARANTINE_RECONCILE',"""SELECT link_reason,count(*) n,count(*) FILTER(WHERE q_pair) q_pair,
+          count(*) FILTER(WHERE q_pair AND quote_return IS NOT NULL AND abs(q_ret-quote_return)<=.005) within_50bp
+          FROM x WHERE link_reason IN ('UNRESOLVED_FACTOR_BRIDGE','PROVISIONAL_FIRST_FACTOR_LINK') GROUP BY 1 ORDER BY 1""")
+          c.execute("""COPY (SELECT code,trade_date,raw_close,strict_ok,provisional_link,link_reason,quote_return,linked_return,q_close,q_factor,q_ret FROM x
+          WHERE (provisional_link AND q_pair AND abs(q_ret-linked_return)>.005) OR link_reason='UNRESOLVED_FACTOR_BRIDGE'
+          ORDER BY code,trade_date) TO 'sc00d/return_exception_rows.csv' (HEADER,DELIMITER ',')""")
+          # Document terminal gaps; a last quoted price is not a settlement or sale.
+          c.execute("""CREATE TEMP TABLE terminals AS WITH b AS(
+          SELECT m.baostock_code code,m.delist_date,b.trade_date,b.close,b.tradestatus
+          FROM bars b JOIN security_master m USING(security_id)
+          WHERE m.delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' AND b.trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'
+          AND b.trade_date>=m.list_date AND b.trade_date<=m.delist_date AND regexp_full_match(m.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'))
+          SELECT code,delist_date,max(trade_date) last_observation,max(trade_date) FILTER(WHERE tradestatus=1) last_active,
+          arg_max(close,trade_date) FILTER(WHERE tradestatus=1) last_active_price,
+          count(*) FILTER(WHERE tradestatus=1) active_rows FROM b GROUP BY 1,2""")
+          report('TERMINAL_GAPS',"""SELECT t.*,date_diff('day',last_active,delist_date) calendar_gap,cap.qlib_total_mv_reported,cap.q_ok,qp.q_close
+          FROM terminals t LEFT JOIN cap ON t.code=cap.code AND t.last_active=cap.trade_date LEFT JOIN qp ON t.code=qp.code AND t.last_active=qp.trade_date
+          ORDER BY calendar_gap DESC NULLS FIRST,code""",limit=20)
+          summary={'status':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24','no_post_cutoff_values_decoded':True,'return_checks':'daily reconciliation only; no future-horizon performance calculation','terminal_cash_and_share_settlement':'requires primary-source evidence, not assumed zero or last close','size_gate':'pending residual cap identities, terminal outcomes, economic return resolution','financial_gate':'unchanged, raw five-line-item versioned financials not complete','strategy_runs':0,'alpha_tests':0,'source_independence':'not established'}
+          (O/'gate.json').write_text(json.dumps(summary,indent=2))
+          print('SC00D_GATE',json.dumps(summary),flush=True)
+          PY
+          python -u sc00d/audit.py
+          rm sc00d/qlib_price_diagnostic.parquet
+          (cd sc00d && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          echo SC00D_AUDIT_COMPLETE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc00d-terminal-audit
+          path: sc00d/
+          retention-days: 30
