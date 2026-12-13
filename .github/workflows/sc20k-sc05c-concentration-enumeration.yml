@@ -1,0 +1,127 @@
+name: SC20K SC-05C exact concentration enumeration
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc05c-concentration-enumeration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc05b-exit-delay
+          run-id: 49143594526
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify bounded inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          test -s prior/exit_positions.parquet
+          test -s prior/monthly.csv
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Exact cross-sectional enumeration and risk attribution
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,itertools,math
+          import numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=80):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC05C_EXACT_FINITE_COHORT_ENUMERATION','cutoff':'2026-09-24','input_run':49143594526,'input_artifact':16688860887,
+          'universe':'same frozen smallest20 stocks per formation month; exactly all unordered 2-stock and 4-stock subsets, each equal weight; 190 and 4845 combinations per month',
+          'primary':'RAW_4 rank-first combination percentile in exact cross-sectional distribution of 10-session delayed exit-loss proxy, on the same 113 mature formation months; monthly equal weighting',
+          'secondary':'RAW_2; gross zero, delay_zero_10, delay_loss_10, and delay_loss_10 less 75.2bp per assumed entry slot; quantiles, loss frequency, exact variance, unresolved slots frequency and same-month concentration benchmark',
+          'interpretation':'uniform finite set benchmark, not new selection strategy; no ex post choice of best subsets, no randomly generated wealth paths, no account simulation, no additional factor tuning',
+          'identity':'exact subset average equals entire top20 mean for each additive return scenario; exact SC05B per-month replay before analysis',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; prices are quotes, not fills, and unresolved exits are stress assumptions; no post-cutoff data'})
+          d=pd.read_parquet('prior/exit_positions.parquet')
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==2260 and d.formation_date.nunique()==113
+          assert not d.duplicated(['canonical','formation_date']).any()
+          assert d.groupby('formation_date').size().eq(20).all()
+          assert d.exit_date.max()<=pd.Timestamp('2026-09-24')
+          assert pd.to_datetime(d.first_exit_date).dropna().le(pd.Timestamp('2026-09-24')).all()
+          d['gross_zero']=d.ret_proxy.fillna(0.)
+          d['delay_cost_10']=d.delay_loss_10-.00752*d.entry_assumed.astype(float)
+          for c in ['gross_zero','delay_zero_10','delay_loss_10','delay_cost_10']:
+              assert np.isfinite(d[c]).all()
+          original=pd.read_csv('prior/monthly.csv')
+          original.month=pd.to_datetime(original.month)
+          old=original[original.max_delay.eq(10)]
+          rows=[];checks=[];distributions=[]
+          indices={k:np.array(list(itertools.combinations(range(20),k)),dtype=int) for k in [2,4]}
+          for k,idx in indices.items():
+              assert len(idx)==math.comb(20,k)
+              assert np.bincount(idx.ravel(),minlength=20).tolist()==[math.comb(19,k-1)]*20
+          for month,x in d.groupby('formation_date',sort=True):
+              x=x.sort_values('rank')
+              assert x['rank'].tolist()==list(range(1,21))
+              for K in [2,4,20]:
+                  g=x.head(K)
+                  o=old[old.month.eq(month)&old.K.eq(K)]
+                  assert len(o)==1
+                  for col,oldcol in [('gross_zero','original_zero'),('delay_zero_10','delay_zero'),('delay_loss_10','delay_loss')]:
+                      err=abs(g[col].mean()-o.iloc[0][oldcol])
+                      assert err<1e-10
+                      checks.append(err)
+              for K,idx in indices.items():
+                  blocked=x.unresolved_10.to_numpy(bool)[idx].any(axis=1)
+                  noentry=(~x.entry_assumed.to_numpy(bool))[idx].any(axis=1)
+                  for metric in ['gross_zero','delay_zero_10','delay_loss_10','delay_cost_10']:
+                      r=x[metric].to_numpy(float);v=r[idx].mean(axis=1);selected=float(r[:K].mean())
+                      assert abs(v.mean()-r.mean())<1e-12
+                      # Finite population variance identity with uniform subsets.
+                      expected_var=(20-K)/(19*K)*r.var(ddof=0)
+                      assert abs(v.var(ddof=0)-expected_var)<1e-12
+                      pct=((v<selected-1e-12).sum()+.5*(np.abs(v-selected)<=1e-12).sum())/len(v)
+                      quant=np.quantile(v,[.05,.25,.50,.75,.95])
+                      rows.append({'month':month,'K':K,'metric':metric,'combinations':len(v),'universe_mean':float(r.mean()),'selected':selected,
+                      'selected_minus_universe':selected-r.mean(),'rank_percentile':float(pct),'mean':float(v.mean()),'sd':float(v.std(ddof=0)),
+                      'q05':quant[0],'q25':quant[1],'median':quant[2],'q75':quant[3],'q95':quant[4],
+                      'negative_fraction':float((v<0).mean()),'down10_fraction':float((v<=-.10).mean()),
+                      'selected_negative':float(selected<0),'selected_down10':float(selected<=-.10),'unresolved_fraction':float(blocked.mean()),'entry_unavailable_fraction':float(noentry.mean())})
+                      # Aggregate histogram by fixed bins; do not publish outcome-ranked stock selections.
+                      bins=np.r_[-np.inf,np.arange(-1,1.00001,.05),np.inf]
+                      h,_=np.histogram(v,bins)
+                      for j,n in enumerate(h):
+                          distributions.append({'month':month,'K':K,'metric':metric,'bin':j,'n':int(n)})
+          emit('REPLAY_PASS',{'months':113,'positions':len(d),'checks':len(checks),'max_error':float(max(checks)),
+          'combinations_2':190*113,'combinations_4':4845*113,'finite_mean_and_variance_identity':'PASS'})
+          m=pd.DataFrame(rows);report('monthly',m,5)
+          metrics=['selected','selected_minus_universe','rank_percentile','mean','sd','q05','q25','median','q75','q95','negative_fraction','down10_fraction','selected_negative','selected_down10','unresolved_fraction','entry_unavailable_fraction']
+          summary=m.groupby(['K','metric'])[metrics].mean().reset_index()
+          report('SUMMARY',summary)
+          report('YEAR_SUMMARY',m.assign(year=m.month.dt.year).groupby(['K','metric','year'])[metrics].mean().reset_index(),80)
+          pd.DataFrame(distributions).to_parquet(O/'histogram_counts.parquet',index=False)
+          # Same months, compare the pre-fixed rank-first choices to uniform finite subsets.
+          q=m[(m.K==4)&(m.metric=='delay_loss_10')]
+          emit('STATUS',{'status':'SC05C_DIAGNOSTIC_COMPLETE','primary':{'months':len(q),'mean_rank_percentile':float(q.rank_percentile.mean()),
+          'months_below_median':int((q.rank_percentile<.5).sum()),'rank_first_mean':float(q.selected.mean()),'uniform_subset_mean':float(q.universe_mean.mean()),
+          'rank_first_down10_frequency':float(q.selected_down10.mean()),'uniform_subset_down10_frequency':float(q.down10_fraction.mean())},
+          'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Exact enumeration across finite historical cross-sections, not independent trials or executable wealth paths. No optimal subsets selected.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc05c-concentration-enumeration
+          path: out/
+          retention-days: 30
