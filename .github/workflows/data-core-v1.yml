@@ -125,14 +125,17 @@ jobs:
           c.close()
           with (O/'SHA256SUMS.txt').open('w') as f:
               for p in sorted(O.iterdir()):
-                  if p.name=='SHA256SUMS.txt':continue
+                  if not p.is_file() or p.name=='SHA256SUMS.txt':continue
                   h=hashlib.sha256()
                   with p.open('rb') as src:
                       for x in iter(lambda:src.read(1<<20),b''):h.update(x)
                   f.write(h.hexdigest()+'  '+p.name+'\n')
           PY
           python -m py_compile data-core/audit.py
+          rm -rf data-core/__pycache__
           python -u data-core/audit.py
+          (cd data-core && sha256sum -c SHA256SUMS.txt)
+          echo DATA_CORE_HASH_MANIFEST_VERIFIED
       - uses: actions/upload-artifact@v4
         if: always()
         with:
