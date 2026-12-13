@@ -1,0 +1,198 @@
+name: SC20K SC-00C Qlib capitalization and PIT audit
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc00c-qlib.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Restore pinned sources without extracting archive
+        run: |
+          set -euo pipefail
+          mkdir -p input sc00c
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          Q=https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a
+          curl -fL --retry 3 --max-time 900 "$Q/cn_data.zip" -o input/cn_data.zip
+          echo '50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757  input/cn_data.zip' | sha256sum -c -
+          curl -fL --retry 3 --max-time 180 "$Q/manifest.json" -o input/manifest.json
+          H=https://huggingface.co/datasets/ellendan/a-share-prices/resolve/c74a2d70361e8cae2a9093e1e293e31e6c421d62
+          curl -fL --retry 3 --max-time 1200 "$H/all-prices.csv" -o input/hf_prices.csv
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          sha256sum input/* > sc00c/source_sha256.txt
+          python -m pip freeze > sc00c/environment.txt
+      - name: Decode development-only capitalization and audit PIT field versions
+        run: |
+          set -euo pipefail
+          cat > sc00c/audit.py <<'PY'
+          import json,zipfile,struct,hashlib,re
+          import numpy as np,pandas as pd,duckdb,pyarrow as pa,pyarrow.parquet as pq
+          from pathlib import Path
+          O=Path('sc00c');cut=pd.Timestamp('2026-09-24');start=pd.Timestamp('2017-01-01')
+          c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def report(tag,sql):
+              d=c.execute(sql).df();d.to_csv(O/(tag+'.csv'),index=False)
+              result=json.loads(d.to_json(orient='records',date_format='iso'))
+              print(tag,json.dumps(result,ensure_ascii=False),flush=True);return result
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2))
+              print(tag,json.dumps(x,ensure_ascii=False),flush=True)
+          c.execute("""CREATE TEMP TABLE master AS SELECT security_id,baostock_code code,list_date,delist_date FROM security_master
+          WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2017-01-01') AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""")
+          c.execute("""CREATE TEMP TABLE b AS SELECT m.code,m.list_date,m.delist_date,b.trade_date,b.close,b.open,b.preclose,b.amount,b.volume,b.turn,b.tradestatus,b.isST,b.adjustflag
+          FROM bars b JOIN master m USING(security_id) WHERE b.trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' AND b.trade_date>=m.list_date AND (m.delist_date IS NULL OR b.trade_date<=m.delist_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM b GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          codes=c.execute("SELECT DISTINCT code FROM master ORDER BY code").fetchnumpy()['code'].tolist()
+          man=json.loads(Path('input/manifest.json').read_text())
+          assert man['archive']['sha256']=='50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757'
+          z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
+          def norm(x):return x.split('.')[1].lower()+'.'+x.split('.')[0]
+          def qcode(x):return x.split('.')[1]+'.'+x.split('.')[0].upper()
+          cal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
+          assert cal.is_unique and cal.is_monotonic_increasing
+          # Calendar metadata only; do not decode a single daily feature value past cutoff.
+          last=int(cal.searchsorted(cut,side='right'));first=int(cal.searchsorted(start,side='left'))
+          assert cal[last-1]==cut
+          bcal=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' ORDER BY 1").fetchnumpy()['calendar_date'])
+          assert cal[first:last].equals(bcal), 'calendar mismatch, stop'
+          fields=['total_mv','circ_mv','up_limit','down_limit']
+          schema=pa.schema([('code',pa.string()),('trade_date',pa.date32())]+[(f,pa.float64()) for f in fields])
+          writer=pq.ParquetWriter(O/'qlib_cap_dev.parquet',schema,compression='zstd')
+          failures=[];counts=[]
+          for code in codes:
+              values={}
+              for field in fields:
+                  name=f'cn_data/features/{qcode(code)}/{field}.day.bin'
+                  dest=np.full(last-first,np.nan,dtype='float64')
+                  if name not in names:
+                      failures.append((code,field,'NO_FILE'));values[field]=dest;continue
+                  try:
+                      n=z.getinfo(name).file_size
+                      assert n>=4 and n%4==0
+                      with z.open(name) as f:
+                          raw=f.read(4);offset=float(np.frombuffer(raw,dtype='<f4')[0])
+                          assert np.isfinite(offset) and offset>=0 and offset==int(offset)
+                          offset=int(offset);length=n//4-1;assert offset+length<=len(cal)
+                          lo=max(first,offset);hi=min(last,offset+length)
+                          if hi>lo:
+                              f.seek(4+4*(lo-offset))
+                              raw=f.read(4*(hi-lo));assert len(raw)==4*(hi-lo)
+                              dest[lo-first:hi-first]=np.frombuffer(raw,dtype='<f4')
+                      values[field]=dest
+                  except Exception as e:
+                      failures.append((code,field,'DECODE_ERROR:'+str(e)[:150]));values[field]=dest
+              mask=np.logical_or.reduce([np.isfinite(values[f]) for f in fields])
+              counts.append((code,int(mask.sum()),int(np.sum(np.isfinite(values['total_mv'])&(values['total_mv']>0)))))
+              if mask.any():
+                  data={'code':[code]*int(mask.sum()),'trade_date':cal[first:last][mask].date}
+                  data.update({f:values[f][mask] for f in fields})
+                  writer.write_table(pa.Table.from_pydict(data,schema=schema))
+          writer.close()
+          pd.DataFrame(failures,columns=['code','field','reason']).to_csv(O/'qlib_decode_failures.csv',index=False)
+          pd.DataFrame(counts,columns=['code','rows','positive_total_mv']).to_csv(O/'qlib_code_counts.csv',index=False)
+          emit('DECODE_STATUS',{'codes':len(codes),'failed_fields':len(failures),'cutoff':str(cut.date()),'decoded_daily_end':str(cal[last-1].date()),'feature_fields':fields,'raw_zip_not_extracted':True})
+          c.execute("CREATE TEMP VIEW q AS SELECT * FROM read_parquet('sc00c/qlib_cap_dev.parquet')")
+          assert c.execute("SELECT count(*) FROM q WHERE trade_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM q GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE h0 AS SELECT DISTINCT lower(split_part(code,'.',2))||'.'||split_part(code,'.',1) code,try_cast(date AS DATE) trade_date,
+          try_cast(close AS DOUBLE) h_close,try_cast(total_mv AS DOUBLE) h_total,try_cast(circ_mv AS DOUBLE) h_circ,try_cast(total_share AS DOUBLE) h_share,try_cast(float_share AS DOUBLE) h_float,try_cast(free_share AS DOUBLE) h_free
+          FROM read_csv_auto('input/hf_prices.csv',all_varchar=true) WHERE try_cast(date AS DATE) BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' AND regexp_full_match(code,'(00[0-3][0-9]{3}[.]SZ|60[0135][0-9]{3}[.]SH)')""")
+          c.execute("""CREATE TEMP TABLE h AS SELECT * FROM h0 QUALIFY count(*) OVER(PARTITION BY code,trade_date)=1""")
+          c.execute("""CREATE TEMP TABLE joined AS SELECT b.*,q.* EXCLUDE(code,trade_date),h.* EXCLUDE(code,trade_date),
+          coalesce(isfinite(total_mv) AND total_mv>0,false) q_ok,
+          coalesce(isfinite(h_total) AND h_total>0 AND h_share>0 AND h_close>0 AND abs(h_total/(h_share*h_close)-1)<=.0001 AND abs(close-h_close)<=.011,false) h_ok
+          FROM b LEFT JOIN q USING(code,trade_date) LEFT JOIN h USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM joined").fetchone()[0]==c.execute("SELECT count(*) FROM b").fetchone()[0]
+          report('CAP_OVERLAP',"""SELECT count(*) FILTER(WHERE q_ok AND h_ok) both_valid,
+          median(total_mv/h_total) FILTER(WHERE q_ok AND h_ok) median_ratio,
+          quantile_cont(abs(total_mv/h_total-1),.99) FILTER(WHERE q_ok AND h_ok) p99_rel_difference,
+          count(*) FILTER(WHERE q_ok AND h_ok AND abs(total_mv/h_total-1)>.001) total_disagree_10bp,
+          count(*) FILTER(WHERE q_ok AND h_ok AND abs(total_mv/h_total-1)>.01) total_disagree_100bp,
+          count(*) FILTER(WHERE circ_mv>0 AND isfinite(circ_mv) AND h_circ>0 AND isfinite(h_circ) AND abs(circ_mv/h_circ-1)>.001) float_disagree_10bp
+          FROM joined WHERE tradestatus=1""")
+          report('COVERAGE_BY_YEAR',"""SELECT year(trade_date) yr,count(*) FILTER(WHERE tradestatus=1) active,
+          count(*) FILTER(WHERE tradestatus=1 AND q_ok) qlib,
+          count(*) FILTER(WHERE tradestatus=1 AND h_ok) hf,
+          count(*) FILTER(WHERE tradestatus=1 AND (q_ok OR h_ok)) union_coverage,
+          count(*) FILTER(WHERE tradestatus=1 AND q_ok AND NOT h_ok) recovered_by_qlib,
+          count(*) FILTER(WHERE tradestatus=1 AND NOT q_ok AND NOT h_ok) missing_both,
+          count(*) FILTER(WHERE tradestatus=1 AND q_ok AND h_ok AND abs(total_mv/h_total-1)>.001) conflicting
+          FROM joined GROUP BY 1 ORDER BY 1""")
+          c.execute("""CREATE TEMP TABLE delist_audit AS SELECT m.code,m.delist_date,
+          count(j.trade_date) FILTER(WHERE tradestatus=1) active,
+          count(j.trade_date) FILTER(WHERE tradestatus=1 AND q_ok) q_cap,
+          count(j.trade_date) FILTER(WHERE tradestatus=1 AND h_ok) h_cap,
+          count(j.trade_date) FILTER(WHERE tradestatus=1 AND (q_ok OR h_ok)) union_cap,
+          max(j.trade_date) FILTER(WHERE tradestatus=1) last_active,
+          max(j.trade_date) FILTER(WHERE tradestatus=1 AND (q_ok OR h_ok)) last_cap
+          FROM master m LEFT JOIN joined j USING(code) WHERE m.delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2""")
+          report('DELIST_COVERAGE',"""SELECT count(*) delisted,count(*) FILTER(WHERE active>0) with_active,
+          count(*) FILTER(WHERE q_cap>0) qlib_any,count(*) FILTER(WHERE union_cap>0) union_any,
+          count(*) FILTER(WHERE active>0 AND union_cap=active) complete_active,
+          count(*) FILTER(WHERE last_active=last_cap) covered_terminal_active,
+          count(*) FILTER(WHERE union_cap=0) no_cap FROM delist_audit""")
+          c.execute("COPY (SELECT * FROM delist_audit ORDER BY delist_date,code) TO 'sc00c/delist_detail.csv' (HEADER,DELIMITER ',')")
+          c.execute("""COPY (SELECT code,year(trade_date) yr,count(*) n,min(trade_date) first_missing,max(trade_date) last_missing FROM joined WHERE tradestatus=1 AND NOT q_ok AND NOT h_ok GROUP BY 1,2 ORDER BY 1,2) TO 'sc00c/missing_cap_by_code_year.csv' (HEADER,DELIMITER ',')""")
+          report('LIMIT_CHECK',"""SELECT count(*) FILTER(WHERE tradestatus=1) active,
+          count(*) FILTER(WHERE tradestatus=1 AND up_limit>0 AND down_limit>0 AND isfinite(up_limit) AND isfinite(down_limit)) both_limits,
+          count(*) FILTER(WHERE tradestatus=1 AND up_limit>0 AND down_limit>0 AND isfinite(up_limit) AND isfinite(down_limit) AND (close>up_limit+.011 OR close<down_limit-.011)) close_outside_limits,
+          count(*) FILTER(WHERE tradestatus=1 AND q_ok AND circ_mv>total_mv*1.0001) float_exceeds_total FROM joined""")
+          # Preserve both source values and explicit flags; do not silently fill or certify disagreements.
+          c.execute("""COPY (SELECT code,trade_date,total_mv AS qlib_total_mv_reported,circ_mv AS qlib_circ_mv_reported,up_limit,down_limit,h_total AS hf_total_mv_reported,h_circ AS hf_circ_mv_reported,h_share,h_float,h_free,q_ok,h_ok,
+          coalesce(q_ok AND h_ok AND abs(total_mv/h_total-1)>.001,false) disagreement_10bp
+          FROM joined WHERE tradestatus=1 ORDER BY code,trade_date) TO 'sc00c/cap_reconciled_candidate.parquet' (FORMAT PARQUET,COMPRESSION ZSTD)""")
+          # PIT v2 documented layout: 72-byte header, 28-byte little-endian records.
+          # Only development publication dates and explicitly selected fields become audit rows.
+          registry=json.loads(z.read('cn_data/financial/fields.json'))
+          assert registry['format_version']==2 and registry['byte_order']=='little'
+          names_by_id={int(k):v['name'] for k,v in registry['fields'].items()}
+          select_names=['profit_dedt','roe','roe_dt','bps','eps','revenue_ps','total_revenue_ps','profit_to_op','op_income','netprofit_margin','debt_to_assets','ocfps']
+          ids={i:n for i,n in names_by_id.items() if n in select_names}
+          direct=['revenue','n_income_attr_p','profit_dedt','total_profit','total_hldr_eqy_exc_min_int']
+          emit('PIT_FIELD_REGISTRY',{'fields':len(names_by_id),'direct_required_fields_present':{n:n in names_by_id.values() for n in direct},'diagnostic_fields':ids,'note':'derived ratio fields do not replace original financial statement line items'})
+          header=struct.Struct('<8sII16sQ32s')
+          dtype=np.dtype([('field_id','<u4'),('date','<u4'),('period','<u4'),('value','<f8'),('next','<u8')])
+          pit_schema=pa.schema([('code',pa.string()),('field',pa.string()),('ann_date',pa.int32()),('period',pa.int32()),('value',pa.float64())])
+          w=pq.ParquetWriter(O/'pit_selected_dev_candidate.parquet',pit_schema,compression='zstd')
+          pit_errors=[];valid_stocks=0
+          for code in codes:
+              name=f'cn_data/financial/{qcode(code)}/pit.data'
+              if name not in names:
+                  pit_errors.append((code,'NO_FILE'));continue
+              try:
+                  raw=z.read(name);magic,version,size,generation,n,digest=header.unpack(raw[:header.size])
+                  assert (magic,version,size)==(b'QLPITD2'+bytes([0]),2,dtype.itemsize)
+                  payload=raw[header.size:];assert len(payload)==n*size and hashlib.sha256(payload).digest()==digest
+                  a=np.frombuffer(payload,dtype=dtype)
+                  # Select using date/field metadata before accessing values.
+                  keep=(a['date']<=20260924)&(a['date']>=20100101)&np.isin(a['field_id'],list(ids))
+                  a=a[keep];valid_stocks+=1
+                  if len(a):
+                      d={'code':[code]*len(a),'field':[ids[int(x)] for x in a['field_id']],'ann_date':a['date'].astype('int32'),'period':a['period'].astype('int32'),'value':a['value']}
+                      w.write_table(pa.Table.from_pydict(d,schema=pit_schema))
+              except Exception as e:pit_errors.append((code,str(e)[:200]))
+          w.close()
+          pd.DataFrame(pit_errors,columns=['code','reason']).to_csv(O/'pit_errors.csv',index=False)
+          c.execute("CREATE TEMP VIEW p AS SELECT * FROM read_parquet('sc00c/pit_selected_dev_candidate.parquet')")
+          assert c.execute("SELECT count(*) FROM p WHERE ann_date>20260924").fetchone()[0]==0
+          report('PIT_COUNTS',"""SELECT field,count(*) rows,count(distinct code) stocks,count(*) FILTER(WHERE value IS NULL OR NOT isfinite(value)) missing_values,
+          min(ann_date) first_ann,max(ann_date) last_ann,count(*) FILTER(WHERE period%100=4) annual_rows FROM p GROUP BY 1 ORDER BY 1""")
+          report('PIT_REVISIONS',"""WITH a AS(SELECT code,field,period,count(*) n,count(distinct ann_date) dates FROM p GROUP BY 1,2,3)
+          SELECT field,count(*) periods,count(*) FILTER(WHERE dates>1) multi_date_versions,count(*) FILTER(WHERE n>dates) duplicate_date_versions FROM a GROUP BY 1 ORDER BY 1""")
+          emit('SC00C_GATE',{'status':'BLOCKED_NOT_CERTIFIED','size_gate':'pending actual capitalization coverage, unit reconciliation, official delisting terminal outcomes and economic return certification','financial_gate':'direct five-field completeness and announcement version authenticity not certified','pit_decoded_stocks':valid_stocks,'pit_errors':len(pit_errors),'date_cutoff':'2026-09-24','strategy_runs':0,'return_calculations':0,'daily_features_decoded_after_cutoff':0,'note':'Source archive has later dates but no post-cutoff daily feature values are decoded or exported; PIT values selected by publication date. Coverage candidate is not alpha evidence.'})
+          PY
+          python -u sc00c/audit.py
+          (cd sc00c && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          echo SC00C_AUDIT_COMPLETE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc00c-qlib-audit
+          path: sc00c/
+          retention-days: 30
