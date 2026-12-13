@@ -1,0 +1,226 @@
+name: CA01 S00 blind announcement source and discovery
+on:
+  push:
+    paths:
+      - '.github/workflows/ca01-s00-announcement-source.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Set up metadata and PDF text extraction
+        run: |
+          set -euo pipefail
+          mkdir -p out/seeds out/pages
+          python -m pip install --disable-pip-version-check requests pymupdf pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Blind source pilot and historical candidate discovery
+        run: |
+          set -euo pipefail
+          cat > out/discover.py <<'PY'
+          import calendar,datetime as dt,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urljoin,urlparse
+          from zoneinfo import ZoneInfo
+          import requests,fitz,pandas as pd
+          O=Path('out');CUT=dt.date(2026,9,24)
+          START=dt.date(2017,1,1);PRE=dt.date(2016,7,1)
+          SH='3261f7f3f33a39900949414d155145aacb888dbce3fb520a49c17a92fcd87110'
+          BASE='https://www.cninfo.com.cn'
+          ENDPOINT=BASE+'/new/hisAnnouncement/query'
+          STATIC='https://static.cninfo.com.cn/'
+          CN=ZoneInfo('Asia/Shanghai')
+          SEEDS=[
+          ('603219','2023-08-02','1217445950','MIXED_REVIEW'),
+          ('603958','2023-08-29','1217679796','PRE_START_REGULATORY_EXCLUDE'),
+          ('603129','2025-11-19','1224813525','BLOCK_TRADE_CONTROL'),
+          ('600506','2026-07-22','1225435426','EXPIRY_EXCLUDE')]
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2))
+              print(tag,json.dumps(x,ensure_ascii=False),flush=True)
+          def digest(b):return hashlib.sha256(b).hexdigest()
+          emit('manifest',{'stage':'CA01_S00_SOURCE_DISCOVERY_ONLY','protocol_sha256':SH,'protocol_file':'CA_CORE_V1(1).md',
+          'cutoff':str(CUT),'development_start':str(START),'prehistory_discovery_start':str(PRE),
+          'source':'CNINFO public historical announcement web query; undocumented interface, coverage not certified',
+          'endpoint':ENDPOINT,'source_interface_reference':'https://github.com/Hsiangpo/cninfo-/blob/main/src/cninfo_ssgs/cninfo_api.py',
+          'scope':'Four frozen PDF seeds, bounded keyword metadata discovery for both market columns. Search terms are retrieval aids only; not semantic inclusion. No price data or future labels requested. Prehistory is a bounded discovery window, not complete unresolved plan history.',
+          'pagination':'30 per page, recursively split date range for >30 pages; audit count, duplicate IDs, date bounds, page consistency, seed retrieval. Refuse access blocks, no bypass. Request budget 1700; report incomplete coverage instead of inventing counts.',
+          'source_time':'preserve source timestamp, URL date, source day; do not certify first-public timestamp from date-only data or rewrite later corrections.',
+          'gate':'No eligible event count, matching, historical legal eligibility or returns until full chain review. Separate independent official source reconciliation and human double review remain necessary.'})
+          sess=requests.Session()
+          sess.headers.update({'User-Agent':'CA01-research/1.0 (public historical disclosure metadata; rate limited)',
+          'Referer':BASE+'/new/commonUrl/pageOfSearch?url=disclosure/list/search',
+          'Origin':BASE,'Accept':'application/json, text/plain, */*'})
+          calls=0;last=0.;errors=[];audit=[];hits={};seed_rows=[]
+          class Blocked(Exception):pass
+          def request(method,url,**kwargs):
+              global calls,last
+              if calls>=1700:raise Blocked('request_budget_exhausted')
+              wait=0.9-(time.monotonic()-last)
+              if wait>0:time.sleep(wait)
+              calls+=1;last=time.monotonic()
+              r=sess.request(method,url,timeout=(15,45),**kwargs)
+              if r.status_code in (401,403,429):raise Blocked('source_http_'+str(r.status_code))
+              r.raise_for_status()
+              return r
+          def mainboard(c):return bool(re.fullmatch(r'(?:600|601|603|605|000|001|002|003)\d{3}',c))
+          def norm(a):
+              code=str(a.get('secCode','')).strip().zfill(6)
+              aid=str(a.get('announcementId') or '').strip()
+              rawpath=str(a.get('adjunctUrl') or '').strip()
+              title=re.sub(r'<[^>]+>','',str(a.get('announcementTitle') or '')).strip()
+              t=a.get('announcementTime')
+              stamp=None
+              try:stamp=dt.datetime.fromtimestamp(int(t)/1000,CN).isoformat()
+              except (TypeError,ValueError,OverflowError):pass
+              m=re.search(r'/(\d{4}-\d{2}-\d{2})/', '/'+rawpath.lstrip('/'))
+              pathday=m.group(1) if m else None
+              date=pathday or (stamp[:10] if stamp else None)
+              if not date or dt.date.fromisoformat(date)>CUT:raise Blocked('unbounded_or_post_cutoff_metadata')
+              if not aid or not rawpath or not title:raise ValueError('missing_id_url_title')
+              url=urljoin(STATIC,rawpath)
+              if urlparse(url).hostname!='static.cninfo.com.cn':raise ValueError('unexpected_attachment_host')
+              return {'announcement_id':aid,'code':code,'org_id':str(a.get('orgId') or ''),
+              'title':title,'url':url,'url_date':pathday,'source_timestamp_raw':str(t),'source_timestamp_cn':stamp,
+              'discovery_date':date,'mainboard_prefix':mainboard(code),'raw_metadata':json.dumps(a,ensure_ascii=False,sort_keys=True)}
+          def query(column,term,lo,hi,page):
+              assert PRE<=lo<=hi<=CUT
+              payload={'pageNum':page,'pageSize':30,'column':column,'tabName':'fulltext','plate':'','stock':'',
+              'searchkey':term,'secid':'','category':'','trade':'','seDate':f'{lo}~{hi}',
+              'sortName':'announcementTime','sortType':'asc','isHLtitle':'true'}
+              r=request('POST',ENDPOINT,data=payload)
+              j=r.json()
+              if not isinstance(j,dict) or 'announcements' not in j or 'hasMore' not in j:raise ValueError('unexpected_response_schema')
+              rows=j.get('announcements') or []
+              if not isinstance(rows,list):raise ValueError('unexpected_announcement_rows')
+              more=j['hasMore']
+              if more not in (True,False,0,1,'true','false'):raise ValueError('unexpected_hasMore')
+              more=more in (True,1,'true')
+              total=j.get('totalAnnouncement',j.get('totalRecordNum'))
+              total=int(total) if total is not None else None
+              # Validate date bounds before storing any raw metadata response.
+              vals=[norm(a) for a in rows]
+              for v in vals:
+                  day=dt.date.fromisoformat(v['discovery_date'])
+                  # Date ambiguity near midnight is retained, not converted into
+                  # a certified timestamp. Anything beyond cutoff already blocked.
+                  if day<lo-dt.timedelta(days=1) or day>hi+dt.timedelta(days=1):raise ValueError('query_date_range_mismatch')
+              token=f'{column}_{term}_{lo}_{hi}_{page}'
+              (O/'pages'/(token+'.json')).write_text(json.dumps({'payload':payload,'response':j,'sha256_response':digest(r.content)},ensure_ascii=False))
+              return vals,more,total
+          def scan(column,term,lo,hi,phase):
+              local=[];seen=set();page=1;expected=None
+              while True:
+                  rows,more,total=query(column,term,lo,hi,page)
+                  if page==1 and total is not None and total>900 and lo<hi:
+                      mid=lo+(hi-lo)//2
+                      audit.append({'phase':phase,'column':column,'term':term,'start':str(lo),'end':str(hi),'status':'SPLIT','reported_total':total})
+                      scan(column,term,lo,mid,phase)
+                      scan(column,term,mid+dt.timedelta(days=1),hi,phase)
+                      return
+                  if page==1:expected=total
+                  elif total is not None and expected is not None and total!=expected:raise ValueError('reported_total_changed')
+                  if more and not rows:raise ValueError('empty_nonterminal_page')
+                  for v in rows:
+                      key=(v['announcement_id'],v['code'])
+                      if key in seen:raise ValueError('duplicate_within_pagination')
+                      seen.add(key);local.append(v)
+                  if not more:break
+                  if page>=30:raise ValueError('pagination_cap_unresolved')
+                  page+=1
+              if expected is not None and len(local)!=expected:raise ValueError(f'page_total_mismatch:{len(local)}:{expected}')
+              for v in local:
+                  key=(v['announcement_id'],v['code'])
+                  if key in hits and (hits[key]['url']!=v['url'] or hits[key]['title']!=v['title']):raise ValueError('conflicting_metadata_same_id')
+                  hits[key]=v
+              audit.append({'phase':phase,'column':column,'term':term,'start':str(lo),'end':str(hi),'status':'PAGINATION_COMPLETE_UNCERTIFIED','pages':page,'rows':len(local),'reported_total':expected})
+          def attempt(column,term,lo,hi,phase):
+              try:scan(column,term,lo,hi,phase);return True
+              except Blocked:raise
+              except Exception as e:
+                  errors.append({'phase':phase,'column':column,'term':term,'start':str(lo),'end':str(hi),'error':str(e)[:500]});return False
+          halted=None;seed_gate=False;planned=0;completed=0
+          try:
+              # The four original source PDFs are checked for access and
+              # extractability, not promoted automatically into eligible events.
+              for code,day,aid,expected in SEEDS:
+                  url=STATIC+'finalpage/'+day+'/'+aid+'.PDF'
+                  row={'code':code,'date':day,'pdf_id':aid,'url':url,'frozen_expected_review':expected}
+                  try:
+                      r=request('GET',url)
+                      if not r.content.startswith(b'%PDF'):raise ValueError('not_pdf')
+                      (O/'seeds'/(aid+'.pdf')).write_bytes(r.content)
+                      doc=fitz.open(stream=r.content,filetype='pdf')
+                      texts=[p.get_text() for p in doc]
+                      (O/'seeds'/(aid+'.txt')).write_text('\n'.join(f'--- PAGE {i+1} ---\n'+t for i,t in enumerate(texts)))
+                      row.update({'pdf_sha256':digest(r.content),'pages':len(texts),'text_chars':sum(map(len,texts)),
+                      'status':'PDF_TEXT_EXTRACTED' if sum(map(len,texts))>100 else 'TEXT_INSUFFICIENT'})
+                  except Blocked:raise
+                  except Exception as e:row.update({'status':'PDF_FAILED','error':str(e)[:500]})
+                  seed_rows.append(row)
+              # Seed dates test the metadata route; broad keyword rather than
+              # only the phrase "提前终止", to retain normal expiry controls.
+              pilot_ok=True
+              for code,day,aid,_ in SEEDS:
+                  date=dt.date.fromisoformat(day)
+                  column='sse' if code.startswith('6') else 'szse'
+                  pilot_ok=attempt(column,'减持',date-dt.timedelta(days=1),min(CUT,date+dt.timedelta(days=1)),'SEED') and pilot_ok
+              for row in seed_rows:
+                  row['metadata_hit']=any(v['code']==row['code'] and row['pdf_id'] in v['url'] for v in hits.values())
+              seed_gate=pilot_ok and len(seed_rows)==4 and all(r.get('status')=='PDF_TEXT_EXTRACTED' and r.get('metadata_hit') for r in seed_rows)
+              emit('SEED_GATE',{'pass':seed_gate,'seeds':seed_rows,'requests':calls})
+              if seed_gate:
+                  # Bounded, first-pass candidate metadata inventory, not an
+                  # exhaustive official census or a completed notice chain.
+                  cur=PRE;windows=[]
+                  while cur<=CUT:
+                      hi=min(CUT,dt.date(cur.year,cur.month,calendar.monthrange(cur.year,cur.month)[1]))
+                      windows.append((cur,hi))
+                      cur=hi+dt.timedelta(days=1)
+                  planned=len(windows)*2
+                  for lo,hi in windows:
+                      for col in ['sse','szse']:
+                          if attempt(col,'减持',lo,hi,'DISCOVERY'):completed+=1
+                      if lo.month==12:print('YEAR_PROGRESS',lo.year,'windows_complete',completed,'unique_metadata',len(hits),'requests',calls,flush=True)
+              else:halted='seed_source_gate_failed'
+          except Blocked as e:halted=str(e)
+          finally:
+              pd.DataFrame(seed_rows).to_csv(O/'seed_checks.csv',index=False)
+              pd.DataFrame(audit).to_csv(O/'pagination_audit.csv',index=False)
+              pd.DataFrame(errors,columns=['phase','column','term','start','end','error']).to_csv(O/'errors.csv',index=False)
+              cols=['announcement_id','code','org_id','title','url','url_date','source_timestamp_raw','source_timestamp_cn','discovery_date','mainboard_prefix','raw_metadata']
+              d=pd.DataFrame(list(hits.values()),columns=cols)
+              if len(d):
+                  d=d.sort_values(['discovery_date','code','announcement_id']).reset_index(drop=True)
+              d.to_parquet(O/'candidate_metadata.parquet',index=False)
+              m=d[d.mainboard_prefix.eq(True)].copy()
+              # No title heuristic determines eligibility; generate review queues.
+              m['title_termination_hint']=m.title.str.contains('提前终止|提前结束|提前完成|终止减持|停止减持|取消减持|撤回减持',regex=True,na=False)
+              m['title_reduction_hint']=m.title.str.contains('减持',na=False)
+              m['review_priority']=m.title_termination_hint & m.title_reduction_hint
+              m.to_parquet(O/'mainboard_review_queue.parquet',index=False)
+              m[m.review_priority].to_csv(O/'priority_title_review.csv',index=False)
+              if len(m):
+                  y=m.assign(year=m.discovery_date.str[:4]).groupby('year').agg(unique_metadata=('announcement_id','size'),priority_title_hits=('review_priority','sum'),codes=('code','nunique')).reset_index()
+                  y.to_csv(O/'year_discovery.csv',index=False)
+                  print('YEAR_DISCOVERY',y.to_json(orient='records'),flush=True)
+              emit('STATUS',{'status':'DISCOVERY_METADATA_ONLY' if seed_gate and not halted and completed==planned and not errors else 'BLOCKED_OR_PARTIAL_DISCOVERY',
+              'seed_gate_pass':seed_gate,'halted':halted,'requests':calls,'planned_month_market_queries':planned,'completed_month_market_queries':completed,
+              'errors':len(errors),'unique_metadata':len(d),'mainboard_prefix_metadata':len(m),'priority_title_hits':int(m.review_priority.sum()),
+              'eligible_events':None,'matched_events':None,'semantic_fulltext_review':'NOT_RUN_EXCEPT_SEED_EXTRACTION',
+              'exchange_reconciliation':'NOT_RUN','historical_eligibility':'BLOCKED_PENDING_REGISTRY','future_returns_read':0,'account_backtests':0,
+              'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':str(CUT),'note':'Counts are metadata discovery counts, not eligible events, frequency estimates or complete market coverage.'})
+          PY
+          python -m py_compile out/discover.py
+          python -u out/discover.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ca01-s00-announcement-discovery
+          path: out/
+          retention-days: 30
