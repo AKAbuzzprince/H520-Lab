@@ -1,0 +1,137 @@
+name: SC20K SC-06B terminal admission gate audit
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc06b-terminal-admission.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: original
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc06a-terminal-cases
+          run-id: 49144957486
+          github-token: ${{ github.token }}
+          path: cases
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify pinned inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out input
+          for p in original cases clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb pandas numpy pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Audit original formation membership against verified decision dates
+        run: |
+          set -euo pipefail
+          cat > out/audit.py <<'PY'
+          import json
+          import duckdb,pandas as pd,numpy as np
+          from pathlib import Path
+          O=Path('out')
+          cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=30):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC06B_TERMINAL_ADMISSION_AUDIT','cutoff':'2026-09-24',
+          'source_runs':[49136450867,49144957486,49128732303],
+          'rule':'A confirmed exchange termination decision disclosed strictly before formation prevents new entry during terminal trading; use conservative verified public date rather than eventual delisting date. No retrospective exclusions before public decision.',
+          'scope':'two source-verified cases only; full historical vendor delisting registry is a discovery queue, not an ex-ante filter.',
+          'method':'audit fixed original formation labels and raw historical ST/active status. No changed ranking, return recomputation, strategy construction or certification.',
+          'gate':'BLOCKED_NOT_CERTIFIED; unknown announcement histories cannot be interpreted as no risk; complete official event registry and actual terminal settlements required.'})
+          # Dates deliberately conservative: public risk information established
+          # by dated issuer disclosures or contemporary broker notice.
+          ev=pd.DataFrame([
+          {'canonical':'sz.000033','decision_date':'2017-05-16','public_by':'2017-05-18','terminal_period_start':'2017-05-24','last_exchange_trading_date':'2017-07-06','delist_date':'2017-07-07','decision_id':'深证上[2017]311号','source':'https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=3418933&stockid=000033','corroboration':'https://www.firstcapital.com.cn/main/a/20170523/1488089.html','post_delist_code':'400066','post_delist_source':'https://www.szse.cn/www/marketServices/message/period/delisted/t20170919_520810.html','settlement_verified':False},
+          {'canonical':'sh.600291','decision_date':'2022-05-09','public_by':'2022-05-17','terminal_period_start':'2022-05-17','last_exchange_trading_date':'2022-06-07','delist_date':'2022-06-14','decision_id':'上交所自律监管决定书[2022]127号','source':'https://www.sse.com.cn/assortment/stock/list/info/announcement/index.shtml?productId=600291','corroboration':'https://www.crsec.com.cn/content/details1513565863815086082_5289324806948473695.html','post_delist_code':'400119','post_delist_source':'https://xinsanban.eastmoney.com/Article/NoticeContent?id=AN202208101577084277','settlement_verified':False}])
+          for k in ['decision_date','public_by','terminal_period_start','last_exchange_trading_date','delist_date']:
+              ev[k]=pd.to_datetime(ev[k])
+          assert (ev.decision_date<=ev.public_by).all() and (ev.public_by<=ev.delist_date).all() and ev.delist_date.max()<=cut
+          report('verified_seed_registry',ev)
+          resume=pd.DataFrame([
+          {'canonical':'sz.000995','resume_date':'2018-01-23','source':'https://vip.stock.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4394847&stockid=000995'},
+          {'canonical':'sh.600768','resume_date':'2018-10-11','source':'https://money.finance.sina.com.cn/corp/view/vCB_AllBulletinDetail.php?id=4838623&stockid=600768'}])
+          report('resume_evidence',resume)
+          c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          a=c.execute("""SELECT canonical,formation_date,horizon,pctl,cap_value,entry_date,exit_date,entry_known
+          FROM read_parquet('original/position_labels.parquet')
+          WHERE pool='BASIC_TRADABLE' AND factor='TOTAL' AND horizon=60""").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          assert len(a)==278915 and a.formation_date.nunique()==114 and (a.pctl<=.10).sum()==27842
+          assert not a.duplicated(['canonical','formation_date']).any()
+          j=a.merge(ev,on='canonical',how='inner',validate='many_to_one')
+          j['known_terminal_at_formation']=j.formation_date.gt(j.public_by)&j.formation_date.le(j.last_exchange_trading_date)
+          j['post_decision_before_delist']=j.formation_date.gt(j.public_by)&j.formation_date.lt(j.delist_date)
+          j['bottom10']=j.pctl<=.10
+          j['rank']=np.nan
+          a=a.sort_values(['formation_date','cap_value','canonical'])
+          a['rank']=a.groupby('formation_date').cumcount()+1
+          j=j.drop(columns='rank').merge(a[['canonical','formation_date','rank']],on=['canonical','formation_date'],validate='one_to_one')
+          raw=c.execute("""SELECT code canonical,trade_date formation_date,tradestatus,isST,raw_close,amount,strict_ok
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE code IN ('sz.000033','sh.600291')
+          AND trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'""").df()
+          raw.formation_date=pd.to_datetime(raw.formation_date)
+          assert not raw.duplicated(['canonical','formation_date']).any()
+          j=j.merge(raw,on=['canonical','formation_date'],how='left',validate='one_to_one')
+          report('seed_all_formation_rows',j)
+          bad=j[j.known_terminal_at_formation].copy()
+          assert set(bad.canonical)==set(ev.canonical),'both known cases must reproduce'
+          report('KNOWN_ADMISSION_VIOLATIONS',bad[['canonical','formation_date','rank','pctl','isST','tradestatus','strict_ok','raw_close','entry_date','entry_known','decision_date','public_by','last_exchange_trading_date','delist_date','source']])
+          # Generate the complete as-of-cutoff vendor registry for official event
+          # acquisition. Future delisting status never becomes a formation feature.
+          m=c.execute("""SELECT baostock_code code,try_cast(list_date AS DATE) list_date,try_cast(delist_date AS DATE) delist_date
+          FROM security_master WHERE regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          AND try_cast(delist_date AS DATE) BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'""").df()
+          m['canonical']=m.code.replace({'sz.000022':'sz.001872','sz.000043':'sz.001914'})
+          m['record_type']=np.where(m.code.ne(m.canonical),'ALIAS_REQUIRES_IDENTITY_REVIEW','TERMINAL_CANDIDATE')
+          m['decision_evidence_status']=np.where(m.code.isin(ev.canonical),'SEED_PUBLIC_DECISION_VERIFIED','NOT_VERIFIED')
+          m['actual_settlement_status']='NOT_VERIFIED'
+          report('vendor_terminal_registry',m,15)
+          # Exposure near eventual delisting is only a retrospective data
+          # audit queue. It is explicitly not a legitimate trading condition.
+          v=m[m.record_type.eq('TERMINAL_CANDIDATE')].copy()
+          assert not v.duplicated('canonical').any()
+          v.delist_date=pd.to_datetime(v.delist_date)
+          q=a.merge(v[['canonical','delist_date','decision_evidence_status']],on='canonical',how='inner',validate='many_to_one')
+          q['days_before_vendor_delist']=(q.delist_date-q.formation_date).dt.days
+          q=q[q.days_before_vendor_delist.between(0,90)].copy()
+          q['bottom10']=q.pctl<=.10
+          report('RETROSPECTIVE_DISCOVERY_QUEUE',q[['canonical','formation_date','rank','pctl','days_before_vendor_delist','delist_date','decision_evidence_status','bottom10']],30)
+          emit('STATUS',{'status':'PARTIAL_REGISTRY_AUDIT_COMPLETE','original_formation_rows':len(a),'verified_seed_issuers':len(ev),
+          'known_admission_violations':len(bad),'violations_bottom10':int(bad.bottom10.sum()),'violations_top4':int(bad['rank'].le(4).sum()),
+          'vendor_registry_records':len(m),'unverified_registry_records':int(m.decision_evidence_status.eq('NOT_VERIFIED').sum()),
+          'retrospective_discovery_rows':len(q),'retrospective_discovery_issuers':int(q.canonical.nunique()),
+          'official_settlements_verified':0,'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Two verified public decision histories do not certify the full market. No return recalculation or reclassification of unknown events.'})
+          PY
+          python -m py_compile out/audit.py
+          python -u out/audit.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc06b-terminal-admission
+          path: out/
+          retention-days: 30
