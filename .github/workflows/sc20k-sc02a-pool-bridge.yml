@@ -1,0 +1,252 @@
+name: SC20K SC-02A Astra frozen pool threshold decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc02a-pool-bridge.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify isolated development artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in prior clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/input_${p}_verification.txt"; done
+          test -s prior/position_labels.parquet
+          test -s prior/monthly_cohorts.csv
+          test -s clean/clean_candidate_v12.parquet
+          test -s cap/cap_reconciled_candidate.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Exact SC01 replay and SC02A decomposition
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect();c.execute("SET memory_limit='5GB'");c.execute("SET threads=4")
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,limit=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(limit).to_json(orient='records',date_format='iso'),flush=True)
+          manifest={'protocol':'Astra SC-ALPHA V1.0 P0','protocol_sha256':'55f455d08939642182b09e1f64cff9ed2e1dcd007debcb6d2de8d1f593d4bf1f','cutoff':'2026-09-24','source_runs':{'SC01':49136450867,'CLEAN':49128732303,'SC00C':49134639260},'source_artifacts':[16684859579,16682277244,16684462723],'primary':'D, 60-session missing-zero proxy; U drops ONLY ADV20 >= 20m from original BASIC_TRADABLE, not ALL_SEASONED; exact original G replay required','rank':'total cap ascending, canonical code tie; independently rerank both U and G; integer one-percentile bins from original U','units':'ADV in original BaoStock yuan; total_mv in reported Tushare 10k yuan converted x10000, unchanged ranks; source identity and units not independently certified beyond previous audit','bootstrap':{'block_calendar_months':12,'draws':10000,'seed':20261214,'quantiles':[.008333,.991667],'family_size':3,'minimum_identifiable_months':60},'activation':'prior calendar month in U, prior outside G vs inside G; current U-bottom10 intersect G; neighbor 10-20 negative control; >=3 each per U integer percentile bin, weight by new count, equal months','gate':'RESEARCH_ONLY / ALPHA_NOT_VALIDATED','P1':'not run pending P0 and historical industry availability audit','P2':'BLOCKED missing versioned timestamped restructuring case and terminal-event chain'}
+          emit('manifest',manifest)
+          pd.DataFrame([{'status':'NOT_RUN','reason':'P0 first; audit historical industry as-of snapshots and peer completeness before P1'}]).to_csv(O/'supply.csv',index=False)
+          pd.DataFrame([{'status':'BLOCKED','missing':'original timestamped first disclosure; restructuring listing type; termination/completion; event versions and settlement chain'}]).to_csv(O/'shell.csv',index=False)
+          c.execute("CREATE TEMP VIEW labels AS SELECT * FROM read_parquet('prior/position_labels.parquet')")
+          assert c.execute("SELECT count(*) FROM labels WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT pool,factor,formation_date,canonical,horizon FROM labels GROUP BY 1,2,3,4,5 HAVING count(*)>1)").fetchone()[0]==0
+          # ALL_SEASONED contains all matured, positive-total-cap ranks, including unavailable outcomes.
+          # Reconstruct the extra non-ADV BASIC_TRADABLE gates from original isolated source rows.
+          c.execute("""CREATE TEMP VIEW raw AS WITH a AS(
+          SELECT code,trade_date,k,raw_close,strict_ok,tradestatus,isST,amount,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24')
+          SELECT * FROM a WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""")
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          c.execute("""CREATE TEMP TABLE features AS WITH a AS(
+          SELECT *,avg(CASE WHEN tradestatus=1 AND isfinite(amount) AND amount>0 THEN amount ELSE 0 END) OVER w adv20,
+          count(*) OVER w days20 FROM raw WINDOW w AS(PARTITION BY canonical ORDER BY k RANGE BETWEEN 19 PRECEDING AND CURRENT ROW))
+          SELECT canonical,trade_date,raw_close,strict_ok,tradestatus,isST,adv20,days20 FROM a
+          WHERE trade_date IN (SELECT DISTINCT formation_date FROM labels WHERE horizon=60 AND factor='TOTAL' AND pool='ALL_SEASONED')""")
+          c.execute("CREATE TEMP VIEW limits AS SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')")
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM limits GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          a=c.execute("""SELECT l.*,f.raw_close,f.strict_ok,f.tradestatus,f.isST,f.adv20,f.days20,
+          q.up_limit,q.down_limit
+          FROM labels l LEFT JOIN features f ON l.canonical=f.canonical AND l.formation_date=f.trade_date
+          LEFT JOIN limits q ON l.canonical=q.code AND l.formation_date=q.trade_date
+          WHERE l.horizon=60 AND l.factor='TOTAL' AND l.pool='ALL_SEASONED'""").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          assert len(a)==a[['canonical','formation_date']].drop_duplicates().shape[0]
+          assert a[['raw_close','strict_ok','tradestatus','isST','adv20','days20']].notna().all().all(),'missing formation features'
+          assert a.strict_ok.all() and a.tradestatus.eq(1).all()
+          assert (a.cap_value>0).all() and np.isfinite(a.cap_value).all()
+          a['limit_valid']=np.isfinite(a.up_limit)&np.isfinite(a.down_limit)&(a.up_limit>0)&(a.down_limit>0)
+          a['non_adv_ok']=a.isST.eq(0)&a.days20.eq(20)&a.limit_valid&(a.raw_close<a.up_limit-.005)&(a.raw_close>a.down_limit+.005)
+          u=a[a.non_adv_ok].copy()
+          u['G']=u.adv20>=20000000
+          u['mv_yuan']=u.cap_value*10000.
+          u['relative_activity']=u.adv20/u.mv_yuan
+          u=u.sort_values(['formation_date','cap_value','canonical']).reset_index(drop=True)
+          u['rn_u']=u.groupby('formation_date').cumcount()+1
+          u['n_u']=u.groupby('formation_date').canonical.transform('size')
+          u['pctl_u']=u.rn_u/u.n_u
+          u['bin_u']=((100*u.rn_u+u.n_u-1)//u.n_u).astype(int)
+          u['SU']=u.pctl_u<=.10
+          u['SG']=False
+          g=u.loc[u.G].copy()
+          g['rn_g']=g.groupby('formation_date').cumcount()+1
+          g['n_g']=g.groupby('formation_date').canonical.transform('size')
+          g['pctl_g']=g.rn_g/g.n_g
+          u.loc[g.index,'SG']=g.pctl_g<=.10
+          u.loc[g.index,'pctl_g']=g.pctl_g
+          # Exact original G membership, ranks, label values, dates and availability flags.
+          original=c.execute("""SELECT * FROM labels WHERE horizon=60 AND factor='TOTAL' AND pool='BASIC_TRADABLE'""").df()
+          original.formation_date=pd.to_datetime(original.formation_date)
+          keys=['canonical','formation_date']
+          j=g.merge(original,on=keys,how='outer',suffixes=('_replay','_original'),indicator=True,validate='one_to_one')
+          mism=j[j._merge.ne('both')];mism[keys+['_merge']].to_csv(O/'replay_membership_differences.csv',index=False)
+          replay={'original_rows':len(original),'reconstructed_rows':len(g),'different_keys':len(mism)}
+          if len(mism):
+              emit('REPLAY_BLOCKED',replay);raise AssertionError('SC01 membership not reproduced')
+          for name in ['entry_date','exit_date','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit']:
+              assert j[name+'_replay'].eq(j[name+'_original']).all(),name
+          for name in ['cap_value','ret_proxy']:
+              np.testing.assert_allclose(j[name+'_replay'],j[name+'_original'],atol=1e-10,rtol=0,equal_nan=True)
+          np.testing.assert_allclose(j.pctl_g,j.pctl_original,rtol=0,atol=1e-12)
+          u['known']=u.ret_proxy
+          u['zero']=u.ret_proxy.fillna(0.)
+          u['stress']=u.ret_proxy.fillna(pd.Series(np.where(u.entry_known,-1.,0.),index=u.index))
+          u['entry_cash']=np.where(u.entry_at_upper_limit,0.,u.zero)
+          ys=['known','zero','stress','entry_cash']
+          groups=u.groupby('formation_date',sort=True)
+          bridge=[];coverage=[];d_parts=[]
+          for month,x in groups:
+              G=x[x.G];SU=x[x.SU];I=x[x.SU&x.G];SG=x[x.SG]
+              counts={'month':month,'U':len(x),'G':len(G),'SU':len(SU),'intersection':len(I),'SG':len(SG),'SG_SU_overlap':len(x[x.SG&x.SU]),'intersection_share_SU':len(I)/len(SU) if len(SU) else np.nan,'overlap_share_SG':len(x[x.SG&x.SU])/len(SG) if len(SG) else np.nan,'U_boundary_yuan':SU.mv_yuan.max(),'G_boundary_yuan':SG.mv_yuan.max()}
+              coverage.append(counts)
+              for scenario in ys:
+                  rU=x[scenario].mean();rG=G[scenario].mean();rSU=SU[scenario].mean();rI=I[scenario].mean();rSG=SG[scenario].mean()
+                  B=rSU-rU;d_small=rI-rSU;d_base=rU-rG;D=d_small+d_base;E=rSG-rI;orig=rSG-rG
+                  residual=orig-B-D-E
+                  if np.isfinite(residual):assert abs(residual)<=1e-10
+                  bridge.append({'month':month,'scenario':scenario,**{k:v for k,v in counts.items() if k!='month'},'R_U':rU,'R_G':rG,'R_SU':rSU,'R_I':rI,'R_SG':rSG,'B':B,'D_small':d_small,'D_baseline':d_base,'D':D,'E':E,'SC01':orig,'identity_error':residual})
+              if len(I) and len(SU) and len(G):
+                  # Exact additive issuer decomposition of D for fixed formation memberships, zero scenario.
+                  weight=(x.SU&x.G).astype(float)/len(I)-x.G.astype(float)/len(G)-x.SU.astype(float)/len(SU)+1./len(x)
+                  d_parts.append(pd.DataFrame({'canonical':x.canonical,'month':month,'contribution':weight*x.zero}))
+          b=pd.DataFrame(bridge);cov=pd.DataFrame(coverage)
+          orig=pd.read_csv('prior/monthly_cohorts.csv');orig.formation_date=pd.to_datetime(orig.formation_date)
+          orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
+          for scenario,col in [('known','excess_known'),('zero','excess_zero'),('stress','excess_stress')]:
+              t=b[b.scenario.eq(scenario)].merge(orig,left_on='month',right_on='formation_date',validate='one_to_one')
+              assert len(t)==len(orig)==len(b[b.scenario.eq(scenario)])
+              np.testing.assert_allclose(t.SC01,t[col],atol=1e-10,rtol=0,equal_nan=True)
+              assert np.array_equal(t.SG,t.n)
+          replay.update({'mature_months':len(orig),'original_bottom10_positions':int(orig.n.sum()),'rank_labels_three_scenarios':'PASS','identity_tolerance':1e-10})
+          emit('REPLAY_PASS',replay)
+          report('coverage',cov,8)
+          report('bridge_monthly',b,4)
+          # Explicit not-common months and their original contrast, rather than silent complete-case deletion.
+          report('unidentified_months',b.loc[~np.isfinite(b.D),['month','scenario','U','G','SU','intersection','SG','SC01']])
+          summary=b.groupby('scenario')[['B','D_small','D_baseline','D','E','SC01']].mean().reset_index()
+          common=b[np.isfinite(b.D)].groupby('scenario')[['B','D_small','D_baseline','D','E','SC01']].mean().reset_index()
+          report('BRIDGE_ALL',summary);report('BRIDGE_COMMON',common)
+          u['size_band']=pd.cut(u.pctl_u,[0,.05,.10,.20,.30,.50,1.],labels=['0_5','5_10','10_20','20_30','30_50','50_100'],include_lowest=True)
+          report('pass_rates',u.groupby('size_band',observed=True).agg(positions=('canonical','size'),passed=('G','sum'),pass_rate=('G','mean'),median_adv_over_mv=('relative_activity','median'),p10_adv_over_mv=('relative_activity',lambda a:a.quantile(.1)),p90_adv_over_mv=('relative_activity',lambda a:a.quantile(.9))).reset_index())
+          report('activity_distribution',u.groupby(['size_band','G'],observed=True).relative_activity.agg(n='size',median='median',p10=lambda a:a.quantile(.1),p90=lambda a:a.quantile(.9)).reset_index())
+          # Prior calendar month membership, not last observed month.
+          u['cal_month']=u.formation_date.dt.to_period('M')
+          prior=u[['canonical','cal_month','G']].copy()
+          prior['cal_month']+=1;prior=prior.rename(columns={'G':'previous_G'})
+          now=u[u.G&(u.pctl_u<=.20)].merge(prior,on=['canonical','cal_month'],how='left',validate='one_to_one')
+          now=now[now.previous_G.notna()].copy()
+          now['new']=~now.previous_G.astype(bool)
+          now['band']=np.where(now.SU,'BOTTOM10','NEIGHBOR10_20')
+          act=[];act_support=[]
+          for band,x in now.groupby('band'):
+              support=x[x.new].groupby('formation_date').size()
+              cells=x.groupby(['formation_date','bin_u','new']).agg(n=('canonical','size'),**{v:(v,'mean') for v in ys}).reset_index()
+              f=cells[cells.new].drop(columns='new').merge(cells[~cells.new].drop(columns='new'),on=['formation_date','bin_u'],suffixes=('_new','_old'))
+              f=f[(f.n_new>=3)&(f.n_old>=3)].copy()
+              for scenario in ys:
+                  f[scenario]=(f[scenario+'_new']-f[scenario+'_old'])*f.n_new
+              for month,gp in f.groupby('formation_date'):
+                  row={'month':month,'band':band,'new_supported':int(gp.n_new.sum()),'old_controls':int(gp.n_old.sum()),'new_eligible':int(support.loc[month]),'cells':len(gp)}
+                  for scenario in ys:row[scenario]=gp[scenario].sum(min_count=1)/gp.n_new.sum()
+                  act.append(row)
+              act_support.append({'band':band,'eligible_new':int(support.sum()),'matched_new':int(f.n_new.sum()),'matched_fraction':float(f.n_new.sum()/support.sum()) if support.sum() else None,'identifiable_months':int(f.formation_date.nunique())})
+          act=pd.DataFrame(act,columns=['month','band','new_supported','old_controls','new_eligible','cells']+ys)
+          report('activation',act,8);emit('ACTIVATION_SUPPORT',act_support)
+          if len(act):
+              report('ACTIVATION_MEANS',act.groupby('band')[ys].mean().reset_index())
+          # Bootstrap continuous calendar months, including unidentified months (NaN), with common draw indices.
+          months=pd.period_range(u.cal_month.min(),u.cal_month.max(),freq='M')
+          N=len(months);L=12;rng=np.random.default_rng(20261214)
+          idx=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def boot(series):
+              s=series.copy();s.index=pd.DatetimeIndex(s.index).to_period('M')
+              assert s.index.is_unique
+              a=s.reindex(months).to_numpy(float);valid=int(np.isfinite(a).sum())
+              mean=float(np.nanmean(a)) if valid else np.nan
+              if valid<60:return mean,valid,np.nan,np.nan
+              samples=a[idx];n=np.isfinite(samples).sum(axis=1)
+              values=np.divide(np.nansum(samples,axis=1),n,out=np.full(len(n),np.nan),where=n>0)
+              low,high=np.nanquantile(values,[.008333,.991667])
+              return mean,valid,float(low),float(high)
+          stats=[];loo=[]
+          def addstats(name,s):
+              mean,n,lo,hi=boot(s)
+              stats.append({'metric':name,'mean':mean,'identifiable_months':n,'lower_98_333':lo,'upper_98_333':hi})
+              for year in sorted(set(pd.DatetimeIndex(s.index).year)):
+                  z=s[pd.DatetimeIndex(s.index).year!=year]
+                  loo.append({'metric':name,'excluded_year':int(year),'mean':z.mean(),'months':int(z.count())})
+          for scenario,x in b.groupby('scenario'):
+              x=x.set_index('month')
+              for metric in ['B','D','D_small','D_baseline','E','SC01']:addstats(scenario+'_'+metric,x[metric])
+          for band,x in act.groupby('band'):
+              for scenario in ys:addstats('activation_'+band+'_'+scenario,x.set_index('month')[scenario])
+          if len(act):
+              piv=act.pivot(index='month',columns='band',values='zero')
+              if {'BOTTOM10','NEIGHBOR10_20'}.issubset(piv.columns):addstats('activation_small_minus_neighbor_zero',piv.BOTTOM10-piv.NEIGHBOR10_20)
+          bootdf=pd.DataFrame(stats);loodf=pd.DataFrame(loo)
+          report('bootstrap',bootdf);report('leave_one_year_out',loodf,8)
+          if d_parts:
+              parts=pd.concat(d_parts,ignore_index=True)
+              n=parts.month.nunique()
+              issuer=parts.groupby('canonical').contribution.sum().div(n).rename('D_contribution').reset_index()
+              assert abs(issuer.D_contribution.sum()-b[(b.scenario=='zero')&np.isfinite(b.D)].D.mean())<1e-10
+              issuer['abs_contribution']=issuer.D_contribution.abs()
+              report('issuer_contribution',issuer.sort_values('abs_contribution',ascending=False),10)
+          capacity=u[u.SG].assign(afford_5000=lambda x:x.raw_close*100<=5000,afford_10000=lambda x:x.raw_close*100<=10000)
+          report('CAPACITY',capacity.groupby('formation_date').agg(positions=('canonical','size'),afford_5000=('afford_5000','mean'),afford_10000=('afford_10000','mean'),entry_upper=('entry_at_upper_limit','sum'),entry_known=('entry_known','sum'),exit_known=('exit_known','sum'),exit_lower=('exit_at_lower_limit','sum')).reset_index(),8)
+          report('missing_distribution',u.groupby(['size_band','G'],observed=True).agg(positions=('canonical','size'),entry_known=('entry_known','sum'),exit_known=('exit_known','sum'),observed_return=('ret_proxy','count'),entry_upper=('entry_at_upper_limit','sum'),exit_lower=('exit_at_lower_limit','sum')).reset_index())
+          u[['canonical','formation_date','cap_value','mv_yuan','adv20','relative_activity','raw_close','G','SU','SG','pctl_u','pctl_g','bin_u','entry_date','exit_date','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit','ret_proxy','zero','stress','entry_cash']].to_parquet(O/'p0_positions.parquet',index=False)
+          s=bootdf[bootdf.metric=='zero_D'].iloc[0]
+          d_stress=bootdf.loc[bootdf.metric=='stress_D','mean'].iloc[0];d_cash=bootdf.loc[bootdf.metric=='entry_cash_D','mean'].iloc[0]
+          d_known=bootdf.loc[bootdf.metric=='known_D','mean'].iloc[0]
+          year_same=(loodf.loc[loodf.metric=='zero_D','mean']>0).all()
+          if s.identifiable_months<60 or not np.isfinite(s.lower_98_333): verdict='INSUFFICIENT_SUPPORT'
+          elif s.upper_98_333<=0:verdict='POSITIVE_SELECTION_HYPOTHESIS_REFUTED'
+          elif s.lower_98_333>0 and min(d_stress,d_cash,d_known)>0 and year_same:verdict='POSITIVE_SELECTION_ASSOCIATION_CANDIDATE_ONLY'
+          else:verdict='INCONCLUSIVE'
+          outcome={'P0':verdict,'activation':'diagnostic only; assess support, negative control and small-end vs baseline contribution before any mechanism claim','P1':'NOT_RUN','P2':'BLOCKED','alpha_validated':False,'strategy_runs':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24'}
+          emit('STATUS',outcome)
+          (O/'verdict.md').write_text('# SC02A verdict\n\n'+json.dumps(outcome,ensure_ascii=False,indent=2)+'\n\nAll outcomes are inherited price proxies, not actual returns. Positive D alone is not demand restoration. No holdout read.\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc02a-pool-bridge
+          path: out/
+          retention-days: 30
