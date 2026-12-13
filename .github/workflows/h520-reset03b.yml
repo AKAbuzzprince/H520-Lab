@@ -1,0 +1,144 @@
+name: H520 RESET03B preregistered matched state contrasts
+on:
+  push:
+    paths: ['.github/workflows/h520-reset03b.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  match:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: inputs
+      - name: Exact date-industry matching and frozen primary inference
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow scipy scikit-learn
+          mkdir -p reset03b
+          cat > reset03b/match.py <<'PY'
+          import json,math,hashlib
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          from scipy.spatial.distance import cdist
+          from sklearn.linear_model import LogisticRegression
+          out=Path('reset03b')
+          def emit(tag,x):
+              z=json.dumps(x,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))
+              print(tag,z,flush=True)
+              with (out/'results.jsonl').open('a') as f:f.write(json.dumps({'tag':tag,'result':json.loads(z)})+'\n')
+          emit('RESET03B_PROTOCOL',{'scope':'existing RESET03A frozen event artifacts only; no new prices, no holdout, no cooldown','designs':{'BODY':'state7 vs state3, LOSS5 and direct SEG5_60','PERSIST':'PERSIST vs FIRST, LOSS5','REENTRY':'REENTRY vs INTERRUPTED in same close-known riskset, r20'},'matching':'exact date and prior-snapshot industry; pooled historical feature-only logistic propensity model with within-cell centered features scaled by pooled standard deviations; retrospective, not live score. Fixed caliper 0.2 pooled logit SD, nearest Euclidean covariate distance within caliper, with replacement, deterministic code tie break. State comparisons also include log1p known episode age. No endpoint-based substitution.','balance':'report pre/post standardized differences and within-outcome-pair balance, match rate, control reuse ESS, outcome attrition, overlap; abs SMD>0.1 is residual imbalance, not confirmation','inference':'date-equal paired differences; calendar circular60 block bootstrap 5000 centered two-sided p, Holm four prespecified endpoints; state PERSIST minus FIRST, REENTRY minus INTERRUPTED; no stock FE or two-way cluster in this phase','limits':'close-known matching only; pooled propensity retrospective; no causal inference; missing future data excluded with no replacement; 60d complete cohort conditional on path survival; phase age can lack overlap; historical size proxy/industry publication caveat; no strategy or fill claims'})
+          paths=sorted(Path('inputs').rglob('events.parquet'));assert len(paths)==5
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60']
+          cols=['code','date','industry','state','label','phase','age','riskset','control','r5','r20','SEG5_60','common60']+base
+          frames=[]
+          for p in paths:
+              d=pd.read_parquet(p,columns=cols);frames.append(d)
+              emit('RESET03B_INPUT',{'path':str(p),'rows':len(d),'sha256':hashlib.sha256(p.read_bytes()).hexdigest()})
+          D=pd.concat(frames,ignore_index=True);del frames
+          assert not D.duplicated(['code','date']).any()
+          assert D.date.max()<='2026-09-24'
+          assert int(D.state.isin([3,7]).sum())==2529717
+          assert int((D.state==7).sum())==922739
+          D['LOSS5']=np.where(D.r5.notna(),(D.r5<=-.10).astype(float),np.nan)
+          D['SEG5_60']=D.SEG5_60.where(D.common60)
+          D['log_age']=np.log1p(D.age.clip(lower=0))
+          dates=sorted(D.date.unique());lookup={d:i for i,d in enumerate(dates)}
+          assert len(dates)==2364
+          rng=np.random.default_rng(520103)
+          W=np.empty((5000,len(dates)),dtype=np.int16)
+          L=len(dates)
+          for i in range(5000):
+              ids=(rng.integers(0,L,size=int(np.ceil(L/60)))[:,None]+np.arange(60)).ravel()[:L]%L
+              W[i]=np.bincount(ids,minlength=L)
+          def smd(a,b):
+              sd=np.sqrt((a.var(axis=0)+b.var(axis=0))/2)
+              return np.divide(a.mean(axis=0)-b.mean(axis=0),sd,out=np.zeros_like(sd),where=sd>1e-12)
+          def bal(a,b,features):
+              return {k:float(v) for k,v in zip(features,smd(a,b))}
+          def num(x):return float(x) if np.isfinite(x) else None
+          def model(name,eligible,treat,endpoints,features):
+              source=D.loc[eligible].copy()
+              source['T']=treat[eligible].astype(np.int8)
+              nraw=source.groupby('T').size().to_dict()
+              a=source[source.control&source.industry.notna()&np.isfinite(source[features].to_numpy(float)).all(axis=1)].copy()
+              a=a.sort_values(['date','industry','code']).reset_index(drop=True)
+              counts=a.groupby(['date','industry'])['T'].agg(['sum','count'])
+              good=counts[(counts['sum']>0)&(counts['sum']<counts['count'])].index
+              a=a[pd.MultiIndex.from_frame(a[['date','industry']]).isin(good)].reset_index(drop=True)
+              t=a['T'].to_numpy(np.int8)
+              assert len(a) and (t==1).any() and (t==0).any()
+              X=a[features].to_numpy(float)
+              means=a.groupby(['date','industry'])[features].transform('mean').to_numpy(float)
+              X-=means;del means
+              scale=X.std(axis=0);assert (scale>1e-10).all();X/=scale
+              lr=LogisticRegression(C=1.0,max_iter=500,tol=1e-7,solver='lbfgs')
+              lr.fit(X,t);assert lr.n_iter_[0]<500
+              ps=lr.decision_function(X);cal=.2*float(ps.std())
+              assert cal>0
+              ti=[];ci=[];dist=[];delta=[]
+              for _,ids in a.groupby(['date','industry'],sort=False).indices.items():
+                  ids=np.asarray(ids,dtype=int);tt=ids[t[ids]==1];cc=ids[t[ids]==0]
+                  dd=cdist(X[tt],X[cc],metric='sqeuclidean')
+                  gap=np.abs(ps[tt,None]-ps[cc][None,:])
+                  dd[gap>cal]=np.inf
+                  best=dd.argmin(axis=1);ok=np.isfinite(dd[np.arange(len(tt)),best])
+                  ti.extend(tt[ok]);ci.extend(cc[best[ok]])
+                  dist.extend(np.sqrt(dd[np.arange(len(tt))[ok],best[ok]]))
+                  delta.extend(gap[np.arange(len(tt))[ok],best[ok]])
+              ti=np.asarray(ti,int);ci=np.asarray(ci,int);assert len(ti)>0
+              assert np.all(t[ti]==1)&np.all(t[ci]==0)
+              assert len(np.unique(ti))==len(ti) and max(delta)<=cal+1e-12
+              assert (a.date.to_numpy()[ti]==a.date.to_numpy()[ci]).all()
+              assert (a.industry.to_numpy()[ti]==a.industry.to_numpy()[ci]).all()
+              _,freq=np.unique(ci,return_counts=True)
+              b0=bal(X[t==1],X[t==0],features);b1=bal(X[ti],X[ci],features)
+              matched={'design':name,'raw_treated':int(nraw.get(1,0)),'raw_control':int(nraw.get(0,0)),'supported_treated':int((t==1).sum()),'supported_control':int((t==0).sum()),'matched':len(ti),'match_rate_raw':len(ti)/nraw[1],'match_rate_supported':len(ti)/(t==1).sum(),'unique_controls':len(freq),'control_ess':float(freq.sum()**2/(freq@freq)),'max_control_reuse':int(freq.max()),'caliper':cal,'logit_ranges':{str(k):[float(ps[t==k].min()),float(ps[t==k].max())] for k in (0,1)},'smd_before':b0,'smd_after':b1,'imbalanced':list(k for k,v in b1.items() if abs(v)>.1),'mean_distance':float(np.mean(dist)),'coefficient':lr.coef_[0].tolist()}
+              emit('RESET03B_MATCH',matched)
+              pair=pd.DataFrame({'date':a.date.to_numpy()[ti],'treated':a.code.to_numpy()[ti],'control':a.code.to_numpy()[ci],'industry':a.industry.to_numpy()[ti],'distance':dist,'logit_gap':delta})
+              results=[]
+              for ep in endpoints:
+                  y=a[ep].to_numpy(float);yt=y[ti];yc=y[ci]
+                  ok=np.isfinite(yt)&np.isfinite(yc)
+                  pair[ep+'_T']=yt;pair[ep+'_C']=yc
+                  v=pd.DataFrame({'date':pair.date[ok],'diff':yt[ok]-yc[ok],'yt':yt[ok],'yc':yc[ok]})
+                  day=v.groupby('date').mean();assert len(day)>100
+                  ix=np.array([lookup[d] for d in day.index]);w=W[:,ix].astype(float)
+                  x=day['diff'].to_numpy();point=float(x.mean())
+                  draws=(w@x)/w.sum(axis=1)
+                  _,fr=np.unique(ci[ok],return_counts=True)
+                  b2=bal(X[ti[ok]],X[ci[ok]],features)
+                  row={'design':name,'endpoint':ep,'matched_before_outcomes':len(ti),'valid_pairs':int(ok.sum()),'T_only_missing':int((~np.isfinite(yt)&np.isfinite(yc)).sum()),'C_only_missing':int((np.isfinite(yt)&~np.isfinite(yc)).sum()),'both_missing':int((~np.isfinite(yt)&~np.isfinite(yc)).sum()),'dates':len(day),'effect':point,'treated_mean':float(day.yt.mean()),'control_mean':float(day.yc.mean()),'ci95':np.quantile(draws,[.025,.975]).tolist(),'p_centered':float((1+np.sum(np.abs(draws-point)>=abs(point)))/(1+len(draws))),'control_ess_valid':float(fr.sum()**2/(fr@fr)),'smd_valid':b2,'imbalanced_valid':[k for k,v in b2.items() if abs(v)>.1],'blocks':[]}
+                  for start,end in [('2017','2018'),('2019','2020'),('2021','2022'),('2023','2024'),('2025','2026')]:
+                      q=day[(day.index>=start+'-01-01')&(day.index<=end+'-12-31')]
+                      row['blocks'].append({'period':start+'-'+end,'dates':len(q),'effect':num(q['diff'].mean())})
+                  results.append(row)
+              pair.to_parquet(out/f'{name}_pairs.parquet',index=False,compression='zstd')
+              return results
+          body=D.state.isin([3,7])
+          persist=D.label.isin(['FIRST','PERSIST'])
+          reentry=D.riskset&D.label.isin(['REENTRY','INTERRUPTED'])
+          results=model('BODY',body,D.state==7,['LOSS5','SEG5_60'],base)
+          results+=model('PERSIST',persist,D.label=='PERSIST',['LOSS5'],base+['log_age'])
+          results+=model('REENTRY',reentry,D.label=='REENTRY',['r20'],base+['log_age'])
+          assert len(results)==4
+          prev=0.
+          for i,row in enumerate(sorted(results,key=lambda x:x['p_centered'])):
+              prev=max(prev,min(1.,(4-i)*row['p_centered']));row['holm_p']=prev
+          for row in results:emit('RESET03B_PRIMARY',row)
+          (out/'primary.json').write_text(json.dumps(results,allow_nan=False))
+          emit('RESET03B_COMPLETE',{'four_matched_primary_tests':True,'stock_fe_completed':False,'independent_validation':False,'strategy_modified':False,'market_requests':0})
+          PY
+          python -m py_compile reset03b/match.py
+          OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 python -u reset03b/match.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-reset03b
+          path: reset03b/
