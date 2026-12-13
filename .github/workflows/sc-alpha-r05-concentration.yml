@@ -1,0 +1,217 @@
+name: SC-Alpha R05 concentration transfer of rebalancing
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r05-concentration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r03-price-elasticity
+          run-id: 49147605131
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r04a-rebalance
+          run-id: 49148206750
+          github-token: ${{ github.token }}
+          path: rebalance
+      - name: Verify frozen development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in prior clean rebalance; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s prior/response_panel.parquet
+          test -s clean/clean_candidate_v12.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Conditional mechanical rebalancing attribution
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24');c=duckdb.connect()
+          c.execute("SET threads=4").fetchall()
+          c.execute("SET memory_limit='5GB'").fetchall()
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'R05_CONDITIONAL_CONCENTRATION_TRANSFER','cutoff':'2026-09-24',
+          'sources':[49147605131,49128732303,49148206750],'source_artifacts':[16690566196,16682277244,16690921050],
+          'scope':'Identical R04A fixed membership, complete quote paths and formation months. No selection from realized returns. Uniform random k=2 and k=4 subsets without replacement, independent draws 2048 per month-region-k, fixed seed 20261214. Monte Carlo for conditional distribution only, not independent time observations.',
+          'primary':'k=4, 10-session reset, bottom 5% size region. Compare incremental return vs identical subset buy-and-hold with illustrative 75.2bp one-way turnover cost and a separate minimum-ticket sensitivity. Other five regions and k=2 descriptive comparisons, no winner selection.',
+          'exact_identity':'Expected gross increment over uniform k-subsets equals full-pool gross increment times N*(k-1)/(k*(N-1)); report exact value and Monte Carlo approximation error. All draws equal weight, no optimized subsets.',
+          'cost':'Proportional incremental friction 75.2bp times half L1 drift; alternative illustrative fee floor is max(proportional cost, 5 yuan times nonzero trade tickets / drifted portfolio wealth) at initial capital 20000 yuan. Not a broker fee schedule. Fractional allocation assumes hypothetical exact reset. Common entry/exit costs omitted.',
+          'lot_diagnostic':'At reset use raw close and desired fractional value changes before fees. Measure fraction of hypothetical individual trades below one 100-share lot; no actual rounding or execution simulation. Entry affordability uses raw entry close and 100 shares plus 5 yuan only; neither used to select subsets.',
+          'bias':'Complete future paths are ex-post conditioning, not an ex-ante tradable pool. No cash ledgers, execution, actual fees, portfolio compounding, or independent validation. No account backtest.',
+          'inference':'Equal 114 monthly means. 12-month moving block bootstrap 10000 draws on conditional monthly expected increment; primary bottom5 k4 fee-floor sensitivity, 95% descriptive interval. Random draws not treated as independent time samples.',
+          'gate':'RESEARCH_ONLY; BLOCKED_NOT_CERTIFIED; no sealed data.'})
+          d=pd.read_parquet('prior/response_panel.parquet',columns=['canonical','formation_date','region','zero','net_limit','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit'])
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==275320 and d.formation_date.nunique()==114 and not d.duplicated(['canonical','formation_date']).any()
+          assert d.formation_date.max()<cut
+          d=d.sort_values(['formation_date','canonical']).reset_index(drop=True)
+          d['pid']=np.arange(len(d),dtype=np.int64)
+          d[['pid','canonical','formation_date']].to_parquet(O/'keys.parquet',index=False)
+          c.execute("""CREATE TEMP TABLE valid AS WITH raw AS (
+          SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,research_close,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24')
+          SELECT * FROM raw WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""").fetchall()
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,k FROM valid GROUP BY 1,2 HAVING count(*)>1)").fetchall()[0][0]==0
+          c.execute("""CREATE TEMP TABLE entry_keys AS SELECT f.pid,f.canonical,f.formation_date,v.k+1 ek
+          FROM read_parquet('out/keys.parquet') f JOIN valid v ON f.canonical=v.canonical AND f.formation_date=v.trade_date""").fetchall()
+          assert c.execute("SELECT count(*) FROM entry_keys").fetchall()[0][0]==len(d)
+          assert c.execute("SELECT max(ek+20)<=(SELECT max(k) FROM valid) FROM entry_keys").fetchall()[0][0]
+          # Return exactly 21 calendar slots per position. Missing or cross-segment
+          # marks stay null, with no look-ahead interpolation or ranking changes.
+          x=c.execute("""SELECT f.pid,j.off,
+          CASE WHEN e.strict_ok AND e.tradestatus=1 AND e.research_close>0 AND isfinite(e.research_close)
+          AND v.strict_ok AND v.tradestatus=1 AND v.research_close>0 AND isfinite(v.research_close)
+          AND e.code=v.code AND e.clean_seg=v.clean_seg
+          THEN v.research_close/e.research_close END AS relative_price
+          FROM entry_keys f CROSS JOIN range(21) j(off)
+          LEFT JOIN valid e ON f.canonical=e.canonical AND e.k=f.ek
+          LEFT JOIN valid v ON f.canonical=v.canonical AND v.k=f.ek+j.off
+          ORDER BY f.pid,j.off""").df()
+          assert len(x)==21*len(d)
+          assert np.array_equal(x.pid.to_numpy().reshape(-1,21)[:,0],d.pid.to_numpy())
+          assert np.array_equal(x.off.to_numpy().reshape(-1,21),np.tile(np.arange(21),(len(d),1)))
+          marks=x.relative_price.to_numpy(float).reshape(-1,21)
+          del x
+          good=np.isfinite(marks).all(axis=1)&(marks>0).all(axis=1)
+          assert np.allclose(marks[good,0],1.,atol=1e-12,rtol=0)
+          d['complete_path']=good
+          d['missing_marks']=np.sum(~np.isfinite(marks),axis=1)
+          d['chain20']=marks[:,20]-1
+          both=good&d.entry_known&d.exit_known
+          absdiff=np.abs(d.loc[both,'chain20']-d.loc[both,'zero'])
+          emit('PATH_AUDIT',{'positions':len(d),'complete_paths':int(good.sum()),'excluded_paths':int((~good).sum()),
+          'complete_with_original_known':int(both.sum()),'chain_vs_original_quote_abs_diff_median':float(absdiff.median()),
+          'chain_vs_original_quote_abs_diff_p99':float(absdiff.quantile(.99)),
+          'note':'Sources differ; this is a discrepancy diagnostic, not a certified return replay.'})
+          # Independent replay of R04A gross and proportional net increments.
+          old=pd.read_csv('rebalance/monthly.csv')
+          old.month=pd.to_datetime(old.month)
+          old=old[old.step.eq(10)&old.cost_bp.eq(75.2)]
+          assert len(old)==684
+          q=c.execute("""SELECT f.pid,e.raw_close entry_raw,r.raw_close reset_raw
+          FROM entry_keys f
+          LEFT JOIN read_parquet('clean/clean_candidate_v12.parquet') e ON e.k=f.ek AND e.code=CASE
+          WHEN f.canonical='sz.001872' AND f.formation_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN f.canonical='sz.001914' AND f.formation_date<DATE '2019-12-16' THEN 'sz.000043' ELSE f.canonical END
+          LEFT JOIN read_parquet('clean/clean_candidate_v12.parquet') r ON r.k=f.ek+10 AND r.code=e.code
+          WHERE (e.trade_date IS NULL OR e.trade_date<=DATE '2026-09-24') AND (r.trade_date IS NULL OR r.trade_date<=DATE '2026-09-24')
+          ORDER BY f.pid""").df()
+          assert len(q)==len(d) and q.pid.is_unique
+          d=d.merge(q,on='pid',how='left',validate='one_to_one')
+          assert np.isfinite(d.loc[d.complete_path,['entry_raw','reset_raw']]).all().all()
+          assert d.loc[d.complete_path,['entry_raw','reset_raw']].gt(0).all().all()
+          cov=d.groupby('region').agg(n=('pid','size'),complete=('complete_path','sum')).reset_index()
+          cov['coverage']=cov.complete/cov.n
+          report('COVERAGE',cov)
+          rng=np.random.default_rng(20261214)
+          rows=[];replay=[];B=2048;capital=20000.
+          for (date,region),x in d.groupby(['formation_date','region'],sort=True):
+              z=x[x.complete_path]
+              if len(z)<30:continue
+              N=len(z);A=marks[z.pid.to_numpy(int)]
+              u=A[:,10];v=A[:,20]/u
+              base=float((u*v).mean()-1)
+              gross=float(u.mean()*v.mean()-1)
+              t=float(.5*np.abs(u/u.sum()-1/N).sum())
+              net=float((1+gross)*(1-t*.00752)-1)
+              replay.append({'month':date,'region':region,'gross_increment_replay':gross-base,'net_increment_replay':net-base})
+              # Uniform subsets, independent draws across rows; no ranking on outcomes.
+              for k in [2,4]:
+                  idx=np.stack([rng.choice(N,size=k,replace=False) for _ in range(B)])
+                  U=u[idx];V=v[idx]
+                  w=U.mean(axis=1)
+                  hold=(U*V).mean(axis=1)-1
+                  reset=w*V.mean(axis=1)-1
+                  drift=U/U.sum(axis=1,keepdims=True)
+                  diff=np.abs(drift-1/k)
+                  turn=.5*diff.sum(axis=1)
+                  wealth=capital*w
+                  ticket=(diff>1e-12).sum(axis=1)
+                  prop=turn*.00752
+                  floor=np.maximum(prop,5*ticket/wealth)
+                  prop_ret=(1+reset)*(1-prop)-1
+                  floor_ret=(1+reset)*(1-floor)-1
+                  g=reset-hold;p=prop_ret-hold;f=floor_ret-hold
+                  exact=float((gross-base)*N*(k-1)/(k*(N-1)))
+                  trade_value=diff*wealth[:,None]
+                  lot=z.reset_raw.to_numpy(float)[idx]*100
+                  entry_lot=z.entry_raw.to_numpy(float)[idx]*100+5
+                  nonzero=diff>1e-12
+                  below=(trade_value<lot)&nonzero
+                  rows.append({'month':date,'region':region,'k':k,'pool_n':N,'draws':B,'exact_gross_increment':exact,
+                  'mc_gross_increment':float(g.mean()),'mc_error':float(g.mean()-exact),'mc_se':float(g.std(ddof=1)/np.sqrt(B)),
+                  'mean_hold':float(hold.mean()),'mean_proportional_increment':float(p.mean()),'mean_floor_increment':float(f.mean()),
+                  'mean_floor_net':float(floor_ret.mean()),'mean_turnover':float(turn.mean()),'mean_tickets':float(ticket.mean()),
+                  'mean_prop_fee_yuan':float((prop*wealth).mean()),'mean_floor_fee_yuan':float((floor*wealth).mean()),
+                  'fraction_floor_binds':float((floor>prop+1e-12).mean()),
+                  'fraction_sub_lot_trade':float(below.sum()/max(1,nonzero.sum())),
+                  'fraction_all_entry_lots_affordable':float((entry_lot<=capital/k).all(axis=1).mean()),
+                  'fraction_positive_prop':float((p>0).mean()),'fraction_positive_floor':float((f>0).mean()),
+                  'floor_increment_q05':float(np.quantile(f,.05)),'floor_increment_q50':float(np.quantile(f,.50)),
+                  'floor_increment_q95':float(np.quantile(f,.95)),
+                  'hold_down10':float((hold<=-.10).mean()),'floor_down10':float((floor_ret<=-.10).mean())})
+          check=pd.DataFrame(replay).merge(old[['month','region','gross_increment','net_increment']],on=['month','region'],validate='one_to_one')
+          assert len(check)==684
+          for metric in ['gross_increment','net_increment']:
+              np.testing.assert_allclose(check[metric+'_replay'],check[metric],atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'cohorts':len(check),'max_error':float(max(np.abs(check.gross_increment_replay-check.gross_increment).max(),np.abs(check.net_increment_replay-check.net_increment).max()))})
+          m=pd.DataFrame(rows);assert len(m)==1368
+          report('monthly',m,5)
+          summary=m.groupby(['region','k']).mean(numeric_only=True).reset_index()
+          report('SUMMARY',summary,12)
+          months=pd.period_range(m.month.min(),m.month.max(),freq='M');N=len(months);L=12
+          assert N==114
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[]
+          for (region,k),x in m.groupby(['region','k']):
+              for metric in ['exact_gross_increment','mean_proportional_increment','mean_floor_increment']:
+                  v=x.set_index(x.month.dt.to_period('M'))[metric].reindex(months).to_numpy(float)
+                  assert np.isfinite(v).all()
+                  lo,hi=np.quantile(v[ix].mean(axis=1),[.025,.975])
+                  stats.append({'region':region,'k':int(k),'metric':metric,'months':len(v),'mean':float(v.mean()),'lower95':float(lo),'upper95':float(hi)})
+          s=pd.DataFrame(stats)
+          report('BOOTSTRAP',s,36)
+          primary=s[s.region.eq('00_05')&s.k.eq(4)&s.metric.eq('mean_floor_increment')]
+          assert len(primary)==1
+          report('PRIMARY',primary)
+          emit('STATUS',{'status':'R05_CONDITIONAL_CONCENTRATION_COMPLETE','cohorts':684,'random_draws':int(len(m)*B),'primary':json.loads(primary.to_json(orient='records'))[0],
+          'complete_path_conditioned':True,'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Conditional random-subset mechanics and stylized fee floor only; not actual small-account performance. No ex-post best subset selected.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r05-concentration
+          path: out/
+          retention-days: 30
