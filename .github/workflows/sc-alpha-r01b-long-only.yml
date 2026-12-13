@@ -1,0 +1,162 @@
+name: SC-Alpha R01B long-only reversal attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r01b-long-only.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r01-reversal
+          run-id: 49146462741
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify frozen input
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          test -s prior/diagnostic_panel.parquet
+          test -s prior/monthly.csv
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Long-only economic attribution
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          regions=['00_05','05_10','10_20','20_30','30_50','50_100']
+          emit('manifest',{'stage':'R01B_LONG_ONLY_ATTRIBUTION_DEVELOPMENT','cutoff':'2026-09-24','source_run':49146462741,'source_artifact':16689553315,
+          'scope':'all six original regions, identical feature-valid R01 labels, no reselection of signal, quintiles or horizons; 20-session primary; 60 secondary',
+          'primary':'equal monthly means of original LOSER quintile combined-limit-stress net proxy minus its full same-region complete-feature pool net proxy; both sides pay the same illustrative cost 75.2bp per assumed entry, no actual shorting; six-region Bonferroni family descriptive intervals',
+          'absolute':'LOSER net quote proxy versus idle cash at zero return; fixed original cohort denominators; report separate zero, exit-loss, combined limit stress and 100bp sensitivity. No account compounding or actual fee/fill claims.',
+          'decomposition':'LOSER-WINNER = (LOSER-full)+(full-WINNER), same date and metric; also compare MIDDLE 60%. Quantify whether observed reversal is long-leg excess or winner underperformance; not causal.',
+          'matching':'LOSER vs MIDDLE, exact current 1pp size bins (SIZE), joint size bins and ADV/volatility rank terciles (JOINT). At least 3 losers and 5 middle controls per cell, treated count weighting within month, equal months; matched>=70% of original losers and >=60 identifiable months. No matching on future outcomes.',
+          'inference':'12 calendar month contiguous block bootstrap 10000 draws seed 20261214; 95% descriptive intervals; primary six-region family adjustment; LOO year; no optimization or independent validation.',
+          'gate':'RESEARCH_ONLY; original short horizons excluded because different return source. Incomplete terminal registry and execution/corporate-action certification. No sealed data and no account backtest.'})
+          p=pd.read_parquet('prior/diagnostic_panel.parquet')
+          d=p[p.horizon.isin([20,60])].copy()
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==2*275973 and d.formation_date.nunique()==114
+          assert d.source.eq('SC01_QUOTE').all()
+          assert not d.duplicated(['canonical','formation_date','horizon']).any()
+          assert d.region.isin(regions).all() and d['tail'].isin(['LOSER','MIDDLE','WINNER']).all()
+          assert np.isfinite(d[['zero','stress','limit_stress','down10','adv_rank','vol_rank']]).all().all()
+          assert d.formation_date.max()<pd.Timestamp('2026-09-24')
+          # Independent exact replay of original raw quintile contrast.
+          old=pd.read_csv('prior/monthly.csv')
+          old.month=pd.to_datetime(old.month)
+          old=old[old.horizon.isin([20,60])&old.metric.eq('zero')]
+          assert len(old)==114*6*2
+          r=d[d['tail'].isin(['LOSER','WINNER'])].groupby(['formation_date','region','horizon','tail']).zero.mean().unstack()
+          r['raw_diff_replay']=r.LOSER-r.WINNER
+          r=r.reset_index().rename(columns={'formation_date':'month'})
+          ck=r.merge(old[['month','region','horizon','raw_diff']],on=['month','region','horizon'],validate='one_to_one')
+          assert len(ck)==len(old)
+          np.testing.assert_allclose(ck.raw_diff_replay,ck.raw_diff,atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'positions':len(d),'months':114,'contrasts':len(ck),'max_error':float(np.max(np.abs(ck.raw_diff_replay-ck.raw_diff)))})
+          d['entry_assumed']=d.entry_known&~d.entry_at_upper_limit
+          d['net_zero']=d.zero-.00752*d.entry_known.astype(float)
+          d['net_stress']=d.stress-.00752*d.entry_known.astype(float)
+          d['net_limit']=d.limit_stress-.00752*d.entry_assumed.astype(float)
+          d['net_limit_100']=d.limit_stress-.01*d.entry_assumed.astype(float)
+          d['net_limit_down10']=d.net_limit.le(-.10).astype(float)
+          d['adv_bin']=np.minimum(2,np.floor(d.adv_rank*3)).astype(int)
+          d['vol_bin']=np.minimum(2,np.floor(d.vol_rank*3)).astype(int)
+          ys=['zero','stress','limit_stress','net_zero','net_stress','net_limit','net_limit_100','down10','net_limit_down10']
+          rows=[];flags=[];matches=[];support=[]
+          for (date,region,horizon),x in d.groupby(['formation_date','region','horizon'],sort=True):
+              lo=x[x['tail'].eq('LOSER')];mi=x[x['tail'].eq('MIDDLE')];wi=x[x['tail'].eq('WINNER')]
+              assert min(len(lo),len(wi))>=5 and len(mi)>0
+              for y in ys:
+                  L,M,W,B=[float(g[y].mean()) for g in [lo,mi,wi,x]]
+                  assert abs((L-W)-(L-B+B-W))<1e-12
+                  rows.append({'month':date,'region':region,'horizon':int(horizon),'metric':y,'n':len(x),'n_loser':len(lo),
+                  'loser':L,'middle':M,'winner':W,'pool':B,'long_excess':L-B,'winner_underperformance':B-W,
+                  'long_vs_middle':L-M,'loser_winner':L-W})
+              for name,g in [('LOSER',lo),('MIDDLE',mi),('WINNER',wi),('POOL',x)]:
+                  flags.append({'month':date,'region':region,'horizon':int(horizon),'group':name,'n':len(g),
+                  'entry_unknown':int((~g.entry_known).sum()),'entry_upper':int(g.entry_at_upper_limit.sum()),
+                  'exit_unknown':int((g.entry_known&~g.exit_known).sum()),'exit_lower':int(g.exit_at_lower_limit.sum())})
+              for spec,keys in [('SIZE',['size_bin']),('JOINT',['size_bin','adv_bin','vol_bin'])]:
+                  a=lo.groupby(keys).agg(n_l=('canonical','size'),**{y:(y,'mean') for y in ys}).reset_index()
+                  b=mi.groupby(keys).agg(n_m=('canonical','size'),**{y:(y,'mean') for y in ys}).reset_index()
+                  j=a.merge(b,on=keys,suffixes=('_l','_m'),validate='one_to_one')
+                  j=j[j.n_l.ge(3)&j.n_m.ge(5)]
+                  n=int(j.n_l.sum())
+                  support.append({'month':date,'region':region,'horizon':int(horizon),'spec':spec,'eligible':len(lo),'matched':n})
+                  if n:
+                      for y in ys:
+                          v=float(np.average(j[y+'_l']-j[y+'_m'],weights=j.n_l))
+                          matches.append({'month':date,'region':region,'horizon':int(horizon),'spec':spec,'metric':y,'matched':n,'difference':v})
+          m=pd.DataFrame(rows);f=pd.DataFrame(flags);ma=pd.DataFrame(matches);su=pd.DataFrame(support)
+          assert len(m)==114*6*2*len(ys)
+          report('monthly',m,5);report('execution_flags',f,5);report('matched_monthly',ma,5);report('match_support_monthly',su,5)
+          cols=['loser','middle','winner','pool','long_excess','winner_underperformance','long_vs_middle','loser_winner']
+          report('LONG_ONLY',m.groupby(['region','horizon','metric'])[cols].mean().reset_index().query("horizon==20"),60)
+          report('EXECUTION_SUMMARY',f.groupby(['region','horizon','group'])[['n','entry_unknown','entry_upper','exit_unknown','exit_lower']].sum().reset_index().query("horizon==20"),30)
+          report('YEAR_SUMMARY',m.assign(year=m.month.dt.year).groupby(['region','horizon','metric','year'])[cols].mean().reset_index(),5)
+          cov=su.groupby(['region','horizon','spec']).agg(eligible=('eligible','sum'),matched=('matched','sum'),months=('matched',lambda z:int(z.gt(0).sum()))).reset_index()
+          cov['coverage']=cov.matched/cov.eligible
+          cov['support_pass']=cov.months.ge(60)&cov.coverage.ge(.70)
+          report('MATCH_SUPPORT',cov,30)
+          months=pd.period_range(m.month.min(),m.month.max(),freq='M');N=len(months);L=12
+          assert N==114
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def interval(v):
+              n=int(np.isfinite(v).sum())
+              if n<60:return [n,float(np.nanmean(v)) if n else np.nan,np.nan,np.nan,np.nan,np.nan]
+              z=v[ix];cnt=np.isfinite(z).sum(axis=1)
+              b=np.divide(np.nansum(z,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              lo,hi,lo6,hi6=np.nanquantile(b,[.025,.975,.025/6,1-.025/6])
+              return [n,float(np.nanmean(v)),lo,hi,lo6,hi6]
+          stat=[];loo=[]
+          for (region,h,y),x in m.groupby(['region','horizon','metric']):
+              for col in ['loser','long_excess','winner_underperformance','long_vs_middle','loser_winner']:
+                  v=x.set_index(x.month.dt.to_period('M'))[col].reindex(months).to_numpy()
+                  stat.append([region,h,y,'UNMATCHED',col]+interval(v))
+                  if h==20 and y=='net_limit' and col in ['loser','long_excess']:
+                      for yr in sorted(x.month.dt.year.unique()):
+                          loo.append({'region':region,'stat':col,'excluded_year':int(yr),'mean':float(x.loc[x.month.dt.year.ne(yr),col].mean())})
+          for (region,h,spec,y),x in ma.groupby(['region','horizon','spec','metric']):
+              v=x.set_index(x.month.dt.to_period('M')).difference.reindex(months).to_numpy()
+              stat.append([region,h,y,spec,'difference']+interval(v))
+          q=pd.DataFrame(stat,columns=['region','horizon','metric','spec','stat','months','mean','lower95','upper95','lower_family95','upper_family95'])
+          report('bootstrap',q,5);report('leave_one_year_out',pd.DataFrame(loo),8)
+          prim=q[(q.horizon==20)&q.metric.eq('net_limit')&q.spec.eq('UNMATCHED')&q.stat.eq('long_excess')]
+          absolute=q[(q.horizon==20)&q.metric.eq('net_limit')&q.spec.eq('UNMATCHED')&q.stat.eq('loser')]
+          report('PRIMARY_LONG_EXCESS',prim)
+          report('ABSOLUTE_LONG_NET',absolute)
+          report('MATCHED_NET',q[(q.horizon==20)&q.metric.eq('net_limit')&q.spec.ne('UNMATCHED')].merge(cov,on=['region','horizon','spec'],suffixes=('','_support'),validate='one_to_one'))
+          emit('STATUS',{'status':'R01B_DEVELOPMENT_ATTRIBUTION_COMPLETE','primary_regions':len(prim),
+          'positive_family_interval_long_excess':int(prim.lower_family95.gt(0).sum()),
+          'positive_family_interval_absolute_net':int(absolute.lower_family95.gt(0).sum()),
+          'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Matched and unmatched long-only diagnostics; no trading recommendation or actual portfolio performance. Same development sample as R01, not independent validation.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r01b-long-only
+          path: out/
+          retention-days: 30
