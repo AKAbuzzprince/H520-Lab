@@ -20,7 +20,7 @@ jobs:
           path: cap
       - uses: actions/download-artifact@v4
         with:
-          name: data-core-v12
+          name: data-core-v12-clean-candidate
           run-id: 49128732303
           github-token: ${{ github.token }}
           path: clean
@@ -29,6 +29,9 @@ jobs:
           set -euo pipefail
           (cd cap && sha256sum -c SHA256SUMS.txt)
           (cd clean && sha256sum -c SHA256SUMS.txt)
+          test -s clean/clean_candidate_v12.parquet
+          test -s cap/cap_reconciled_candidate.parquet
+          test -s cap/delist_detail.csv
           mkdir -p input sc00d
           curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
           echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
