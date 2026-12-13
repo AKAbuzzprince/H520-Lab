@@ -1,0 +1,154 @@
+name: SC-Alpha R03 price response per turnover
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r03-price-elasticity.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r02-turnover-shock
+          run-id: 49147316744
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify frozen input
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          test -s prior/turnover_panel.parquet
+          test -s prior/monthly.csv
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Fixed cross-sectional price response diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          regions=['00_05','05_10','10_20','20_30','30_50','50_100']
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'R03_PRICE_RESPONSE_PER_TURNOVER_DEVELOPMENT','cutoff':'2026-09-24',
+          'source_run':49147316744,'source_artifact':16690133250,
+          'hypothesis':'Within size regions, small net price displacement per gross turnover may proxy lower price impact or offsetting order flow. It is not a direct market depth or accumulation measure; equal end prices may conceal large intraperiod movements.',
+          'population':'all turnover-valid R02 monthly formations, not restricted to losers. Original six size regions and price/volatility/turnover windows retained. No new data or reranking of size.',
+          'signal':'E=abs(r5)/(5*recent5), where r5 is 5-session log close change and recent5 is mean daily reported turnover over those same sessions. Ascending within-region-month E rank, deterministic canonical ticker tiebreak. Lowest quintile LOW, middle 60% MID, highest quintile HIGH. Valid zero net displacement retained. Source turnover denominator and vintage not independently certified; ranks assume comparable source units.',
+          'primary':'LOW minus full same-region pool mean 20-session combined limit stress net of 75.2bp per assumed entry, both groups same cost convention; six-region family Bonferroni descriptive intervals. Report LOW absolute net, gross, tail risk, missing exits.',
+          'mechanism_secondary':'Within month/region controlled return slope for low-E rank after 1pp size fixed effects and ADV, volatility, prior reversal and recent turnover percentile controls. Treat E as mechanical composite, not causal. Report HIGH/LOW and MID contrasts, and sign-stratified LOW versus same-sign pool using already fixed groups and prior return sign, not optimized thresholds.',
+          'support':'>=60 months, >=70% original eligible feature coverage, each extreme quintile >=5 and >=30 complete names per month; for sign comparisons >=5 LOW and >=20 same-sign pool names. No threshold search.',
+          'inference':'114 development calendar months, equal monthly means, 10000 contiguous 12-month moving blocks seed20261214; primary six-region family corrected intervals, secondary descriptive. No independent validation or sealed data.',
+          'gate':'RESEARCH_ONLY; BLOCKED_NOT_CERTIFIED; corporate actions, terminal registry, fills and turnover vintage not certified. No account backtest.'})
+          d=pd.read_parquet('prior/turnover_panel.parquet')
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==275320 and d.formation_date.nunique()==114
+          assert d.region.isin(regions).all() and d.source.eq('SC01_QUOTE').all() and d.horizon.eq(20).all()
+          assert not d.duplicated(['canonical','formation_date']).any()
+          assert d.formation_date.max()<cut
+          assert np.isfinite(d[['r5','recent5','prior20','turnover_ratio','net_limit','net_zero','zero','stress','rev_rank','adv_rank','vol_rank']]).all().all()
+          assert d.recent5.gt(0).all() and d.prior20.gt(0).all()
+          np.testing.assert_allclose(d.turnover_ratio,d.recent5/d.prior20,rtol=1e-10,atol=1e-12)
+          np.testing.assert_allclose(d.net_limit,d.limit_stress-.00752*(d.entry_known&~d.entry_at_upper_limit).astype(float),rtol=0,atol=1e-12)
+          old=pd.read_csv('prior/monthly.csv');old.month=pd.to_datetime(old.month)
+          old=old[old.metric.eq('net_limit')]
+          chk=[]
+          for (date,region),x in d.groupby(['formation_date','region'],sort=True):
+              lo=x[x['tail'].eq('LOSER')];mi=x[x['tail'].eq('MIDDLE')]
+              le=lo[lo.expand];ln=lo[~lo.expand];me=mi[mi.expand];mn=mi[~mi.expand]
+              if min(len(le),len(ln),len(me),len(mn))<5:continue
+              chk.append({'month':date,'region':region,'replay':le.net_limit.mean()-x.net_limit.mean()})
+          ck=pd.DataFrame(chk).merge(old[['month','region','long_excess']],on=['month','region'],validate='one_to_one')
+          assert len(ck)==len(old)==627
+          np.testing.assert_allclose(ck.replay,ck.long_excess,rtol=0,atol=1e-10)
+          emit('REPLAY_PASS',{'positions':len(d),'months':114,'R02_month_region_contrasts':len(ck),'max_error':float(np.max(np.abs(ck.replay-ck.long_excess)))})
+          d['E']=d.r5.abs()/(5*d.recent5)
+          assert np.isfinite(d.E).all() and d.E.ge(0).all()
+          d=d.sort_values(['formation_date','region','E','canonical'])
+          g=d.groupby(['formation_date','region'])
+          d['low_rank']=g.E.rank(method='average',ascending=False,pct=True)
+          d['turn_rank']=g.recent5.rank(method='average',pct=True)
+          n=g.canonical.transform('size');idx=g.cumcount()
+          d['response_group']=np.where(idx<n//5,'LOW',np.where(idx>=n-n//5,'HIGH','MID'))
+          d['sign']=np.where(d.r5<0,'NEG',np.where(d.r5>0,'POS','ZERO'))
+          d['net_down10']=d.net_limit.le(-.10).astype(float)
+          d['entry_missing']=(~d.entry_known).astype(float)
+          d['exit_missing']=(d.entry_known&~d.exit_known).astype(float)
+          d['entry_limit']=d.entry_at_upper_limit.astype(float)
+          d['exit_limit']=d.exit_at_lower_limit.astype(float)
+          d.to_parquet(O/'response_panel.parquet',index=False)
+          ys=['zero','net_zero','stress','net_limit','net_down10','entry_missing','exit_missing','entry_limit','exit_limit']
+          rows=[];signed=[]
+          for (date,region),x in d.groupby(['formation_date','region'],sort=True):
+              lo=x[x.response_group.eq('LOW')];mi=x[x.response_group.eq('MID')];hi=x[x.response_group.eq('HIGH')]
+              if len(x)<30 or min(len(lo),len(hi))<5:continue
+              for y in ys:
+                  L,M,H,P=[float(g[y].mean()) for g in [lo,mi,hi,x]]
+                  cols=['low_rank','adv_rank','vol_rank','rev_rank','turn_rank',y]
+                  v=x[cols]-x.groupby('size_bin')[cols].transform('mean')
+                  b,_,rank,_=np.linalg.lstsq(v[cols[:5]].to_numpy(float),v[y].to_numpy(float),rcond=None)
+                  rows.append({'month':date,'region':region,'metric':y,'n':len(x),'low_n':len(lo),'low':L,'mid':M,'high':H,'pool':P,
+                  'long_excess':L-P,'low_high':L-H,'low_mid':L-M,'controlled_beta':float(b[0]) if rank==5 else np.nan})
+                  for sign in ['NEG','POS']:
+                      p=x[x.sign.eq(sign)];q=p[p.response_group.eq('LOW')]
+                      if len(p)>=20 and len(q)>=5:
+                          signed.append({'month':date,'region':region,'metric':y,'sign':sign,'pool_n':len(p),'low_n':len(q),'low':q[y].mean(),'pool':p[y].mean(),'excess':q[y].mean()-p[y].mean()})
+          m=pd.DataFrame(rows);s=pd.DataFrame(signed)
+          report('monthly',m,5);report('signed_monthly',s,5)
+          cols=['low','mid','high','pool','long_excess','low_high','low_mid','controlled_beta']
+          report('SUMMARY',m.groupby(['region','metric'])[cols].mean().reset_index(),60)
+          report('SIGN_SUMMARY',s.groupby(['region','metric','sign']).agg(months=('month','size'),low=('low','mean'),pool=('pool','mean'),excess=('excess','mean')).reset_index().query("metric=='net_limit'"))
+          report('YEAR_SUMMARY',m.assign(year=m.month.dt.year).groupby(['region','metric','year'])[cols].mean().reset_index(),6)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M');N=len(months);L=12;assert N==114
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def interval(v):
+              n=int(np.isfinite(v).sum())
+              if n<60:return [n,float(np.nanmean(v)) if n else np.nan,np.nan,np.nan,np.nan,np.nan]
+              z=v[ix];cnt=np.isfinite(z).sum(axis=1)
+              a=np.divide(np.nansum(z,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              return [n,float(np.nanmean(v)),*np.nanquantile(a,[.025,.975,.025/6,1-.025/6])]
+          stats=[];loo=[]
+          for (region,y),x in m.groupby(['region','metric']):
+              for stat in ['low','long_excess','low_high','low_mid','controlled_beta']:
+                  v=x.set_index(x.month.dt.to_period('M'))[stat].reindex(months).to_numpy(float)
+                  stats.append([region,y,stat]+interval(v))
+                  if y=='net_limit' and stat=='long_excess':
+                      for yr in sorted(x.month.dt.year.unique()):
+                          loo.append({'region':region,'excluded_year':int(yr),'mean':x.loc[x.month.dt.year.ne(yr),stat].mean()})
+          a=pd.DataFrame(stats,columns=['region','metric','stat','months','mean','lower95','upper95','lower_family95','upper_family95'])
+          report('bootstrap',a,5);report('leave_one_year_out',pd.DataFrame(loo),5)
+          base=pd.Series({'00_05':13698,'05_10':13775,'10_20':27538,'20_30':27603,'30_50':55181,'50_100':138178})
+          coverage=(d.groupby('region').size()/base).rename('coverage').rename_axis('region').reset_index()
+          primary=a[a.metric.eq('net_limit')&a.stat.eq('long_excess')].merge(coverage,on='region',how='right',validate='one_to_one')
+          primary['support_pass']=primary.months.ge(60)&primary.coverage.ge(.70)
+          report('PRIMARY_FAMILY',primary)
+          report('ABSOLUTE_NET',a[a.metric.eq('net_limit')&a.stat.eq('low')])
+          report('CONTROLLED',a[a.metric.eq('net_limit')&a.stat.eq('controlled_beta')])
+          report('TAIL_RISK',a[a.metric.eq('net_down10')&a.stat.eq('long_excess')])
+          emit('STATUS',{'status':'R03_DEVELOPMENT_SCREEN_COMPLETE','primary_regions':len(primary),
+          'support_pass_regions':int(primary.support_pass.sum()),'positive_family_interval_regions':int((primary.support_pass&primary.lower_family95.gt(0)).sum()),
+          'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Price displacement per gross turnover is not direct order-book elasticity, no independent validation, no fills.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r03-price-elasticity
+          path: out/
+          retention-days: 30
