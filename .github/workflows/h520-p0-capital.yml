@@ -1,0 +1,253 @@
+name: H520 P0 capital and path decomposition
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-p0-capital.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/checkout@v4
+        with:
+          ref: ac290fc665a4876e37cbe3d486a2ed87a8253a1d
+          path: base_source
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base_input
+      - name: Restore verified development snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+      - name: Exact engine parity then full history
+        run: |
+          mkdir -p p0_capital
+          cat > p0_capital/replay.py <<'PY'
+          import ast,textwrap,hashlib,json,math,gc
+          from pathlib import Path
+          from collections import Counter,defaultdict
+          import numpy as np,pandas as pd,duckdb
+          out=Path('p0_capital')
+          def emit(tag,z):
+              s=json.dumps(z,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))
+              print(tag,s,flush=True)
+              with (out/'results.jsonl').open('a') as f:f.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n')
+          def extract(path,marker,names):
+              raw=Path(path).read_text()
+              start=raw.index(marker)+len(marker);end=raw.index('\n          PY',start)
+              source=textwrap.dedent(raw[start:end]);tree=ast.parse(source)
+              defs=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+              assert len(defs)==len(names) and set(n.name for n in defs)==set(names)
+              exec(compile(ast.Module(body=defs,type_ignores=[]),path,'exec'),globals())
+              return {n.name:hashlib.sha256(ast.get_source_segment(source,n).encode()).hexdigest() for n in defs}
+          hashes=extract('.github/workflows/h520-rd36-paired-path.yml',"          python -u - <<'PY'\n",['rolling','lag','fee','quantity','ma_exit','cooldown','select','sort_key','conditional_pool','f60','run'])
+          hashes.update(extract('base_source/.github/workflows/h520-base01.yml',"          cat > base01/experiment.py <<'PY'\n",['npath']))
+          emit('RED01_PROTOCOL',{'scope':'development only 2017-01-01..2026-09-24; parity first 2025..2026-09-24; no restricted dates, prospective data or holdout','arms':['F60','BASE_SHALLOW'],'engine':'pinned RD36 exact functions; minimal mainboard input adapter, no strategy change; prior close reserve, next open, STOP8, signal+5, 100-share lots, min5, no same-open funding','primary':'single slot fixed 20000 nominal subject to cash, 50bps floor each side; 2017..2024 continuous, all 2017..2026 continuous and yearly resets. 20bps and compound sensitivities only. Terminal marks and blocked positions retained. Cooldown resets at each account boundary per original run().','decision':'descriptive survival diagnostic, not independent significance or automatic kill threshold. Report negative net return, drawdown, years, exposure, top2 contribution. No filters or parameter search.','hashes':hashes})
+          c=duckdb.connect('ashare.duckdb',read_only=True,config={'threads':4})
+          c.execute("SET memory_limit='3GB'")
+          q=(4,0,'avg5_20',.8,3,100000)
+          initial=20000.;cost_floor=.005
+          delay_config=(0,'NONE',False);mix_config=None;confirmation=None
+          anchor_config=None;stress_haircut=0.;stress_scope='NONE';stress_delay=0
+          embargo_modes={};rotation_modes={};extra_exit_rules={};state_policies={}
+          risk_scale=1.;fixed_notional=False;budget_policy=None
+          quality_gate=None;rank_skip=0;frozen_medians=None;struct_rules={};struct_ref=None
+          conditional={'F60':('H',None,'HIGH_ATR')};audit_rules={'F60':f60}
+          def build(warm,start,end,label):
+              global dates,codes,S,I,A,paths,risk,open_gate,industry,gg,ordinary_group,rank_scores,volatility,idx,first,last
+              dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+              assert dates.is_unique and dates.is_monotonic_increasing
+              first=int(np.flatnonzero(dates>=pd.Timestamp(start))[0]);last=len(dates)-1
+              assert first>=60 and dates[last]<=pd.Timestamp('2026-09-24')
+              c.execute("DROP TABLE IF EXISTS scope")
+              c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,start])
+              master=c.execute("SELECT * FROM scope ORDER BY baostock_code,security_id").df()
+              allcodes=sorted(master.baostock_code.unique())
+              groups=master.groupby('baostock_code',sort=False)
+              paths={};risk={};open_gate={};codes=[];events=[];audit=Counter()
+              ix=c.execute("SELECT trade_date,close FROM index_daily WHERE baostock_code='sh.000852' AND trade_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df()
+              assert not ix.trade_date.duplicated().any()
+              idx=ix.set_index('trade_date').reindex(dates)
+              # Engine's lagged-exposure benchmark is diagnostic only; missing index
+              # values remain NaN; do not substitute or publish incomplete benchmark.
+              emit('RED01_INDEX',{'label':label,'calendar':len(dates),'finite_close':int(np.isfinite(idx.close.to_numpy(float)).sum())})
+              for off in range(0,len(allcodes),160):
+                  batch=allcodes[off:off+160]
+                  c.register('batch_codes',pd.DataFrame({'baostock_code':batch}))
+                  b=c.execute("""WITH sub AS (SELECT s.* FROM scope s JOIN batch_codes r USING(baostock_code)),
+                  selected AS (SELECT b.security_id,b.trade_date,b.open,b.close,b.preclose,b.high,b.low,b.volume,b.amount,b.turn,b.tradestatus,b.isST,s.baostock_code FROM bars b JOIN sub s USING(security_id)
+                    WHERE trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)),
+                  factors AS (SELECT f.* FROM adj_factors f JOIN sub s USING(security_id))
+                  SELECT b.*,coalesce(f.back_factor,1.0) AS factor,f.ex_date AS factor_date
+                  FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date ORDER BY b.baostock_code,b.trade_date""",[warm,end]).df()
+                  c.unregister('batch_codes')
+                  assert not b.duplicated(['baostock_code','trade_date']).any() and not (b.factor_date>b.trade_date).any()
+                  audit['rows']+=len(b);audit['codes_with_rows']+=b.baostock_code.nunique()
+                  for code,raw in b.groupby('baostock_code',sort=False):
+                      g=raw.set_index('trade_date').reindex(dates)
+                      op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                      ao=op*fac;ac=cl*fac
+                      tradable=(status==1)&np.isfinite(op)&np.isfinite(cl)&np.isfinite(pre)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+                      normal=tradable&(st==0)
+                      prev=lag(ac,1)
+                      bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&tradable&(lag(status,1)==1)
+                      for x in (ac,ao,vol,amt,turn):x[~tradable]=np.nan
+                      ma5,ma20=rolling(ac,5),rolling(ac,20)
+                      v5=rolling(vol,5);vr=vol/lag(v5,1);vr520=v5/rolling(vol,20)
+                      t=rolling(turn,20);a=rolling(amt,20)/1e8
+                      g5=100*(ac/lag(ac,5)-1);g20=100*(ac/lag(ac,20)-1)
+                      base=normal&(rolling(tradable.astype(float),21)==1)&(rolling(bridge.astype(float),21)==0)&(ma5<ma20)&(g5>0)&(ac>ma5)
+                      base&=(np.arange(len(dates))>=first)&(np.arange(len(dates))<last)
+                      mask=base&np.isfinite(np.column_stack([t,a,vr,vr520,g5,g20])).all(axis=1)&(t>=4)&(a>=0)&(vr520>=.8)&(g5<3)&(g20<100000)
+                      hits=np.flatnonzero(mask)
+                      if not len(hits):continue
+                      si=len(codes);codes.append(code)
+                      upper=np.floor(pre*1.10*100+.50000001)/100;lower=np.floor(pre*.90*100+.50000001)/100
+                      tr=np.maximum(hi*fac-lo*fac,np.maximum(np.abs(hi*fac-lag(ac,1)),np.abs(lo*fac-lag(ac,1))))
+                      atr14=rolling(np.where(tradable,tr,np.nan),14)
+                      rr0=np.log(ac/lag(ac,1))
+                      valid=tradable&(lag(tradable.astype(float),1)==1)&~bridge&np.isfinite(rr0)&np.isfinite(turn)&(turn>0)
+                      h60=lag(pd.Series(np.where(valid,hi*fac,np.nan)).rolling(60,min_periods=60).max().to_numpy(),1)
+                      room=h60/ac-1
+                      clean=normal&~bridge&np.isfinite(ac/lag(ac,1)-1)&np.isfinite(turn)&(turn>0)
+                      endmask=np.zeros(len(dates),bool);mm=groups.get_group(code)
+                      for row in mm.itertuples(index=False):
+                          if pd.notna(row.delist_date):endmask|=dates>pd.Timestamp(row.delist_date)
+                      reused=len(mm)>1
+                      if reused:endmask[:]=False
+                      slimit=np.where((st==1)&(dates<pd.Timestamp('2026-07-06')),.05,.10)
+                      slow=np.minimum(np.floor(pre*(1-slimit)*100+.50000001)/100,pre-.01)
+                      sell=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0)&np.isfinite(pre)&(pre>0)&np.isin(st,[0,1])
+                      mark=np.where(np.isfinite(cl)&(cl>0)&np.isfinite(fac)&(fac>0),cl*fac,np.nan)
+                      known=(status==1)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)&np.isin(st,[0,1])
+                      paths[si]=(ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac)
+                      risk[si]=(sell,slow,st,status,mark,endmask,reused,g.security_id.to_numpy(copy=True))
+                      open_gate[si]=(known&(st==0)&(op<upper-1e-8),known&(op>slow+1e-8),op*fac)
+                      for k in hits:
+                          d=npath(ac,turn,int(k))['N_drawdown'] if k>=60 and clean[k-60:k+1].all() else np.nan
+                          events.append((si,int(k),t[k],a[k],vr[k],vr520[k],g5[k],g20[k],cl[k],atr14[k]/fac[k],room[k],d))
+                  del b
+                  if off%800==0:emit('RED01_BATCH',{'label':label,'scanned':min(off+160,len(allcodes)),'rows':audit['rows'],'raw_events':len(events)})
+              z=np.asarray(events,float);assert len(z)>0
+              S=z[:,0].astype(int);I=z[:,1].astype(int)
+              A=np.full((len(z),49),np.nan)
+              A[:,2:8]=z[:,2:8];A[:,14]=z[:,8];A[:,34]=z[:,9];A[:,43]=z[:,10]
+              volatility=A[:,34]/A[:,14]
+              rank_scores={'HIGH_ATR':volatility,'BASE_SHALLOW':-z[:,11]}
+              industry=np.full(len(z),None,object);gg=np.ones(len(z),bool);ordinary_group=np.zeros(len(z),bool)
+              assert np.isfinite(volatility).all()
+              assert len(set(zip(S,I)))==len(S)
+              cooled=select(q,False,gg)
+              byday=defaultdict(list)
+              for e in cooled:byday[int(I[e])].append(int(e))
+              f_count=sum(len(conditional_pool(ids,'F60')) for ids in byday.values())
+              emit('RED01_COVERAGE',{'label':label,'start':start,'end':end,'listed_codes':len(allcodes),**dict(audit),'candidate_codes':len(codes),'raw':len(z),'cooled':len(cooled),'cooled_dates':len(byday),'F60_candidates':f_count,'F60_dates':sum(bool(conditional_pool(ids,'F60')) for ids in byday.values()),'clean61':int(np.isfinite(z[:,11]).sum())})
+              # Recent parity includes every clean BASE01 reference event, not just winning trades.
+              if label=='PARITY':
+                  pp=list(Path('base_input').rglob('events.csv.gz'));assert len(pp)==1
+                  ref=pd.read_csv(pp[0],float_precision='round_trip')
+                  ref=ref[(ref.date>=start)&(ref.date<end)]
+                  pred=pd.DataFrame({'code':[codes[i] for i in S],'date':[str(dates[k].date()) for k in I],'N_drawdown':z[:,11],'turn20':A[:,2],'atr':volatility})
+                  pred=pred[np.isfinite(pred.N_drawdown)]
+                  j=pred.merge(ref[['code','date','N_drawdown','turn20','atr']],on=['code','date'],how='outer',indicator=True,validate='one_to_one')
+                  assert len(z)==4020 and len(cooled)==2651 and len(pred)==3903
+                  assert len(j)==3903 and (j._merge=='both').all()
+                  for field in ['N_drawdown','turn20','atr']:assert np.allclose(j[field+'_x'],j[field+'_y'],rtol=0,atol=1e-10),field
+                  emit('RED01_FEATURE_PARITY',{'matched':len(j),'full_raw':len(z),'cooled':len(cooled)})
+          def replay(rank,beg,end,bps,mode,label):
+              global cost_floor,budget_policy
+              cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  v=run('RED01',q,'RED01',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:budget_policy=None
+              summary={k:v[k] for k in ['return','mdd','cagr252','buys','sells','trade_win','avg_exposure','fees','open_positions','stress_return','blocked_only_stress_return','without_top_two_pnl_return','counters','ledger_hash','annual','terminal','period']}
+              summary.update(arm=rank,mode=mode,bps=bps,label=label)
+              emit('RED01_ACCOUNT',summary)
+              p=out/f'{label}_{rank}_{mode}_{bps}.json'
+              p.write_text(json.dumps({'summary':summary,'nav':v['nav'],'ledger':v['ledger'],'trades':v['trades'],'daily_exposures':v['daily_exposures']},default=str,allow_nan=False))
+              return v
+          # P0 capital intervention only. Exact original engine retained for A/C/D.
+          # B injects cash at the first 2025 open BEFORE any executions, leaving
+          # prior close orders, positions, cooldown, costs and ranking intact.
+          raw=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          a=raw.index(marker)+len(marker);b=raw.index('\n          PY',a)
+          src=textwrap.dedent(raw[a:b]);tree=ast.parse(src)
+          orig=ast.get_source_segment(src,next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='run'))
+          before='    for k in range(start,end+1):\n'
+          after=before+'        if k==recap_day:cash+=recap_amount\n'
+          assertion="assert abs(sum(contrib.values())-(eq[-1]-initial))<1e-5"
+          assert orig.count(before)==1 and orig.count(assertion)==1
+          patch=orig.replace(before,after).replace(assertion,"assert abs(sum(contrib.values())-(eq[-1]-initial-recap_amount))<1e-5")
+          exec(compile(patch.replace('def run(','def run_recap(',1),'<capital-only intervention>','exec'),globals())
+          emit('P0_PROTOCOL',{'source':'RED01 pinned adapter and RD36 original engine','intervention_hash':hashlib.sha256(patch.encode()).hexdigest(),'scope':'2017..2026-09-24 reused development only; no holdout or prospective','split':'first 2025 exchange session; A continuous; B deposit to 20000 equity before open, preserve old pending orders and holdings; C synthetic cash reset equal to preceding marked equity, reset cooldown and positions (not an executable liquidation); D reset to 20000 cash and reset states','monthly':'all first trading sessions of calendar months 2017..2026, exactly 120 exchange sessions inclusive, reset to 20000; incomplete windows reported only, no imputation. Group early vs recent by start date; windows overlap, not independent.','limits':'B adds cash after prior close orders; no resizing existing orders; C mark-to-cash is hypothetical, no claim of actual sale; factorial contrasts descriptive and state components jointly reset; no causal claim or new strategy rules'})
+          build('2016-09-01','2017-01-01','2026-09-24','FULL')
+          split=int(np.flatnonzero(dates>=pd.Timestamp('2025-01-01'))[0])
+          orig_initial=20000.;cost_floor=.005
+          budget_policy=lambda k,eq,cap:20000.
+          known={'F60':'feb9ba3f6fcf3237941decbb90ec874b5b21386121e8034995489544abb00c3f','BASE_SHALLOW':'2b6a08f8af5c9c64d822a5e24d878ab2bb265c8898aa4fef2a58b895ac67f226'}
+          recent_known={'F60':1.5232678550344922,'BASE_SHALLOW':1.68580248293466}
+          def sim(rank,beg,end,capital,engine=run):
+              global initial
+              initial=float(capital)
+              try:return engine('P0',q,'P0',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=orig_initial
+          def stats(v,begin,base,offset):
+              nav=np.asarray(v['nav'][offset:],float).copy();nav[0]=base
+              ledger=[x for x in v['ledger'] if x[0]>=begin]
+              buys=[x for x in ledger if x[2]=='BUY'];sells=[x for x in ledger if x[2]=='SELL']
+              turnover=sum(x[6] for x in buys+sells);fees=sum(x[7] for x in buys+sells)
+              closed=[t for t in v['trades'] if t['entry']>=begin]
+              return {'initial_equity':float(base),'end_equity':float(nav[-1]),'return':float(nav[-1]/base-1),'mdd':float((nav/np.maximum.accumulate(nav)-1).min()),'new_buys':len(buys),'sells':len(sells),'closed_new_trades':len(closed),'fees':float(fees),'weighted_fee_bps':10000*fees/turnover if turnover else None,'mean_buy_value':float(np.mean([x[6] for x in buys])) if buys else None,'buy_keys':[[str(dates[x[0]].date()),x[3]] for x in buys],'closed_keys':[[str(dates[t['entry']].date()),t['code']] for t in closed]}
+          for rank in ['F60','BASE_SHALLOW']:
+              A0=sim(rank,first,last,20000)
+              assert A0['ledger_hash']==known[rank],(rank,A0['ledger_hash'])
+              prior=float(A0['nav'][split-first])
+              recap_day=split;recap_amount=20000.-prior
+              assert recap_amount>=0
+              B0=sim(rank,first,last,20000,run_recap)
+              assert A0['nav'][:split-first+1]==B0['nav'][:split-first+1]
+              assert [x for x in A0['ledger'] if x[0]<split]==[x for x in B0['ledger'] if x[0]<split]
+              C0=sim(rank,split,last,prior);D0=sim(rank,split,last,20000)
+              result={'A':stats(A0,split,prior,split-first),'B':stats(B0,split,20000,split-first),'C':stats(C0,split,prior,0),'D':stats(D0,split,20000,0)}
+              overlap=len(set(map(tuple,result['A']['closed_keys']))&set(map(tuple,result['D']['closed_keys'])))
+              emit('P0_FACTORIAL',{'arm':rank,'split_date':str(dates[split].date()),'cash_injection':recap_amount,'original_ledger_hash':A0['ledger_hash'],'recent_reference_return':recent_known[rank],'D_reference_delta':result['D']['return']-recent_known[rank],'A_D_closed_overlap':overlap,'arms':{k:{z:v for z,v in x.items() if not z.endswith('_keys')} for k,x in result.items()},'capital_effect_continuous':result['B']['return']-result['A']['return'],'capital_effect_reset':result['D']['return']-result['C']['return'],'reset_effect_low_capital':result['C']['return']-result['A']['return'],'reset_effect_restored_capital':result['D']['return']-result['B']['return']})
+              (out/f'factorial_{rank}.json').write_text(json.dumps(result,allow_nan=False))
+          rows=[]
+          for month in pd.period_range('2017-01','2026-09',freq='M'):
+              ks=np.flatnonzero(dates.to_period('M')==month)
+              if not len(ks):continue
+              beg=int(ks[0]);end=beg+119
+              for rank in ['F60','BASE_SHALLOW']:
+                  row={'arm':rank,'month':str(month),'start':str(dates[beg].date()),'mature':end<=last}
+                  if end<=last:
+                      v=sim(rank,beg,end,20000)
+                      row.update(end=str(dates[end].date()),ret=v['return'],mdd=v['mdd'],buys=v['buys'],sells=v['sells'],fees=v['fees'],lot_or_cash=v['counters'].get('lot_or_cash',0))
+                  rows.append(row)
+          R=pd.DataFrame(rows);R.to_csv(out/'monthly_120.csv',index=False)
+          for rank in ['F60','BASE_SHALLOW']:
+              x=R[R.arm==rank]
+              for label,g in [('EARLY',x[x.month<'2025-01']),('RECENT',x[x.month>='2025-01']),('ALL',x)]:
+                  z=g[g.mature];v=z.ret.to_numpy(float)
+                  emit('P0_MONTHLY',{'arm':rank,'period':label,'starts':len(g),'mature':len(z),'incomplete':len(g)-len(z),'median':float(np.median(v)) if len(v) else None,'mean':float(v.mean()) if len(v) else None,'positive_fraction':float((v>0).mean()) if len(v) else None,'quantiles':np.quantile(v,[0,.1,.25,.5,.75,.9,1]).tolist() if len(v) else None,'worst_mdd':float(z.mdd.min()) if len(v) else None})
+          emit('P0_COMPLETE',{'factorial_accounts':8,'monthly_paths':int(R.mature.sum()),'incomplete_paths':int((~R.mature).sum()),'exact_continuous_ledger_parity':2,'strategy_modified':False,'independent_validation':False})
+          PY
+          python -u p0_capital/replay.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-p0-capital
+          path: p0_capital/
