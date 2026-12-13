@@ -1,0 +1,160 @@
+name: SC20K SC-05D concentration defense transfer
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc05d-defense-concentration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc05b-exit-delay
+          run-id: 49143594526
+          github-token: ${{ github.token }}
+          path: exits
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc03b-profit-persistence
+          run-id: 49141599094
+          github-token: ${{ github.token }}
+          path: quality
+      - name: Verify frozen artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in exits quality; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s exits/exit_positions.parquet
+          test -s quality/persistence_labels.parquet
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Fixed profitability defense transfer
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import itertools,math,json
+          import numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC05D_EXPLORATORY_DEFENSE_TRANSFER','cutoff':'2026-09-24',
+          'source_runs':[49143594526,49141599094],'source_artifacts':[16688860887,16688175180],
+          'pool':'original smallest20 G names, identical 113 mature formation months, prior ranks fixed',
+          'control':'first four original ranks; treatment first four original ranks with state PP from SC03B; PP means two consecutive annual positive profit_dedt disclosed strictly before formation; no new financial rules',
+          'vacancies':'retain empty nominal slots as cash; no selection by subsequent entry or exit; unknown financial signs excluded in treatment, kept in original control',
+          'primary':'paired monthly difference in cost-adjusted 60-session delayed exit-loss quote proxy, treatment minus control, maximum ten-session delay and 75.2bp per assumed entry slot; tail frequency secondary',
+          'decomposition':'uniform four-slot benchmark using all 20; uniform subset of PP with min(4,n_PP) and cash vacancies. Exact finite expectation via mean times filled/4. Enumerate all PP subsets for loss frequency only; no best subsets selected. Arithmetic composition and ranking decomposition, not causal.',
+          'secondary':'gross zero, delay zero, delay loss, cost stress; loss<=-10%, unresolved slots, cash vacancies, affordability signal-close flags, full-four-slot common support; two-stock results not tested',
+          'inference':'paired 12-calendar-month moving block bootstrap 10000 seed 20261214; 95% descriptive intervals; leave-one-year-out; development follow-up, not an independent validation or strategy',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; PIT vintage authenticity and execution/settlement gate remain blocked; no account backtest; no further profit-sign tuning'})
+          a=pd.read_parquet('exits/exit_positions.parquet')
+          a.formation_date=pd.to_datetime(a.formation_date)
+          assert len(a)==2260 and a.formation_date.nunique()==113
+          assert a.groupby('formation_date').size().eq(20).all()
+          assert not a.duplicated(['canonical','formation_date']).any()
+          assert pd.to_datetime(a.exit_date).max()<=pd.Timestamp('2026-09-24')
+          assert pd.to_datetime(a.first_exit_date).dropna().le(pd.Timestamp('2026-09-24')).all()
+          f=pd.read_parquet('quality/persistence_labels.parquet',columns=['canonical','formation_date','state','published','prior_published','ret_proxy'])
+          f.formation_date=pd.to_datetime(f.formation_date)
+          assert len(f)==278915 and not f.duplicated(['canonical','formation_date']).any()
+          d=a.merge(f,on=['canonical','formation_date'],how='left',validate='one_to_one',suffixes=('','_financial'),indicator=True)
+          assert d._merge.eq('both').all()
+          np.testing.assert_allclose(d.ret_proxy,d.ret_proxy_financial,rtol=0,atol=1e-10,equal_nan=True)
+          assert not (pd.to_datetime(d.published)>=d.formation_date).any()
+          assert not (pd.to_datetime(d.prior_published)>=d.formation_date).any()
+          assert d.state.notna().all()
+          d['gross_zero']=d.ret_proxy.fillna(0.)
+          d['delay_cost_10']=d.delay_loss_10-.00752*d.entry_assumed.astype(float)
+          ys=['gross_zero','delay_zero_10','delay_loss_10','delay_cost_10']
+          assert np.isfinite(d[ys]).all().all()
+          old=pd.read_csv('exits/monthly.csv')
+          old.month=pd.to_datetime(old.month)
+          old=old[(old.K==4)&(old.max_delay==10)]
+          assert len(old)==113
+          rows=[];selected=[];capacity=[]
+          full_idx=np.array(list(itertools.combinations(range(20),4)))
+          assert len(full_idx)==4845
+          for month,x in d.groupby('formation_date',sort=True):
+              x=x.sort_values('rank')
+              assert x['rank'].tolist()==list(range(1,21))
+              pp=x[x.state.eq('PP')];n=len(pp);k=min(n,4)
+              b=x.head(4);t=pp.head(4)
+              z=old[old.month.eq(month)].iloc[0]
+              for y,v in [('gross_zero','original_zero'),('delay_zero_10','delay_zero'),('delay_loss_10','delay_loss')]:
+                  assert abs(b[y].mean()-z[v])<1e-10
+              for name,g in [('RAW4',b),('PP4',t)]:
+                  q=g[['canonical','formation_date','rank','state','raw_close','entry_assumed','unresolved_10']+ys].copy()
+                  q['spec']=name;selected.append(q)
+              capacity.append({'month':month,'PP_pool':n,'PP_filled':k,'vacant':4-k,'unknown_finance':int(x.state.str.startswith('UNKNOWN').sum()),
+              'raw4_unaffordable':int((100*b.raw_close+5>5000).sum()),'pp4_unaffordable':int((100*t.raw_close+5>5000).sum()),
+              'raw4_unresolved':int(b.unresolved_10.sum()),'pp4_unresolved':int(t.unresolved_10.sum()),
+              'raw4_assumed_entry':int(b.entry_assumed.sum()),'pp4_assumed_entry':int(t.entry_assumed.sum())})
+              for y in ys:
+                  base=b[y].sum()/4;treat=t[y].sum()/4
+                  u=x[y].to_numpy(float)[full_idx].mean(axis=1)
+                  if k:
+                      ix=np.array(list(itertools.combinations(range(n),k)),dtype=int)
+                      v=pp[y].to_numpy(float)[ix].sum(axis=1)/4
+                  else:v=np.array([0.])
+                  assert abs(u.mean()-x[y].mean())<1e-12
+                  assert abs(v.mean()-pp[y].sum()*k/(max(n,1)*4))<1e-12
+                  composition=v.mean()-u.mean()
+                  ranking=(treat-v.mean())-(base-u.mean())
+                  assert abs((treat-base)-(composition+ranking))<1e-12
+                  rows.append({'month':month,'metric':y,'PP_count':n,'PP_filled':k,'RAW4':base,'PP4':treat,
+                  'uniform20':u.mean(),'uniformPP':v.mean(),'difference':treat-base,'composition':composition,'rank_change':ranking,
+                  'RAW4_negative':float(base<0),'PP4_negative':float(treat<0),'RAW4_down10':float(base<=-.10),'PP4_down10':float(treat<=-.10),
+                  'uniform20_down10':float((u<=-.10).mean()),'uniformPP_down10':float((v<=-.10).mean())})
+          m=pd.DataFrame(rows);c=pd.DataFrame(capacity)
+          report('CAPACITY',pd.DataFrame([{'months':len(c),'full4_months':int(c.PP_filled.eq(4).sum()),'min_PP_count':int(c.PP_pool.min()),
+          'vacant_slots':int(c.vacant.sum()),'unknown_finance':int(c.unknown_finance.sum()),'raw4_unaffordable':int(c.raw4_unaffordable.sum()),
+          'pp4_unaffordable':int(c.pp4_unaffordable.sum()),'raw4_unresolved':int(c.raw4_unresolved.sum()),'pp4_unresolved':int(c.pp4_unresolved.sum()),
+          'raw4_assumed_entry':int(c.raw4_assumed_entry.sum()),'pp4_assumed_entry':int(c.pp4_assumed_entry.sum())}]))
+          report('capacity_monthly',c,5);report('monthly',m,5)
+          pd.concat(selected,ignore_index=True).to_parquet(O/'selected.parquet',index=False)
+          cols=['RAW4','PP4','uniform20','uniformPP','difference','composition','rank_change','RAW4_negative','PP4_negative','RAW4_down10','PP4_down10','uniform20_down10','uniformPP_down10']
+          report('SUMMARY',m.groupby('metric')[cols].mean().reset_index())
+          report('FULL4_COMMON',m[m.PP_filled.eq(4)].groupby('metric')[cols].mean().reset_index())
+          report('YEAR_SUMMARY',m.assign(year=m.month.dt.year).groupby(['year','metric'])[cols].mean().reset_index())
+          months=pd.period_range(m.month.min(),m.month.max(),freq='M')
+          N=len(months);L=12
+          assert N==113
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for y,x in m.groupby('metric'):
+              x=x.sort_values('month').copy()
+              x['down10_diff']=x.PP4_down10-x.RAW4_down10
+              for k in ['difference','down10_diff','composition','rank_change']:
+                  v=x.set_index(x.month.dt.to_period('M'))[k].reindex(months).to_numpy()
+                  assert np.isfinite(v).all()
+                  lo,hi=np.quantile(v[ix].mean(axis=1),[.025,.975])
+                  stats.append({'metric':y,'stat':k,'mean':v.mean(),'lower95':lo,'upper95':hi})
+                  for yr in sorted(x.month.dt.year.unique()):
+                      loo.append({'metric':y,'stat':k,'excluded_year':int(yr),'mean':x.loc[x.month.dt.year.ne(yr),k].mean()})
+          b=pd.DataFrame(stats);report('BOOTSTRAP',b);report('leave_one_year_out',pd.DataFrame(loo),5)
+          p=b[(b.metric=='delay_cost_10')&(b.stat=='difference')].iloc[0]
+          emit('STATUS',{'status':'SC05D_DIAGNOSTIC_COMPLETE','primary':{'months':113,'mean':float(p['mean']),'interval':[float(p.lower95),float(p.upper95)]},
+          'account_backtests':0,'alpha_validated':False,'financial_vintage_certified':False,'formal_gate':'BLOCKED_NOT_CERTIFIED',
+          'cutoff':'2026-09-24','note':'Fixed defense transfer diagnostic only; no actual fill/settlement or account return. Stop simple profitability-sign tuning after this test.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc05d-defense-concentration
+          path: out/
+          retention-days: 30
