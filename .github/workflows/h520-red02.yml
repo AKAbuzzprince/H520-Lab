@@ -1,0 +1,86 @@
+name: H520 RED02 historical failure attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-red02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-red01
+          run-id: 49066269011
+          github-token: ${{ github.token }}
+          path: account_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-rsi02
+          run-id: 48606041134
+          github-token: ${{ github.token }}
+          path: market_input
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Attribute failure without reranking or changing the strategy
+        run: |
+          python -m pip install --disable-pip-version-check numpy==2.2.6 pandas==2.2.3
+          mkdir -p red02
+          cat > red02/audit.py <<'PY'
+          import json,hashlib
+          from pathlib import Path
+          import pandas as pd,numpy as np
+          out=Path('red02/results.jsonl')
+          def emit(tag,z):
+              s=json.dumps(z,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x))
+              print(tag,s,flush=True)
+              with out.open('a') as f:f.write(json.dumps({'tag':tag,'result':json.loads(s)})+'\n')
+          def file(root,name):
+              x=list(Path(root).rglob(name));assert len(x)==1,(root,name,len(x));return x[0]
+          M=pd.read_csv(file('market_input','market_daily.csv'),parse_dates=['date']).sort_values('date').set_index('date')
+          assert M.index.is_unique and M.index.max()<=pd.Timestamp('2026-09-24')
+          emit('RED02_PROTOCOL',{'scope':'artifact-only historical diagnostic; RED01 and RSI02; no new bars, holdout or scoring','design':'daily NAV and lagged close exposure decomposition; realized closed trade PnL by tail and exit reason, daily NAV PnL by prior-day market state; same existing market_ret,ret5,ret20 proxies; fixed 50bps account primary, 20bps sensitivity; no trading gate, no fit, no causal alpha claim','benchmark':'gross equal-weight normal mainboard log return proxy, lagged exposure times simple return; actual intraday exposure differs; residual not pure alpha','limitations':'reused selected historical sample; trade PnL totals differ from NAV changes because of terminal marks, variable capital and blocking; state associations descriptive, not conditional strategy counterfactual'})
+          for arm in ('F60','BASE_SHALLOW'):
+              for bps in (50,20):
+                  a=json.loads(file('account_input',f'2017_2026_{arm}_FIXED_{bps}.json').read_text())
+                  s=a['summary'];nav=np.asarray(a['nav'],float);ex=np.asarray(a['daily_exposures'],float)
+                  dates=M.loc[s['period'][0]:s['period'][1]].index
+                  assert len(nav)==len(dates)+1 and len(ex)==len(dates)
+                  assert abs(nav[-1]/nav[0]-1-s['return'])<1e-10
+                  # The engine's absolute k indices include a warmup before the first NAV observation.
+                  # Infer offset from the first BUY ledger/trade and independently check all trade keys.
+                  # RED01 full warmup starts 2016-09-01; derive first absolute k from source calendar
+                  # by comparing engine terminal/entry date is not available for every trade.
+                  # Do NOT guess index offsets: daily accounting needs no trade-date mapping.
+                  d=pd.DataFrame({'nav0':nav[:-1],'nav1':nav[1:],'exposure_prev':np.r_[0.,ex[:-1]],'exposure_close':ex},index=dates)
+                  d['pnl']=d.nav1-d.nav0;d['ret']=d.nav1/d.nav0-1
+                  d=d.join(M[['market_ret','ret5','ret20','up_breadth']])
+                  d['benchmark_pnl']=d.nav0*d.exposure_prev*np.expm1(d.market_ret)
+                  d['residual']=d.pnl-d.benchmark_pnl
+                  # Lag signal-known market state for realized daily PnL; not a gate backtest.
+                  d['state20']=np.where(d.ret20.shift(1).isna(),'missing',np.where(d.ret20.shift(1)>=0,'nonnegative','negative'))
+                  def metrics(x):
+                      ok=x.benchmark_pnl.notna()
+                      return {'sessions':len(x),'nav_pnl':float(x.pnl.sum()),'mean_exposure':float(x.exposure_close.mean()),'benchmark_covered':int(ok.sum()),'benchmark_pnl_on_covered':float(x.loc[ok,'benchmark_pnl'].sum()),'residual_pnl_on_covered':float(x.loc[ok,'residual'].sum()),'uncovered_pnl':float(x.loc[~ok,'pnl'].sum())}
+                  for year,x in d.groupby(d.index.year):
+                      emit('RED02_YEAR',{'arm':arm,'bps':bps,'year':int(year),**metrics(x)})
+                  for label,x in [('2017_2024',d.loc[:'2024-12-31']),('2025_2026',d.loc['2025-01-01':])]:
+                      for state,z in x.groupby('state20'):
+                          emit('RED02_STATE',{'arm':arm,'bps':bps,'period':label,'prior_ret20':state,**metrics(z)})
+                  pnl=np.asarray([t['pnl'] for t in a['trades']],float)
+                  rr=np.asarray([t['ret'] for t in a['trades']],float)
+                  terminal_pnl=float(nav[-1]-nav[0]-pnl.sum())
+                  emit('RED02_TRADE_ACCOUNTING',{'arm':arm,'bps':bps,'closed_trades':len(pnl),'realized_pnl':float(pnl.sum()),'terminal_residual_pnl':terminal_pnl,'total_pnl':float(nav[-1]-nav[0]),'net_win_rate':float((rr>0).mean()),'mean_trade_return':float(rr.mean()),'median_trade_return':float(np.median(rr)),'tail_gain10_pnl':float(pnl[rr>=.10].sum()),'tail_loss8_pnl':float(pnl[rr<=-.08].sum()),'reasons':pd.Series([t['reason'] for t in a['trades']]).value_counts().to_dict()})
+          emit('RED02_COMPLETE',{'accounts':4,'strategy_modified':False,'market_requests':0,'prospective_rows':0,'no_new_gate':True})
+          PY
+          python -u red02/audit.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-red02
+          path: red02/
