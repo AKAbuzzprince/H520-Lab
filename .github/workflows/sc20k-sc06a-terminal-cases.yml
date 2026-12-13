@@ -1,0 +1,229 @@
+name: SC20K SC-06A unresolved exit case audit
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc06a-terminal-cases.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc05b-exit-delay
+          run-id: 49143594526
+          github-token: ${{ github.token }}
+          path: exits
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc05d-defense-concentration
+          run-id: 49144376795
+          github-token: ${{ github.token }}
+          path: defense
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          for p in exits defense clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s exits/exit_positions.parquet
+          test -s defense/selected.parquet
+          test -s clean/clean_candidate_v12.parquet
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 3 --max-time 900 -o input/cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          echo '50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757  input/cn_data.zip' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Trace frozen unresolved exit events
+        run: |
+          set -euo pipefail
+          cat > out/audit.py <<'PY'
+          import json,zipfile
+          import duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=50):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC06A_DATA_GATE_CASE_AUDIT','cutoff':'2026-09-24',
+          'source_runs':[49143594526,49144376795,49128732303],
+          'source_artifacts':[16688860887,16688199996,16682277244],
+          'scope':'all 13 unresolved day-10 exits from fixed RAW20 SC05B; tag RAW2, RAW4, PP4 memberships; no new selection',
+          'replay':'exact 0-10 session quote eligibility as SC05B, then trace quote/status only to min(planned exit+60 exchange sessions, development cutoff); do not alter frozen exit rules, calculate strategy return or optimize delay',
+          'classification':'no raw record; recorded suspension; invalid raw/strict; Qlib raw close mismatch or missing factor; missing/nonpositive lower limit; at/below lower limit; eligible close; separate as-of source master delisting metadata and right censoring',
+          'legal_evidence':'vendor listing/delisting dates are leads, not verified official announcements or actual settlement; no assumption of terminal loss or successful trade; output case-specific official evidence queue',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; no account simulation, no return recalculation, no holdout'})
+          d=pd.read_parquet('exits/exit_positions.parquet')
+          for k in ['formation_date','entry_date','exit_date','first_exit_date']:d[k]=pd.to_datetime(d[k])
+          assert len(d)==2260 and d.formation_date.nunique()==113
+          assert d.groupby('formation_date').size().eq(20).all()
+          assert not d.duplicated(['canonical','formation_date']).any()
+          assert d.exit_date.max()<=cut and d.first_exit_date.dropna().le(cut).all()
+          x=d[d.unresolved_10].copy().sort_values(['exit_date','canonical','formation_date']).reset_index(drop=True)
+          assert len(x)==13 and x.entry_assumed.all()
+          assert (x['rank']<=2).sum()==3 and (x['rank']<=4).sum()==4
+          pp=pd.read_parquet('defense/selected.parquet')
+          pp.formation_date=pd.to_datetime(pp.formation_date)
+          pp=pp[pp.spec.eq('PP4')&pp.unresolved_10][['canonical','formation_date']].assign(in_PP4=True)
+          assert len(pp)==2 and not pp.duplicated().any()
+          x=x.merge(pp,on=['canonical','formation_date'],how='left',validate='one_to_one')
+          x['in_PP4']=x.in_PP4.eq(True)
+          assert x.in_PP4.sum()==2
+          x['case_id']=['E%02d'%(i+1) for i in range(len(x))]
+          x['in_RAW2']=x['rank']<=2;x['in_RAW4']=x['rank']<=4
+          c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET threads=4")
+          c.execute("SET memory_limit='5GB'")
+          cal=c.execute("""SELECT calendar_date trade_date,row_number() OVER(ORDER BY calendar_date) k
+          FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2010-01-04' AND DATE '2026-09-24'""").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.trade_date.is_unique and cal.k.is_unique and cal.trade_date.max()==cut
+          fcal=cal.set_index('trade_date').k;dcal=cal.set_index('k').trade_date
+          assert x.exit_date.map(fcal).eq(x.exit_k).all()
+          codes=sorted(x.canonical.unique())
+          # Use the same exchange-effective alias policy as SC01/SC05B.
+          alias={'sz.000022':'sz.001872','sz.000043':'sz.001914'}
+          source_codes=sorted(set(codes)|{k for k,v in alias.items() if v in codes})
+          pd.DataFrame({'code':source_codes}).to_parquet('input/codes.parquet',index=False)
+          raw=c.execute("""SELECT cl.code,cl.trade_date,cl.k,cl.raw_close,cl.tradestatus,cl.strict_ok,cl.link_reason,cl.isST,cl.volume,cl.amount
+          FROM read_parquet('clean/clean_candidate_v12.parquet') cl
+          JOIN read_parquet('input/codes.parquet') t ON cl.code=t.code
+          WHERE cl.trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'""").df()
+          raw.trade_date=pd.to_datetime(raw.trade_date)
+          raw['canonical']=raw.code.replace(alias)
+          expected=raw.canonical.copy()
+          expected=expected.mask(raw.canonical.eq('sz.001872')&raw.trade_date.lt(pd.Timestamp('2018-12-26')),'sz.000022')
+          expected=expected.mask(raw.canonical.eq('sz.001914')&raw.trade_date.lt(pd.Timestamp('2019-12-16')),'sz.000043')
+          raw=raw[raw.code.eq(expected)].copy()
+          assert not raw.duplicated(['canonical','trade_date']).any()
+          assert raw.trade_date.map(fcal).eq(raw.k).all()
+          raw['raw_record']=True
+          master=c.execute("""SELECT m.baostock_code code,try_cast(m.list_date AS DATE) list_date,
+          CASE WHEN try_cast(m.delist_date AS DATE)<=DATE '2026-09-24' THEN try_cast(m.delist_date AS DATE) END delist_date_dev
+          FROM security_master m JOIN read_parquet('input/codes.parquet') t ON m.baostock_code=t.code
+          WHERE try_cast(m.list_date AS DATE)<=DATE '2026-09-24'""").df()
+          master['canonical']=master.code.replace(alias)
+          report('SOURCE_MASTER',master)
+          # Construct only the case windows, bounded by the development cutoff.
+          rows=[]
+          for r in x.itertuples():
+              for k in range(int(r.exit_k),min(int(r.exit_k)+60,int(cal.k.max()))+1):
+                  rows.append({'case_id':r.case_id,'canonical':r.canonical,'k':k,'trade_date':dcal.loc[k],'delay':k-int(r.exit_k)})
+          day=pd.DataFrame(rows)
+          assert day.trade_date.max()<=cut and day.groupby('case_id').size().min()>=11
+          z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
+          qcal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
+          assert qcal.is_unique and qcal.is_monotonic_increasing
+          lo=int(qcal.searchsorted(pd.Timestamp('2017-01-01')));hi=int(qcal.searchsorted(cut,side='right'))
+          assert qcal[lo:hi].equals(pd.DatetimeIndex(cal.loc[cal.trade_date>=pd.Timestamp('2017-01-01'),'trade_date']))
+          requests=day[['canonical','trade_date']].drop_duplicates()
+          parts=[];fail=[]
+          for code,g in requests.groupby('canonical'):
+              dates=pd.DatetimeIndex(g.trade_date).sort_values()
+              qidx=qcal.get_indexer(dates)
+              assert (qidx>=lo).all() and (qidx<hi).all()
+              ticker=code.split('.')[1]+'.'+code.split('.')[0].upper()
+              data={'canonical':code,'trade_date':dates}
+              for field in ['close','factor','down_limit']:
+                  arr=np.full(len(dates),np.nan,dtype=float)
+                  path=f'cn_data/features/{ticker}/{field}.day.bin'
+                  try:
+                      assert path in names,'NO_FILE'
+                      size=z.getinfo(path).file_size;assert size>=4 and size%4==0
+                      with z.open(path) as f:
+                          offset=float(np.frombuffer(f.read(4),dtype='<f4')[0])
+                          assert np.isfinite(offset) and offset>=0 and offset==int(offset)
+                          offset=int(offset);length=size//4-1
+                          assert offset+length<=len(qcal)
+                          valid=(qidx>=offset)&(qidx<offset+length)
+                          if valid.any():
+                              start=int(qidx[valid].min());end=int(qidx[valid].max())+1
+                              assert end<=hi
+                              f.seek(4+4*(start-offset));buf=f.read(4*(end-start))
+                              assert len(buf)==4*(end-start)
+                              arr[valid]=np.frombuffer(buf,dtype='<f4')[qidx[valid]-start]
+                  except Exception as e:fail.append({'code':code,'field':field,'reason':str(e)[:160]})
+                  data['q_'+field]=arr
+              parts.append(pd.DataFrame(data))
+          q=pd.concat(parts,ignore_index=True)
+          report('decode_failures',pd.DataFrame(fail,columns=['code','field','reason']))
+          day=day.merge(raw,on=['canonical','trade_date','k'],how='left',validate='many_to_one')
+          day=day.merge(q,on=['canonical','trade_date'],how='left',validate='many_to_one')
+          raw_exists=day.raw_record.eq(True)
+          active=day.tradestatus.eq(1)
+          strict=day.strict_ok.eq(True)&day.raw_close.gt(0)&np.isfinite(day.raw_close)
+          q_match=day.q_close.gt(0)&np.isfinite(day.q_close)&day.q_close.sub(day.raw_close).abs().le(.011)
+          factor=day.q_factor.gt(0)&np.isfinite(day.q_factor)
+          limit=day.q_down_limit.gt(0)&np.isfinite(day.q_down_limit)
+          above=day.raw_close.gt(day.q_down_limit+.005)
+          day['quote_eligible']=raw_exists&active&strict&q_match&factor&limit&above
+          day['day_state']=np.select([~raw_exists,raw_exists&day.tradestatus.eq(0),raw_exists&~active,~strict,~q_match,~factor,~limit,~above],
+          ['NO_RAW_RECORD','SUSPENDED_RECORDED','OTHER_TRADE_STATUS','RAW_OR_STRICT_INVALID','QLIB_CLOSE_MISSING_OR_MISMATCH','QLIB_FACTOR_INVALID','LOWER_LIMIT_MISSING','AT_OR_BELOW_LOWER_LIMIT'],default='ELIGIBLE_CLOSE')
+          assert day.day_state.eq('ELIGIBLE_CLOSE').eq(day.quote_eligible).all()
+          assert not day.loc[day.delay<=10,'quote_eligible'].any(),'SC05B unresolved replay mismatch'
+          emit('REPLAY_PASS',{'events':len(x),'unique_canonical':len(codes),'RAW2_events':int(x.in_RAW2.sum()),'RAW4_events':int(x.in_RAW4.sum()),'PP4_events':int(x.in_PP4.sum()),'initial_window_case_days':int(day.delay.le(10).sum()),'eligible_quotes_within_10':0})
+          day.to_parquet(O/'case_days.parquet',index=False)
+          report('WINDOW_STATES',day.assign(window=np.where(day.delay.le(10),'D00_D10','D11_D60')).groupby(['window','day_state']).size().rename('case_days').reset_index())
+          cases=[]
+          for r in x.itertuples():
+              v=day[day.case_id.eq(r.case_id)].sort_values('delay')
+              early=v[v.delay.le(10)];later=v[v.quote_eligible]
+              later_raw=v[(v.delay>10)&v.tradestatus.eq(1)]
+              # Only the effective source code's recorded delist date, not an old alias alone.
+              effective=r.canonical
+              if r.canonical=='sz.001872' and r.exit_date<pd.Timestamp('2018-12-26'):effective='sz.000022'
+              if r.canonical=='sz.001914' and r.exit_date<pd.Timestamp('2019-12-16'):effective='sz.000043'
+              known_delist=master.loc[master.code.eq(effective),'delist_date_dev'].dropna()
+              dd=known_delist.min() if len(known_delist) else pd.NaT
+              first=later.iloc[0] if len(later) else None
+              last=int(v.delay.max())
+              evidence='LATER_ELIGIBLE_QUOTE' if first is not None else ('NO_ELIGIBLE_QUOTE_RIGHT_CENSORED' if last<60 else 'NO_ELIGIBLE_QUOTE_THROUGH_D60')
+              counts=early.day_state.value_counts()
+              cases.append({'case_id':r.case_id,'canonical':r.canonical,'formation_date':r.formation_date,'planned_exit':r.exit_date,'rank':int(r.rank),
+              'RAW2':bool(r.in_RAW2),'RAW4':bool(r.in_RAW4),'PP4':bool(r.in_PP4),
+              'day0_state':str(early.iloc[0].day_state),'dominant_initial_state':str(counts.index[0]),
+              'initial_suspended_days':int(early.day_state.eq('SUSPENDED_RECORDED').sum()),
+              'initial_no_raw_days':int(early.day_state.eq('NO_RAW_RECORD').sum()),
+              'initial_lower_limit_days':int(early.day_state.eq('AT_OR_BELOW_LOWER_LIMIT').sum()),
+              'initial_other_days':int(11-early.day_state.isin(['SUSPENDED_RECORDED','NO_RAW_RECORD','AT_OR_BELOW_LOWER_LIMIT']).sum()),
+              'master_delist_date_dev':dd,'later_first_active':later_raw.trade_date.min() if len(later_raw) else pd.NaT,
+              'first_eligible_delay_after_10':int(first.delay) if first is not None else None,
+              'first_eligible_date':first.trade_date if first is not None else pd.NaT,
+              'last_observed_delay':last,'evidence_status':evidence,
+              'actual_fill_verified':False,'official_terminal_settlement_verified':False})
+          result=pd.DataFrame(cases);report('CASE_AUDIT',result,20)
+          report('CASE_SUMMARY',result.groupby('evidence_status').agg(events=('case_id','size'),RAW2=('RAW2','sum'),RAW4=('RAW4','sum'),PP4=('PP4','sum')).reset_index())
+          queue=result[['case_id','canonical','planned_exit','master_delist_date_dev','evidence_status']].copy()
+          queue['required_evidence']='Official suspension/resumption notices, delisting decision and last trading date where applicable, transfer/settlement/corporate-action cash and share terms; verify original publication dates and actual legal outcome. Later quote alone is not a fill.'
+          queue['official_evidence_status']='NOT_VERIFIED'
+          report('official_evidence_queue',queue,20)
+          emit('STATUS',{'status':'CASE_TRACE_COMPLETE' if not fail else 'CASE_TRACE_PARTIAL_DECODE_GAPS','events':len(result),
+          'later_eligible_quote_events':int(result.evidence_status.eq('LATER_ELIGIBLE_QUOTE').sum()),
+          'right_censored_events':int(result.evidence_status.eq('NO_ELIGIBLE_QUOTE_RIGHT_CENSORED').sum()),
+          'no_eligible_through_D60':int(result.evidence_status.eq('NO_ELIGIBLE_QUOTE_THROUGH_D60').sum()),
+          'official_settlements_verified':0,'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Targeted case audit, not full market terminal certification or an extension of the frozen exit strategy.'})
+          PY
+          python -m py_compile out/audit.py
+          python -u out/audit.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc06a-terminal-cases
+          path: out/
+          retention-days: 30
