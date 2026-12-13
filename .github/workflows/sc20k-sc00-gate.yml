@@ -1,0 +1,126 @@
+name: SC20K SC-00 data gate and independent source reconciliation
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc00-gate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Restore pinned development sources
+        run: |
+          set -euo pipefail
+          mkdir -p sc00 input
+          curl -fL --retry 3 --max-time 900 -o input/ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  input/ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb pandas pyarrow
+          HF=https://huggingface.co/datasets/ellendan/a-share-prices/resolve/c74a2d70361e8cae2a9093e1e293e31e6c421d62
+          curl -fL --retry 2 "$HF/.last_update_date" -o input/hf_cutoff.txt
+          test "$(tr -d '\r\n ' < input/hf_cutoff.txt)" = 20260303
+          curl -fL --retry 3 --max-time 1200 "$HF/all-prices.csv" -o input/hf_prices.csv
+          TH=https://huggingface.co/datasets/ANTICH/traderharness-ashare-5y/resolve/3bf5151ab3e94851bb09dd8ade815563c44b15a6
+          for f in metadata.json fundamentals.parquet valuation.parquet dividends.parquet announcements.parquet; do
+            curl -fL --retry 3 --max-time 300 "$TH/$f" -o "input/$f" || echo "MISSING_SECONDARY $f"
+          done
+          sha256sum input/* > sc00/source_sha256.txt
+      - name: Audit only, no strategy or future return calculation
+        run: |
+          set -euo pipefail
+          cat > sc00/audit_data_integrity.py <<'PY'
+          import duckdb,pandas as pd,json,hashlib
+          from pathlib import Path
+          O=Path('sc00');c=duckdb.connect('input/ashare.duckdb',read_only=True)
+          c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          def report(tag,sql):
+              d=c.execute(sql).df()
+              d.to_csv(O/(tag+'.csv'),index=False)
+              result=json.loads(d.to_json(orient='records',date_format='iso'))
+              print(tag,json.dumps(result,ensure_ascii=False),flush=True)
+              return result
+          report('SOURCE_SCHEMA',"SELECT table_name,column_name,data_type FROM information_schema.columns ORDER BY table_name,ordinal_position")
+          c.execute("""CREATE TEMP TABLE master AS SELECT security_id,baostock_code AS code,list_date,delist_date
+          FROM security_master WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2017-01-01')
+          AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""")
+          c.execute("""CREATE TEMP TABLE b AS SELECT m.code,m.list_date,m.delist_date,b.trade_date,b.close,b.open,b.preclose,b.volume,b.amount,b.turn,b.tradestatus,b.isST,b.adjustflag
+          FROM bars b JOIN master m USING(security_id) WHERE b.trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'
+          AND b.trade_date>=m.list_date AND (m.delist_date IS NULL OR b.trade_date<=m.delist_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,trade_date FROM b GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          report('BASELINE_SCOPE',"""SELECT count(*) stock_days,count(distinct code) stocks,count(distinct trade_date) sessions,
+          count(*) FILTER(WHERE tradestatus=1) active_rows,count(*) FILTER(WHERE isST IS NULL OR isST NOT IN (0,1)) invalid_st,
+          count(*) FILTER(WHERE isST=1) st_rows,count(*) FILTER(WHERE adjustflag IS DISTINCT FROM '3') non_raw
+          FROM b""")
+          report('DELIST_COUNTS',"""WITH x AS(SELECT m.code,m.delist_date,count(b.trade_date) bars,count(b.trade_date) FILTER(WHERE b.tradestatus=1) active,
+          max(b.trade_date) FILTER(WHERE b.tradestatus=1) last_active,max(b.trade_date) last_bar FROM master m LEFT JOIN b USING(code)
+          WHERE m.delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2)
+          SELECT count(*) delisted_master,count(*) FILTER(WHERE bars>0) with_bars,count(*) FILTER(WHERE active>0) with_active_bars,count(*) FILTER(WHERE last_active IS NULL) missing_active,
+          count(*) FILTER(WHERE date_diff('day',last_active,delist_date)>30) last_active_over_30_calendar_days FROM x""")
+          c.execute("""COPY (SELECT m.code,m.list_date,m.delist_date,count(b.trade_date) bars,max(b.trade_date) last_bar,max(b.trade_date) FILTER(WHERE b.tradestatus=1) last_active
+          FROM master m LEFT JOIN b USING(code) WHERE m.delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2,3 ORDER BY 3,1) TO 'sc00/delisted_inventory.csv' (HEADER,DELIMITER ',')""")
+          # Pinned archive declares last update 2026-03-03. Verify dates before materializing.
+          report('HF_CSV_SCHEMA',"DESCRIBE SELECT * FROM read_csv_auto('input/hf_prices.csv',all_varchar=true)")
+          c.execute("""CREATE TEMP TABLE h0 AS SELECT lower(split_part(code,'.',2))||'.'||split_part(code,'.',1) AS code,
+          try_cast(date AS DATE) trade_date,try_cast(close AS DOUBLE) hf_close,try_cast(open AS DOUBLE) hf_open,try_cast(prev_close AS DOUBLE) hf_preclose,
+          try_cast(total_share AS DOUBLE) total_share,try_cast(float_share AS DOUBLE) float_share,try_cast(free_share AS DOUBLE) free_share,
+          try_cast(total_mv AS DOUBLE) total_mv,try_cast(circ_mv AS DOUBLE) circ_mv,
+          try_cast(high_limit AS DOUBLE) high_limit,try_cast(low_limit AS DOUBLE) low_limit
+          FROM read_csv_auto('input/hf_prices.csv',all_varchar=true)
+          WHERE try_cast(date AS DATE) BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' AND regexp_full_match(code,'(00[0-3][0-9]{3}[.]SZ|60[0135][0-9]{3}[.]SH)')""")
+          report('HF_SCOPE',"""SELECT count(*) n,count(distinct code) stocks,count(distinct trade_date) sessions,min(trade_date) first_date,max(trade_date) last_date,
+          count(*) FILTER(WHERE total_share IS NULL OR total_share<=0) missing_total_share,
+          count(*) FILTER(WHERE float_share IS NULL OR float_share<=0) missing_float_share,
+          count(*) FILTER(WHERE free_share IS NULL OR free_share<=0) missing_free_share,
+          count(*) FILTER(WHERE total_mv IS NULL OR total_mv<=0) missing_total_mv,
+          count(*) FILTER(WHERE total_share>0 AND total_mv>0 AND hf_close>0 AND abs(total_mv/(total_share*hf_close)-1)>.0001) total_mv_identity_failure,
+          count(*) FILTER(WHERE float_share>0 AND circ_mv>0 AND hf_close>0 AND abs(circ_mv/(float_share*hf_close)-1)>.0001) circ_mv_identity_failure,
+          count(*) FILTER(WHERE free_share>float_share*1.0001 OR float_share>total_share*1.0001) share_order_failure FROM h0""")
+          dup=report('HF_KEYS',"SELECT count(*) duplicate_keys FROM (SELECT code,trade_date FROM h0 GROUP BY 1,2 HAVING count(*)>1)")
+          assert dup[0]['duplicate_keys']==0
+          c.execute("""CREATE TEMP TABLE joined AS SELECT b.*,h0.* EXCLUDE(code,trade_date),h0.code IS NOT NULL AS covered
+          FROM b LEFT JOIN h0 USING(code,trade_date)""")
+          report('YEARLY_JOIN',"""SELECT year(trade_date) yr,count(*) source_rows,count(*) FILTER(WHERE tradestatus=1) active,
+          count(*) FILTER(WHERE tradestatus=1 AND covered) hf_matched,
+          count(*) FILTER(WHERE tradestatus=1 AND covered AND total_share>0 AND total_mv>0) cap_available,
+          count(*) FILTER(WHERE tradestatus=1 AND covered AND (abs(close-hf_close)>.011 OR abs(open-hf_open)>.011 OR abs(preclose-hf_preclose)>.011)) price_mismatch,
+          count(*) FILTER(WHERE tradestatus=1 AND delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') delisted_active,
+          count(*) FILTER(WHERE tradestatus=1 AND covered AND delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') delisted_active_matched
+          FROM joined GROUP BY 1 ORDER BY 1""")
+          report('DELIST_CAP_JOIN',"""WITH x AS(SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND total_share>0 AND total_mv>0) cap_rows,
+          arg_max(total_mv,trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_available_cap,max(trade_date) FILTER(WHERE tradestatus=1) last_active,
+          max(trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2)
+          SELECT count(*) delisted_with_bars,count(*) FILTER(WHERE cap_rows=0) no_cap_at_all,count(*) FILTER(WHERE last_active=last_cap) cap_on_last_active,count(*) FILTER(WHERE cap_rows=active AND active>0) fully_covered_active FROM x""")
+          c.execute("""COPY (SELECT code,delist_date,count(*) FILTER(WHERE tradestatus=1) active,count(*) FILTER(WHERE tradestatus=1 AND total_share>0 AND total_mv>0) cap_rows,max(trade_date) FILTER(WHERE tradestatus=1) last_active,max(trade_date) FILTER(WHERE tradestatus=1 AND total_mv>0) last_cap FROM joined WHERE delist_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24' GROUP BY 1,2 ORDER BY 2,1) TO 'sc00/delisted_cap_coverage.csv' (HEADER,DELIMITER ',')""")
+          report('HF_SAMPLE_DATES',"""SELECT trade_date,count(*) FILTER(WHERE tradestatus=1) baseline_active,count(*) FILTER(WHERE tradestatus=1 AND covered) matched,count(*) FILTER(WHERE tradestatus=1 AND covered AND total_share>0) share_rows
+          FROM joined WHERE trade_date IN (DATE '2017-12-29',DATE '2020-12-31',DATE '2024-04-30',DATE '2025-12-31',DATE '2026-09-24') GROUP BY 1 ORDER BY 1""")
+          # Secondary source is candidate-only: manifest checks before schema inspection. No PIT claim from field names.
+          expected={'fundamentals.parquet':'fb9ed6ec048047278fcf5d4beadd722ded3c945612e354fd5adc7ee17b611e29','valuation.parquet':'226b114f4fb05cc39dc869bda127d5e1e5ccb7d34b07bac42ec5ffcc1ab3dfc5','dividends.parquet':'19122560a1311be4641cce038a9582903d8b6dce906e29e6992a74aeca81f8bb','announcements.parquet':'5a167bd44c0199a48995cf495a7adc99a6c1c279bf9ec08ae39e9197e3934f90','metadata.json':'ff7a4d76068a9ae3e904844d48209fd1f50e2e7a917ee35b7e387c767af49c65'}
+          evidence={}
+          for f,h in expected.items():
+              p=Path('input')/f
+              if not p.exists(): evidence[f]='MISSING';continue
+              if hashlib.file_digest(p.open('rb'),'sha256').hexdigest()!=h: evidence[f]='HASH_MISMATCH';continue
+              evidence[f]='VERIFIED_BYTES'
+              if f.endswith('.parquet'):
+                  report('TH_SCHEMA_'+p.stem,f"DESCRIBE SELECT * FROM read_parquet('{p}')")
+          gate={'status':'BLOCKED_NOT_CERTIFIED','data_cutoff':'2026-09-24','research_only':True,'strategy_runs':0,'return_calculations':0,'frozen_period_used':False,
+          'historical_delisting':'internal inventory only; official exchange reconciliation and terminal trading/settlement outstanding',
+          'daily_risk_warning':'binary source isST audited; ST vs *ST vs delisting-period distinction not certified',
+          'capitalization':'coverage and arithmetic audited; effective-date share changes, provider independence, units and missing delisted stock histories need independent confirmation',
+          'PIT_financials':'secondary schema only; five fields, announcement versions and availability not certified',
+          'corporate_actions':'CLEAN V1.2 provisional; cash/share ledger not certified',
+          'secondary_files':evidence}
+          (O/'gate0.json').write_text(json.dumps(gate,indent=2,ensure_ascii=False)+'\n')
+          print('SC00_GATE0',json.dumps(gate,ensure_ascii=False),flush=True)
+          PY
+          python -u sc00/audit_data_integrity.py
+          (cd sc00 && sha256sum *.csv *.json *.py *.txt > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          echo SC00_AUDIT_COMPLETE_GATE_STILL_BLOCKED
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc00-gate0
+          path: sc00/
+          retention-days: 30
