@@ -1,0 +1,215 @@
+name: SC20K SC-05B delayed exit and concentration risk
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc05b-exit-delay.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc05a-concentration
+          run-id: 49142689618
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p input out
+          for p in prior clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s prior/selected_labels.parquet
+          test -s clean/clean_candidate_v12.parquet
+          curl -fL --retry 3 --max-time 900 -o input/cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          echo '50d6fbb35634eb858f0e665e4811cbcbdcaccfba1d1e0084e8b7227deae17757  input/cn_data.zip' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Reproduce original quotes and fixed delay diagnostics
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json,zipfile
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          c.execute("SET threads=4")
+          c.execute("SET memory_limit='5GB'")
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          cut=pd.Timestamp('2026-09-24')
+          emit('manifest',{'stage':'SC05B_EXIT_FEASIBILITY_DIAGNOSTIC','cutoff':str(cut.date()),'source_runs':[49142689618,49128732303],'source_artifacts':[16688491375,16682277244],
+          'scope':'fixed SC05A RAW_2, RAW_4, RAW_20; no alternative ranks, no new selection rules',
+          'entry':'exact SC01 next-session close quote; missing entry or entry-upper-limit flag means cash in delay scenarios; no rescheduling entry',
+          'exit':'planned date then first session within 1/5/10 additional sessions with active valid matched quote, finite positive Qlib lower limit and raw close > lower limit + .005; a daily close is only a proxy, not a fill',
+          'primary':'10-session maximum delay, on formation months with all ten subsequent exchange dates within cutoff, RAW_4; compare prior combined stress on same cohorts; 0/1/5 delay descriptive',
+          'unresolved':'report unresolved separately; missing exit 0-return proxy versus hypothetical -100% loss; no settlement imputation; exit after maximum delay not read; no censoring of positions with missing quotes',
+          'risk':'same-month equal slots, no cross-cohort compounding; 75.2bp illustrative friction; explicitly not realized loss, no account backtest',
+          'fragility':'leave one issuer out to cash, fixed original slots, all issuers evaluated rather than ex post selection rule; no MC',
+          'gate':'exact SC01 return and flag replay on all selected positions; no data values after cutoff; formal gate remains BLOCKED_NOT_CERTIFIED'})
+          a=pd.read_parquet('prior/selected_labels.parquet')
+          a=a[a.spec.isin(['RAW_2','RAW_4','RAW_20'])].copy()
+          for v in ['formation_date']:a[v]=pd.to_datetime(a[v])
+          assert len(a)==2964 and not a.duplicated(['spec','canonical','formation_date']).any()
+          t=a[a.spec.eq('RAW_20')].copy()
+          assert len(t)==2280 and t.formation_date.nunique()==114
+          # Dates are not in selected_labels; recover exact SC01 horizon from its
+          # original calendar definition using the clean trading-day index.
+          c.execute("CREATE TEMP VIEW cl AS SELECT code,trade_date,k,raw_close,tradestatus,strict_ok FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'")
+          cal=c.execute("SELECT DISTINCT trade_date,k FROM cl ORDER BY k").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.trade_date.is_unique and cal.k.is_unique and cal.k.diff().dropna().eq(1).all() and cal.trade_date.max()==cut
+          fcal=cal.set_index('trade_date').k
+          dcal=cal.set_index('k').trade_date
+          t['entry_k']=t.formation_date.map(fcal)+1
+          t['exit_k']=t.entry_k+60
+          t['entry_date']=t.entry_k.map(dcal)
+          t['exit_date']=t.exit_k.map(dcal)
+          assert t[['entry_date','exit_date']].notna().all().all() and (t.exit_date<=cut).all()
+          for K in [2,4]:
+              p=a[a.spec.eq('RAW_'+str(K))]
+              q=t[t['rank']<=K]
+              j=p.merge(q,on=['canonical','formation_date'],how='outer',indicator=True)
+              assert len(j)==114*K and j._merge.eq('both').all()
+          codes=sorted(t.canonical.unique())
+          c.register('target_codes',pd.DataFrame({'canonical':codes}))
+          c.execute("""CREATE TEMP TABLE raw AS WITH r AS (
+          SELECT *,CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical FROM cl)
+          SELECT r.* FROM r JOIN target_codes USING(canonical)
+          WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""")
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          z=zipfile.ZipFile('input/cn_data.zip');names=set(z.namelist())
+          qcal=pd.DatetimeIndex(pd.to_datetime(z.read('cn_data/calendars/day.txt').decode('utf-8-sig').splitlines()))
+          assert qcal.is_unique and qcal.is_monotonic_increasing
+          lo=int(qcal.searchsorted(pd.Timestamp('2017-01-01')));hi=int(qcal.searchsorted(cut,side='right'))
+          assert qcal[lo:hi].equals(pd.DatetimeIndex(cal.trade_date))
+          fields=['close','factor','up_limit','down_limit'];parts=[];fail=[]
+          for code in codes:
+              ticker=code.split('.')[1]+'.'+code.split('.')[0].upper()
+              data={'canonical':code,'trade_date':qcal[lo:hi]}
+              for field in fields:
+                  arr=np.full(hi-lo,np.nan,dtype='float64')
+                  path=f'cn_data/features/{ticker}/{field}.day.bin'
+                  if path not in names:fail.append((code,field,'NO_FILE'))
+                  else:
+                      try:
+                          size=z.getinfo(path).file_size
+                          assert size>=4 and size%4==0
+                          with z.open(path) as f:
+                              offset=float(np.frombuffer(f.read(4),dtype='<f4')[0])
+                              assert np.isfinite(offset) and offset>=0 and offset==int(offset)
+                              offset=int(offset);length=size//4-1
+                              assert offset+length<=len(qcal)
+                              start=max(lo,offset);end=min(hi,offset+length)
+                              if end>start:
+                                  f.seek(4+4*(start-offset))
+                                  buf=f.read(4*(end-start));assert len(buf)==4*(end-start)
+                                  arr[start-lo:end-lo]=np.frombuffer(buf,dtype='<f4')
+                      except Exception as e:fail.append((code,field,str(e)[:160]))
+                  data['q_'+field]=arr
+              parts.append(pd.DataFrame(data))
+          report('decode_failures',pd.DataFrame(fail,columns=['canonical','field','reason']))
+          q=pd.concat(parts,ignore_index=True);assert q.trade_date.max()<=cut and not q.duplicated(['canonical','trade_date']).any()
+          c.register('q',q)
+          base=c.execute("""SELECT r.canonical,r.trade_date,r.k,r.raw_close,r.tradestatus,r.strict_ok,q.q_up_limit,q.q_down_limit,
+          CASE WHEN r.strict_ok AND q.q_close>0 AND isfinite(q.q_close) AND abs(q.q_close-r.raw_close)<=.011
+          AND q.q_factor>0 AND isfinite(q.q_factor) THEN q.q_close*q.q_factor END adjusted_proxy,
+          coalesce(r.raw_close>=q.q_up_limit-.005,false) upper_flag,
+          coalesce(r.raw_close<=q.q_down_limit+.005,false) lower_flag
+          FROM raw r LEFT JOIN q USING(canonical,trade_date)""").df()
+          base.trade_date=pd.to_datetime(base.trade_date)
+          base['known']=base.tradestatus.eq(1)&base.adjusted_proxy.gt(0)&np.isfinite(base.adjusted_proxy)
+          base['can_exit_proxy']=base.known&np.isfinite(base.q_down_limit)&base.q_down_limit.gt(0)&base.raw_close.gt(base.q_down_limit+.005)
+          cols=['canonical','trade_date','adjusted_proxy','known','upper_flag','lower_flag','can_exit_proxy']
+          for side in ['entry','exit']:
+              x=base[cols].rename(columns={k:(side+'_date' if k=='trade_date' else side+'_replay_'+k) for k in cols if k!='canonical'})
+              t=t.merge(x,on=['canonical',side+'_date'],how='left',validate='many_to_one')
+          for side in ['entry','exit']:
+              actual=t[side+'_replay_known'].eq(True)
+              assert actual.eq(t[side+'_known']).all(),side+' known mismatch'
+          assert t.entry_replay_upper_flag.eq(True).eq(t.entry_at_upper_limit).all()
+          assert t.exit_replay_lower_flag.eq(True).eq(t.exit_at_lower_limit).all()
+          r=np.where(t.entry_known&t.exit_known,t.exit_replay_adjusted_proxy/t.entry_replay_adjusted_proxy-1,np.nan)
+          np.testing.assert_allclose(r,t.ret_proxy,atol=1e-10,rtol=0,equal_nan=True)
+          emit('REPLAY_PASS',{'positions':len(t),'months':int(t.formation_date.nunique()),'codes':len(codes),'entry_exit_flags':'exact','max_known_return_diff':float(np.nanmax(np.abs(r-t.ret_proxy)))})
+          t['eligible_10']=t.exit_k+10<=cal.k.max()
+          m=t[t.eligible_10].copy()
+          assert m.groupby('formation_date').size().eq(20).all()
+          m['entry_assumed']=m.entry_known&~m.entry_at_upper_limit
+          m['position_id']=np.arange(len(m))
+          # Search first eligible quote only, never choose the best later price.
+          cand=m[['position_id','canonical','exit_k']].merge(pd.DataFrame({'delay':np.arange(11)}),how='cross')
+          cand['trade_date']=(cand.exit_k+cand.delay).map(dcal)
+          assert cand.trade_date.notna().all() and cand.trade_date.max()<=cut
+          cand=cand.merge(base[['canonical','trade_date','adjusted_proxy','can_exit_proxy']],on=['canonical','trade_date'],how='left',validate='many_to_one')
+          first=cand[cand.can_exit_proxy.eq(True)].sort_values(['position_id','delay']).drop_duplicates('position_id')
+          m=m.merge(first[['position_id','delay','trade_date','adjusted_proxy']].rename(columns={'delay':'first_delay','trade_date':'first_exit_date','adjusted_proxy':'first_exit_proxy'}),on='position_id',how='left',validate='one_to_one')
+          m['blocked_initial']=m.entry_assumed&~m.exit_replay_can_exit_proxy.eq(True)
+          m['original_limit_stress']=np.where(m.entry_at_upper_limit,0.,np.where(m.entry_known&m.exit_at_lower_limit,-1.,m.ret_proxy.fillna(pd.Series(np.where(m.entry_known,-1.,0.),index=m.index))))
+          for h in [0,1,5,10]:
+              done=m.entry_assumed&m.first_delay.le(h)
+              m['resolved_'+str(h)]=done
+              m['unresolved_'+str(h)]=m.entry_assumed&~done
+              rr=m.first_exit_proxy/m.entry_replay_adjusted_proxy-1
+              m['delay_zero_'+str(h)]=np.where(done,rr,0.)
+              m['delay_loss_'+str(h)]=np.where(done,rr,np.where(m.entry_assumed,-1.,0.))
+          m.to_parquet(O/'exit_positions.parquet',index=False)
+          rows=[];monthly=[]
+          for K in [2,4,20]:
+              g=m[m['rank']<=K].copy()
+              assert g.groupby('formation_date').size().eq(K).all()
+              for h in [0,1,5,10]:
+                  suf=str(h);blocked=g[g.blocked_initial]
+                  recovered=blocked[blocked['resolved_'+suf]]
+                  rows.append({'K':K,'max_delay':h,'months':int(g.formation_date.nunique()),'positions':len(g),'entry_assumed':int(g.entry_assumed.sum()),'initially_blocked':len(blocked),'blocked_recovered':len(recovered),'unresolved':int(g['unresolved_'+suf].sum()),'recovered_mean_delay':float(recovered.first_delay.mean()) if len(recovered) else None,'recovered_mean_return':float((recovered.first_exit_proxy/recovered.entry_replay_adjusted_proxy-1).mean()) if len(recovered) else None})
+                  for date,x in g.groupby('formation_date'):
+                      monthly.append({'K':K,'max_delay':h,'month':date,'original_limit_stress':x.original_limit_stress.mean(),'delay_zero':x['delay_zero_'+suf].mean(),'delay_loss':x['delay_loss_'+suf].mean(),'original_zero':x.ret_proxy.fillna(0.).mean(),'unresolved_slots':int(x['unresolved_'+suf].sum()),'assumed_entry_slots':int(x.entry_assumed.sum())})
+          report('EXIT_RESOLUTION',pd.DataFrame(rows))
+          d=pd.DataFrame(monthly);report('monthly',d,5)
+          d['improvement_loss']=d.delay_loss-d.original_limit_stress
+          d['delay_loss_cost_proxy']=d.delay_loss-.00752*d.assumed_entry_slots/d.K
+          report('DELAY_SUMMARY',d.groupby(['K','max_delay']).agg(months=('month','size'),original_zero=('original_zero','mean'),original_limit_stress=('original_limit_stress','mean'),delay_zero=('delay_zero','mean'),delay_loss=('delay_loss','mean'),improvement_loss=('improvement_loss','mean'),delay_loss_cost_proxy=('delay_loss_cost_proxy','mean'),down10_loss=('delay_loss',lambda s:s.le(-.10).mean())).reset_index())
+          # Leave-one-issuer-out keeps original slot denominator. Attribution,
+          # not a rule that would have known the biggest contributor in advance.
+          influence=[]
+          for K in [2,4,20]:
+              g=t[t['rank']<=K].copy();M=g.formation_date.nunique()
+              g['contribution']=g.ret_proxy.fillna(0.)/(K*M)
+              total=float(g.contribution.sum())
+              z=g.groupby('canonical').agg(n=('canonical','size'),contribution=('contribution','sum')).reset_index()
+              z['K']=K;z['original_mean']=total;z['leave_out_to_cash_mean']=total-z.contribution
+              influence.append(z)
+          inf=pd.concat(influence,ignore_index=True);report('issuer_influence',inf.sort_values(['K','contribution'],ascending=[True,False]),15)
+          report('INFLUENCE_SUMMARY',inf.groupby('K').agg(issuers=('canonical','nunique'),original_mean=('original_mean','first'),minimum_leaveout_mean=('leave_out_to_cash_mean','min'),maximum_leaveout_mean=('leave_out_to_cash_mean','max')).reset_index())
+          p=d[(d.K==4)&(d.max_delay==10)].sort_values('month')
+          v=p.improvement_loss.to_numpy();N=len(v);L=12
+          assert N>=60
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          ci=np.quantile(v[ix].mean(axis=1),[.025,.975])
+          emit('STATUS',{'status':'SC05B_DIAGNOSTIC_COMPLETE','primary':{'months':N,'mean_improvement_vs_original_limit_stress':float(v.mean()),'descriptive95':[float(x) for x in ci]},'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':str(cut.date()),'note':'Later eligible closing quotes are not verified fills or legal settlements. Delay scenarios not actual account returns. Original concentration selections unchanged.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc05b-exit-delay
+          path: out/
+          retention-days: 30
