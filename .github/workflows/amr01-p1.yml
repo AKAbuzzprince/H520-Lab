@@ -1,0 +1,191 @@
+name: AMR01 P1 attention memory falsification
+on:
+  push:
+    paths:
+      - '.github/workflows/amr01-p1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Restore frozen development snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+      - name: Independent mainboard attention memory diagnostic
+        run: |
+          mkdir -p amr01
+          cat > amr01/p1.py <<'PY'
+          import json,math
+          from pathlib import Path
+          from collections import Counter
+          import numpy as np,pandas as pd,duckdb
+          out=Path('amr01')
+          def emit(tag,x):
+              z=json.dumps(x,allow_nan=False,default=lambda v:v.item() if isinstance(v,np.generic) else str(v))
+              print(tag,z,flush=True)
+              with (out/'results.jsonl').open('a') as f:f.write(json.dumps({'tag':tag,'result':json.loads(z)})+'\n')
+          emit('AMR_P1_PROTOCOL',{'status':'development-only mechanism falsification, not a strategy','scope':'all historical Shanghai/Shenzhen mainboard identities, 2017-01-01..2026-09-24; warmup 2016-06-01; never query later dates; no H520 gate','share':'daily mainboard observed traded amount including ST; suspension zero if explicitly reported, unknown missing not imputed; denominator same-day observed scope, require >=98% listed identities with valid amount/status','memory':'mean positive log(share / preceding 60-session median share) over t-60..t-6 inclusive, 55 observations; requires 120 prior sessions; no recent five sessions','primary':'future log mean share t+1..t+5, within-date-industry centered regression, daily equal weight, controls current log mean share5, share20, share60, day share, share5-vs-prior5, past abnormal attention recent5, turn20, log cap proxy, adjusted returns5/20/60, volatility20, ROOM60; primary coefficient per one within-cell SD of memory. ratio outcome diagnostic with identical controls (log denominator included); no independent claim from ratio.','secondary':'daily within-industry two-way median split historical memory/current share5, B vs D low-current groups with fixed control adjustment; secondary only; not nearest-neighbor matching. Price diagnostic next open to signal+5 close, proportional 50bps each side, gross return and two tails; no STOP8/account simulation; blocked outcomes counted, no full fill guarantee.','inference':'date-equal centered partial regression from daily sufficient stats, 60-session circular block bootstrap 2000 fixed seed 520101; primary memory on future log level, secondary return/tails descriptive, no promotion; early/recent and yearly stability only, no break-date claim','limits':'market share is unsigned activity, not investor identity or net flow; industry ASOF strictly earlier snapshot not publication verified; float cap inferred from volume/turn, not independently observed; complete feature/outcome selection, overlapping horizon, reused history. Price endpoint is event proxy only.'})
+          c=duckdb.connect('ashare.duckdb',read_only=True,config={'threads':4})
+          c.execute("SET memory_limit='3GB'")
+          warm='2016-06-01';start='2017-01-01';end='2026-09-24'
+          dates=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN ?::DATE AND ?::DATE ORDER BY 1",[warm,end]).df().iloc[:,0])
+          assert dates.is_unique and dates.max()<=pd.Timestamp(end)
+          first=int(np.flatnonzero(dates>=pd.Timestamp(start))[0]);assert first>=120
+          c.execute("""CREATE TEMP TABLE scope AS SELECT security_id,baostock_code,list_date,delist_date FROM security_master
+          WHERE list_date<=?::DATE AND (delist_date IS NULL OR delist_date>=?::DATE) AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')""",[end,warm])
+          master=c.execute("SELECT * FROM scope ORDER BY security_id").df()
+          assert master.security_id.is_unique
+          listed=np.zeros(len(dates),int)
+          for r in master.itertuples(index=False):
+              listed+=((dates>=pd.Timestamp(r.list_date))&((dates<=pd.Timestamp(r.delist_date)) if pd.notna(r.delist_date) else True)).astype(int)
+          daily=c.execute("""SELECT b.trade_date, count(*) AS n, sum(CASE WHEN b.tradestatus=1 AND isfinite(b.amount) AND b.amount>0 THEN b.amount ELSE 0 END) AS amount
+          FROM bars b JOIN scope s USING(security_id)
+          WHERE b.trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+            AND ((b.tradestatus=1 AND isfinite(b.amount) AND b.amount>0) OR (b.tradestatus=0 AND b.amount=0))
+          GROUP BY 1 ORDER BY 1""",[warm,end]).df().set_index('trade_date').reindex(dates)
+          coverage=daily.n.to_numpy(float)/listed
+          assert np.nanmax(coverage)<=1.00000001
+          good=(coverage>=.98)&(daily.amount.to_numpy(float)>0)
+          denom=np.where(good,daily.amount.to_numpy(float),np.nan)
+          emit('AMR_P1_COVERAGE',{'identities':len(master),'calendar_sessions':len(dates),'signal_sessions':len(dates)-first,'valid_denominator_sessions':int(good.sum()),'min_coverage':float(np.nanmin(coverage)),'median_coverage':float(np.nanmedian(coverage))})
+          def roll(x,n,kind='mean',minp=None):
+              z=pd.Series(x).rolling(n,min_periods=n if minp is None else minp)
+              return getattr(z,kind)().to_numpy()
+          def lag(x,n):return np.r_[np.full(n,np.nan),x[:-n]]
+          def lead(x,n):return np.r_[x[n:],np.full(n,np.nan)]
+          def log(x):
+              with np.errstate(divide='ignore',invalid='ignore'):return np.where(x>0,np.log(x),np.nan)
+          # A fixed synthetic memory check: recent 5 days cannot alter memory at t.
+          def memory(s):
+              u=log(s/lag(roll(s,60,'median'),1))
+              return lag(roll(np.maximum(u,0),55),6),u
+          ss=np.ones(150);ss[70:90]=2
+          mm,u=memory(ss);ss[-5:]*=99
+          mm2,_=memory(ss);assert np.isfinite(mm[-1]) and mm[-1]==mm2[-1]
+          assert np.isnan(mm[119]) and np.isfinite(mm[120])
+          features=['M','log_s5','log_s20','log_s60','log_s0','share_change5','u5','turn20','log_cap','ret5','ret20','ret60','sigma20','room60']
+          chunks=[];audit=Counter()
+          ids=master.security_id.tolist()
+          for off in range(0,len(ids),128):
+              c.register('batch_ids',pd.DataFrame({'security_id':ids[off:off+128]}))
+              b=c.execute("""WITH sub AS (SELECT s.* FROM scope s JOIN batch_ids r USING(security_id)),
+              selected AS (SELECT b.security_id,b.trade_date,b.open,b.close,b.preclose,b.high,b.low,b.volume,b.amount,b.turn,b.tradestatus,b.isST,s.baostock_code
+              FROM bars b JOIN sub s USING(security_id) WHERE b.trade_date BETWEEN ?::DATE AND ?::DATE AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)),
+              factors AS (SELECT f.* FROM adj_factors f JOIN sub s USING(security_id)),
+              x AS (SELECT b.*,coalesce(f.back_factor,1.0) AS factor FROM selected b ASOF LEFT JOIN factors f ON b.security_id=f.security_id AND b.trade_date>=f.ex_date)
+              SELECT x.*,ind.industry FROM x ASOF LEFT JOIN industry ind ON ind.security_id=x.security_id AND ind.snap_date<x.trade_date ORDER BY x.security_id,x.trade_date""",[warm,end]).df()
+              c.unregister('batch_ids')
+              assert not b.duplicated(['security_id','trade_date']).any()
+              audit['raw_rows']+=len(b)
+              for sid,raw in b.groupby('security_id',sort=False):
+                  g=raw.set_index('trade_date').reindex(dates)
+                  op,cl,pre,hi,lo,vol,amt,turn,fac,status,st=[g[x].to_numpy(float,copy=True) for x in ['open','close','preclose','high','low','volume','amount','turn','factor','tradestatus','isST']]
+                  observed=((status==1)&np.isfinite(amt)&(amt>0))|((status==0)&(amt==0))
+                  share=np.where(observed,amt/denom,np.nan)
+                  M,u=memory(share);s5=roll(share,5);s20=roll(share,20);s60=roll(share,60)
+                  trad=(status==1)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&np.isfinite(fac)&(fac>0)
+                  normal=trad&(st==0)
+                  ac=np.where(trad,cl*fac,np.nan);prev=lag(ac,1)
+                  bridge=(np.abs(pre*fac/prev-1)>.005)&np.isfinite(prev)&(prev>0)&trad&(lag(status,1)==1)
+                  rr=log(ac/prev);rr[bridge]=np.nan
+                  high60=lag(roll(np.where(trad&~bridge,hi*fac,np.nan),60,'max'),1)
+                  clean=normal&(roll(trad.astype(float),61)==1)&(roll(bridge.astype(float),61)==0)
+                  implied=np.divide(vol*100,turn,out=np.full_like(vol,np.nan),where=(turn>0)&normal)
+                  vwap=np.divide(amt,vol,out=np.full_like(vol,np.nan),where=(vol>0))
+                  implied[~((vwap>=lo*.99)&(vwap<=hi*1.01))]=np.nan
+                  med=roll(implied,5,'median',3)
+                  cap=np.where(np.isfinite(med)&(med>0)&(np.abs(implied/med-1)<=.10),cl*implied,np.nan)
+                  X=np.column_stack([M,log(s5),log(s20),log(s60),log(share),log(s5/lag(s5,5)),roll(u,5),roll(np.where(trad,turn,np.nan),20),log(cap),log(ac/lag(ac,5)),log(ac/lag(ac,20)),log(ac/lag(ac,60)),roll(rr,20,'std'),high60/ac-1])
+                  future=lead(roll(share,5),5);Y=log(future)
+                  # The endpoint deliberately excludes invalid fills rather than imputing.
+                  upper=np.floor(pre*1.10*100+.50000001)/100
+                  lower=np.floor(pre*.90*100+.50000001)/100
+                  buy=normal&(op<upper-1e-8);sell=normal&(cl>lower+1e-8)
+                  ep=lead(ac,5)/(lead(op*fac,1))*.995/1.005-1
+                  ep[~((lead(buy.astype(float),1)==1)&(lead(sell.astype(float),5)==1)&(lead(roll(trad.astype(float),5),5)==1)&(lead(roll(bridge.astype(float),5),5)==0))]=np.nan
+                  eligible=clean&(np.arange(len(dates))>=first)&pd.notna(g.industry.to_numpy())&np.isfinite(X).all(axis=1)
+                  audit['feature_eligible']+=int(eligible.sum())
+                  audit['missing_future_share']+=int((eligible&~np.isfinite(Y)).sum())
+                  audit['missing_price_endpoint']+=int((eligible&~np.isfinite(ep)).sum())
+                  k=np.flatnonzero(eligible&np.isfinite(Y))
+                  if len(k):
+                      d=pd.DataFrame(X[k],columns=features,dtype=np.float32)
+                      d['k']=k.astype(np.int32);d['industry']=g.industry.to_numpy()[k];d['Y']=Y[k];d['R']=ep[k]
+                      chunks.append(d)
+              if off%640==0:emit('AMR_P1_BATCH',{'scanned':min(off+128,len(ids)),**dict(audit)})
+          A=pd.concat(chunks,ignore_index=True);del chunks
+          emit('AMR_P1_FEATURE_QA',{'rows':len(A),'dates':int(A.k.nunique()),**dict(audit),'industry_snapshot_timing':'strictly prior date, not verified publication','cap':'volume/turn inferred float proxy'})
+          # Each date-industry cell standardized using ONLY its known features.
+          # Pool within-cell residual relationships; equal date weights.
+          stats=[];diagnostics=[];p=len(features)
+          for k,h in A.groupby('k',sort=True):
+              matrices=[];ys=[];rs=[];groups=[]
+              for ind,g in h.groupby('industry',sort=False):
+                  if len(g)<20:continue
+                  xx=g[features].to_numpy(float);sd=xx.std(axis=0)
+                  if np.any(sd<1e-10):continue
+                  z=(xx-xx.mean(axis=0))/sd
+                  yy=g.Y.to_numpy(float);r=g.R.to_numpy(float)
+                  matrices.append(z);ys.append(yy-yy.mean());rs.append(r)
+                  m=xx[:,0]>=np.median(xx[:,0]);low=xx[:,1]<np.median(xx[:,1])
+                  B=low&m;D=low&~m
+                  if B.any() and D.any():groups.append((float(yy[B].mean()-yy[D].mean()),int(B.sum()),int(D.sum())))
+              if not matrices:continue
+              Z=np.vstack(matrices);y=np.concatenate(ys);n=len(y)
+              G=Z.T@Z/n;v=Z.T@y/n
+              # Price panel centered within same original industry cells, then on valid subset.
+              gp=np.zeros((p,p));vp=np.zeros(p);vt=np.zeros(p);vl=np.zeros(p);np0=0
+              for z,r in zip(matrices,rs):
+                  ok=np.isfinite(r)
+                  if ok.sum()<20:continue
+                  zz=z[ok]-z[ok].mean(axis=0);rr=r[ok];n0=len(rr)
+                  gp+=zz.T@zz;vp+=zz.T@(rr-rr.mean());t=(rr>=.10).astype(float);l=(rr<=-.10).astype(float)
+                  vt+=zz.T@(t-t.mean());vl+=zz.T@(l-l.mean());np0+=n0
+              stats.append((int(k),G,v,gp/max(np0,1),vp/max(np0,1),vt/max(np0,1),vl/max(np0,1),n,np0))
+              diagnostics.append({'date':str(dates[k].date()),'n':n,'price_n':np0,'B_D_log_level':float(np.mean([x[0] for x in groups])) if groups else np.nan,'groups':len(groups)})
+          assert len(stats)>100
+          pd.DataFrame(diagnostics).to_csv(out/'daily_support.csv',index=False)
+          ks=np.array([x[0] for x in stats]);G=np.stack([x[1] for x in stats]);V=np.stack([x[2] for x in stats]);GP=np.stack([x[3] for x in stats]);VP=np.stack([x[4] for x in stats]);VT=np.stack([x[5] for x in stats]);VL=np.stack([x[6] for x in stats])
+          def coef(g,v):
+              assert np.linalg.matrix_rank(g)==len(g), 'rank deficient controls'
+              assert np.linalg.cond(g)<1e9, 'ill-conditioned controls'
+              return float(np.linalg.solve(g,v)[0])
+          def summarize(label,mask,bootstrap=False):
+              ix=np.flatnonzero(mask);assert len(ix)>0
+              sel=ks[ix];point=coef(G[ix].mean(axis=0),V[ix].mean(axis=0))
+              z={'period':label,'dates':len(ix),'rows':sum(stats[i][7] for i in ix),'price_rows':sum(stats[i][8] for i in ix),'memory_log_future_share_per_sd':point,'relative_change_pct':100*np.expm1(point)}
+              ip=ix[np.array([stats[i][8]>0 for i in ix])]
+              for name,v in [('net5',VP),('tail10',VT),('loss10',VL)]:
+                  z[name+'_per_sd']=coef(GP[ip].mean(axis=0),v[ip].mean(axis=0)) if len(ip)>0 else None
+              if bootstrap:
+                  # full exchange-calendar blocks; dates absent from panel retain zero weight.
+                  L=int(sel.max()-sel.min()+1);g0=np.zeros((L,p,p));v0=np.zeros((L,p));w=np.zeros(L)
+                  pos=sel-sel.min();g0[pos]=G[ix];v0[pos]=V[ix];w[pos]=1
+                  rg=np.random.default_rng(520101);draw=[]
+                  for _ in range(2000):
+                      ii=(rg.integers(0,L,size=int(np.ceil(L/60)))[:,None]+np.arange(60)).ravel()[:L]%L
+                      counts=np.bincount(ii,minlength=L)
+                      gg=np.tensordot(counts,g0,axes=1);vv=counts@v0
+                      if np.linalg.matrix_rank(gg)==p and np.linalg.cond(gg)<1e9:draw.append(coef(gg,vv))
+                  z['primary_nominal_ci95']=np.quantile(draw,[.025,.975]).tolist();z['bootstrap_draws']=len(draw)
+              emit('AMR_P1_RESULT',z)
+          yrs=dates[ks].year.to_numpy()
+          summarize('ALL',np.ones(len(ks),bool),True)
+          # Pure pre-2025 endpoints only, no boundary contamination.
+          summarize('EARLY',dates[ks+5]<pd.Timestamp('2025-01-01'),True)
+          summarize('RECENT',yrs>=2025,True)
+          for year in sorted(set(yrs)):summarize(str(year),yrs==year)
+          emit('AMR_P1_COMPLETE',{'strategy_modified':False,'H520_filter':False,'independent_validation':False,'live_alpha_claim':False,'market_end':end,'primary_endpoints':1,'price_diagnostics':3,'matched_nearest_neighbor':False})
+          PY
+          python -u amr01/p1.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: amr01-p1
+          path: amr01/
