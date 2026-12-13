@@ -1,0 +1,240 @@
+name: SC-Alpha R01 reversal across size regions
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r01-reversal.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: original
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc02a-pool-bridge
+          run-id: 49138309363
+          github-token: ${{ github.token }}
+          path: bridge
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc06b-terminal-admission
+          run-id: 49145419838
+          github-token: ${{ github.token }}
+          path: terminal
+      - name: Verify pinned development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in original bridge clean terminal; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s original/position_labels.parquet
+          test -s original/monthly_cohorts.csv
+          test -s bridge/p0_positions.parquet
+          test -s clean/clean_candidate_v12.parquet
+          test -s terminal/KNOWN_ADMISSION_VIOLATIONS.csv
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Frozen cross-sectional reversal diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          c.execute("SET threads=4")
+          c.execute("SET memory_limit='5GB'")
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          bands=['00_05','05_10','10_20','20_30','30_50','50_100']
+          emit('manifest',{'stage':'SC_ALPHA_R01_DEVELOPMENT_SCREEN','cutoff':'2026-09-24','source_runs':[49136450867,49138309363,49128732303,49145419838],
+          'hypothesis':'recent 5-session price losers subsequently outperform winners within fixed size regions; no assumption of extreme-small dominance',
+          'pool':'original G on 114 60-session mature month-end cohorts, original total-cap percentiles unchanged; omit only two documented pre-formation terminal admission violations, keep baseline replay and exclusion counts; unknown terminal histories remain unresolved',
+          'regions':['0-5%','5-10%','10-20%','20-30%','30-50%','50-100%'],
+          'signal':'negative 5-session research-close log change, same security and same clean segment, six consecutive active valid observations; volatility is std of prior 20 linked daily returns, requires 21 consecutive active valid observations in same segment; ADV20 from original bridge, all at formation close or earlier',
+          'primary':'20-session original SC01 missing-zero quote outcome; within month and size region OLS of return on reversal percentile (0 to 1) with current 1-percentage-point size-bin fixed effects, within-region ADV20 percentile and 20d volatility percentile; positive coefficient predicts reversal. Six-region primary family, equal month weighting, Bonferroni 95% family intervals.',
+          'secondary':'raw same-month lowest vs highest trailing return quintiles, controlled 20-session observed and pressure variants, 60-session original SC01 quotes, 5/10-session same-segment research-close quote proxy from next session close with missing-zero and full-loss stress; shorter labels are not the same adjusted return source as SC01',
+          'controls':'>=70% eligible feature coverage per region overall, >=60 months with >=30 complete names and each raw extreme quintile >=5; incomplete features excluded from estimation but counted. Fixed rank transforms, no tuning.',
+          'inference':'12-calendar-month moving blocks 10000 draws seed 20261214, no circular wrapping, retain missing months. Primary six simultaneous descriptive Bonferroni intervals; all secondary outputs exploratory; LOO year.',
+          'gate':'RESEARCH_ONLY; BLOCKED_NOT_CERTIFIED; terminal registry incomplete, actual settlements and corporate action data not certified. No account backtest, no holdout, no mathematical model or thresholds optimized.'})
+          a=c.execute("""SELECT * FROM read_parquet('original/position_labels.parquet')
+          WHERE pool='BASIC_TRADABLE' AND factor='TOTAL' AND horizon IN (20,60)""").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          assert not a.duplicated(['canonical','formation_date','horizon']).any()
+          assert pd.to_datetime(a.exit_date).max()<=pd.Timestamp('2026-09-24')
+          p=a[a.horizon.eq(60)].copy()
+          assert len(p)==278915 and p.formation_date.nunique()==114 and p.pctl.le(.10).sum()==27842
+          p['zero']=p.ret_proxy.fillna(0.)
+          p['stress']=p.ret_proxy.fillna(pd.Series(np.where(p.entry_known,-1.,0.),index=p.index))
+          orig=pd.read_csv('original/monthly_cohorts.csv')
+          orig.formation_date=pd.to_datetime(orig.formation_date)
+          orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
+          z=(p[p.pctl.le(.10)].groupby('formation_date')[['zero','stress']].mean()-p.groupby('formation_date')[['zero','stress']].mean()).reset_index()
+          z=z.merge(orig[['formation_date','excess_zero','excess_stress']],on='formation_date',validate='one_to_one')
+          assert len(z)==114
+          for y in ['zero','stress']:np.testing.assert_allclose(z[y],z['excess_'+y],atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'rows':len(p),'months':len(z),'bottom10':int(p.pctl.le(.10).sum())})
+          u=c.execute("SELECT canonical,formation_date,adv20,raw_close,cap_value FROM read_parquet('bridge/p0_positions.parquet') WHERE G").df()
+          u.formation_date=pd.to_datetime(u.formation_date)
+          j=p[['canonical','formation_date','pctl','cap_value']].merge(u,on=['canonical','formation_date'],how='outer',suffixes=('','_u'),indicator=True,validate='one_to_one')
+          assert j._merge.eq('both').all()
+          np.testing.assert_allclose(j.cap_value,j.cap_value_u,atol=1e-10,rtol=0)
+          f=j.drop(columns=['_merge','cap_value_u'])
+          f['region']=pd.cut(f.pctl,[0,.05,.10,.20,.30,.50,1.],labels=bands,include_lowest=True).astype(str)
+          assert f.region.isin(bands).all()
+          bad=pd.read_csv('terminal/KNOWN_ADMISSION_VIOLATIONS.csv',usecols=['canonical','formation_date'])
+          bad.formation_date=pd.to_datetime(bad.formation_date)
+          assert len(bad)==2 and not bad.duplicated().any()
+          f=f.merge(bad.assign(terminal_known=True),on=['canonical','formation_date'],how='left',validate='one_to_one')
+          f['terminal_known']=f.terminal_known.eq(True)
+          assert f.terminal_known.sum()==2
+          f[['canonical','formation_date']].to_parquet('out/formation_keys.parquet',index=False)
+          # Source rows partitioned by actual source code and clean segment;
+          # aliases map only after the lag features have been computed.
+          c.execute("""CREATE TEMP TABLE raw AS SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,research_close,linked_return,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24'""").fetchall()
+          c.execute("""CREATE TEMP TABLE valid AS SELECT * FROM raw
+          WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""").fetchall()
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,trade_date FROM valid GROUP BY 1,2 HAVING count(*)>1)").fetchall()[0][0]==0
+          h=c.execute("""WITH x AS (SELECT *,
+          lag(k,5) OVER w k5,lag(k,20) OVER w k20,
+          lag(research_close,5) OVER w price5,
+          count(*) FILTER(WHERE strict_ok AND tradestatus=1 AND research_close>0 AND isfinite(research_close)) OVER w5 n6,
+          count(*) FILTER(WHERE strict_ok AND tradestatus=1 AND research_close>0 AND isfinite(research_close)) OVER w20 n21,
+          count(linked_return) OVER wret nret,
+          stddev_pop(linked_return) OVER wret vol20
+          FROM valid WINDOW w AS(PARTITION BY code,clean_seg ORDER BY k),
+          w5 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 5 PRECEDING AND CURRENT ROW),
+          w20 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 20 PRECEDING AND CURRENT ROW),
+          wret AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW))
+          SELECT x.canonical,x.trade_date formation_date,x.k formation_k,
+          CASE WHEN k-k5=5 AND n6=6 AND price5>0 THEN ln(research_close/price5) END r5,
+          CASE WHEN k-k20=20 AND n21=21 AND nret=20 AND vol20>0 AND isfinite(vol20) THEN vol20 END vol20
+          FROM x JOIN read_parquet('out/formation_keys.parquet') f ON x.canonical=f.canonical AND x.trade_date=f.formation_date""").df()
+          h.formation_date=pd.to_datetime(h.formation_date)
+          assert not h.duplicated(['canonical','formation_date']).any()
+          f=f.merge(h,on=['canonical','formation_date'],how='left',validate='one_to_one')
+          f['feature_ok']=np.isfinite(f.r5)&np.isfinite(f.vol20)&f.vol20.gt(0)&np.isfinite(f.adv20)&f.adv20.gt(0)&~f.terminal_known
+          report('FEATURE_COVERAGE',f.groupby('region').agg(positions=('canonical','size'),terminal_known=('terminal_known','sum'),complete=('feature_ok','sum')).assign(coverage=lambda x:x.complete/(x.positions-x.terminal_known)).reset_index())
+          f['size_bin']=np.ceil(100*f.pctl-1e-10).astype(int)
+          # Shorter horizon outcomes are separately labeled research-chain proxies.
+          # Exact calendar k and same source code/segment; no forward-fill.
+          short=c.execute("""WITH keys AS (SELECT f.canonical,f.formation_date,v.k formation_k
+          FROM read_parquet('out/formation_keys.parquet') f JOIN valid v ON f.canonical=v.canonical AND f.formation_date=v.trade_date),
+          p AS (SELECT t.canonical,t.formation_date,h.horizon,e.code entry_code,e.clean_seg entry_seg,e.research_close entry_price,
+          x.code exit_code,x.clean_seg exit_seg,x.research_close exit_price,
+          coalesce(e.strict_ok AND e.tradestatus=1 AND e.research_close>0 AND isfinite(e.research_close),false) entry_known,
+          coalesce(x.strict_ok AND x.tradestatus=1 AND x.research_close>0 AND isfinite(x.research_close) AND e.code=x.code AND e.clean_seg=x.clean_seg,false) exit_known
+          FROM keys t CROSS JOIN (VALUES(5),(10)) h(horizon)
+          LEFT JOIN valid e ON t.canonical=e.canonical AND e.k=t.formation_k+1
+          LEFT JOIN valid x ON t.canonical=x.canonical AND x.k=t.formation_k+1+h.horizon)
+          SELECT canonical,formation_date,horizon,entry_known,exit_known,CASE WHEN entry_known AND exit_known THEN exit_price/entry_price-1 END ret_proxy FROM p""").df()
+          short.formation_date=pd.to_datetime(short.formation_date)
+          assert not short.duplicated(['canonical','formation_date','horizon']).any()
+          label=a[['canonical','formation_date','horizon','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit','ret_proxy']].copy()
+          label=label.merge(p[['canonical','formation_date']],on=['canonical','formation_date'],how='inner',validate='many_to_one')
+          assert len(label)==2*len(p)
+          label['source']='SC01_QUOTE'
+          short['source']='CLEAN_LINK_PROXY'
+          short['entry_at_upper_limit']=False;short['exit_at_lower_limit']=False
+          l=pd.concat([label,short],ignore_index=True)
+          l['zero']=l.ret_proxy.fillna(0.)
+          l['known']=l.ret_proxy
+          l['stress']=l.ret_proxy.fillna(pd.Series(np.where(l.entry_known,-1.,0.),index=l.index))
+          l['limit_stress']=np.where(l.entry_at_upper_limit,0.,np.where(l.entry_known&l.exit_at_lower_limit,-1.,l.stress))
+          l.loc[l.source.eq('CLEAN_LINK_PROXY'),'limit_stress']=np.nan
+          l['down10']=(l.stress<=-.10).astype(float)
+          b=f[f.feature_ok].copy()
+          assert not b.duplicated(['canonical','formation_date']).any()
+          b=b.sort_values(['formation_date','region','canonical'])
+          g=b.groupby(['formation_date','region'])
+          for src,dst,asc in [('r5','rev_rank',False),('adv20','adv_rank',True),('vol20','vol_rank',True)]:
+              b[dst]=g[src].rank(method='average',pct=True,ascending=asc)
+          # Highest reversal rank is the recent loser; deterministic rank grouping
+          # is based on the fixed signal and ticker, never subsequent returns.
+          b=b.sort_values(['formation_date','region','r5','canonical'])
+          g=b.groupby(['formation_date','region'])
+          rank=g.cumcount();n=g.canonical.transform('size')
+          b['tail']=np.where(rank<n//5,'LOSER',np.where(rank>=n-n//5,'WINNER','MIDDLE'))
+          d=l.merge(b[['canonical','formation_date','region','size_bin','r5','vol20','adv20','rev_rank','adv_rank','vol_rank','tail']],on=['canonical','formation_date'],how='inner',validate='many_to_one')
+          d.to_parquet(O/'diagnostic_panel.parquet',index=False)
+          rows=[]
+          for (date,region,horizon),x in d.groupby(['formation_date','region','horizon']):
+              for y in ['zero','known','stress','limit_stress','down10']:
+                  t=x[np.isfinite(x[y])].copy()
+                  lose=t[t.tail.eq('LOSER')];win=t[t.tail.eq('WINNER')]
+                  if len(t)<30 or min(len(lose),len(win))<5:continue
+                  # Within exact 1pp current size bins, partial out fixed effects,
+                  # then regress on signal and the two rank controls.
+                  cols=['rev_rank','adv_rank','vol_rank',y]
+                  v=t[cols]-t.groupby('size_bin')[cols].transform('mean')
+                  X=v[cols[:3]].to_numpy(float);Y=v[y].to_numpy(float)
+                  coef,res,rank,s=np.linalg.lstsq(X,Y,rcond=None)
+                  if rank<3:continue
+                  rows.append({'month':date,'region':region,'horizon':int(horizon),'metric':y,'n':len(t),
+                  'n_loser':len(lose),'n_winner':len(win),'loser':lose[y].mean(),'winner':win[y].mean(),
+                  'raw_diff':lose[y].mean()-win[y].mean(),'controlled_beta':coef[0],
+                  'signal_ic':t.rev_rank.corr(t[y],method='spearman')})
+          m=pd.DataFrame(rows)
+          report('monthly',m,6)
+          report('RAW_AND_CONTROLLED',m.groupby(['region','horizon','metric']).agg(months=('month','size'),mean_n=('n','mean'),loser=('loser','mean'),winner=('winner','mean'),raw_diff=('raw_diff','mean'),controlled_beta=('controlled_beta','mean'),signal_ic=('signal_ic','mean')).reset_index(),120)
+          months=pd.period_range(p.formation_date.min(),p.formation_date.max(),freq='M');N=len(months);L=12
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for (region,horizon,metric),x in m.groupby(['region','horizon','metric']):
+              for col in ['controlled_beta','raw_diff']:
+                  v=x.set_index(x.month.dt.to_period('M'))[col].reindex(months).to_numpy(float)
+                  nn=int(np.isfinite(v).sum());lo=hi=lo6=hi6=np.nan
+                  if nn>=60:
+                      z=v[ix];cnt=np.isfinite(z).sum(axis=1)
+                      avg=np.divide(np.nansum(z,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                      lo,hi,lo6,hi6=np.nanquantile(avg,[.025,.975,.025/6,1-.025/6])
+                  stats.append({'region':region,'horizon':int(horizon),'metric':metric,'stat':col,'months':nn,'mean':float(np.nanmean(v)) if nn else np.nan,'lower95':lo,'upper95':hi,'lower_family95':lo6,'upper_family95':hi6})
+                  if horizon==20 and metric=='zero':
+                      for yr in sorted(x.month.dt.year.unique()):
+                          loo.append({'region':region,'stat':col,'excluded_year':int(yr),'mean':x.loc[x.month.dt.year.ne(yr),col].mean()})
+          s=pd.DataFrame(stats)
+          report('bootstrap',s,5);report('leave_one_year_out',pd.DataFrame(loo),8)
+          primary=s[(s.horizon==20)&(s.metric=='zero')&(s.stat=='controlled_beta')].copy()
+          cov=f.groupby('region').agg(total=('canonical','size'),bad=('terminal_known','sum'),ok=('feature_ok','sum')).reset_index()
+          cov['feature_coverage']=cov.ok/(cov.total-cov.bad)
+          primary=primary.merge(cov[['region','feature_coverage']],on='region',how='right',validate='one_to_one')
+          primary['support_pass']=primary.months.ge(60)&primary.feature_coverage.ge(.70)
+          report('PRIMARY_FAMILY',primary)
+          report('SHORT_HORIZON',s[(s.horizon.isin([5,10]))&(s.metric=='zero')&(s.stat=='controlled_beta')])
+          report('PRESSURE',s[(s.horizon.eq(20))&(s.metric.isin(['stress','limit_stress','down10']))&(s.stat=='controlled_beta')])
+          emit('STATUS',{'status':'R01_DEVELOPMENT_SCREEN_COMPLETE','primary_regions':len(primary),'support_pass_regions':int(primary.support_pass.sum()),
+          'positive_family_interval_regions':int((primary.support_pass&primary.lower_family95.gt(0)).sum()),'known_terminal_exclusions':int(f.terminal_known.sum()),
+          'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24','note':'No region selected for trading. Shorter linked-price proxies and original adjusted-price proxies are different sources. No fee or fill certification, no sealed samples.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r01-reversal
+          path: out/
+          retention-days: 30
