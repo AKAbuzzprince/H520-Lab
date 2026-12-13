@@ -1,0 +1,208 @@
+name: SC-Alpha R04B dynamic size membership attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r04b-membership.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r03-price-elasticity
+          run-id: 49147605131
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify frozen development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in prior clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s prior/response_panel.parquet
+          test -s clean/clean_candidate_v12.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Conditional mechanical rebalancing attribution
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24');c=duckdb.connect()
+          c.execute("SET threads=4").fetchall()
+          c.execute("SET memory_limit='5GB'").fetchall()
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'R04B_CONDITIONAL_DYNAMIC_MEMBERSHIP_ATTRIBUTION','cutoff':'2026-09-24',
+          'sources':[49147605131,49128732303,49134639260],'source_artifacts':[16690566196,16682277244,16684462723],
+          'scope':'same R03 formation universe; same conditional complete 21-mark paths as R04A, plus valid unconflicted cap at formation and rebalance signal. No entry of new securities outside initial universe.',
+          'timing':'initial region membership is frozen R03; signal at entry+9 exchange sessions, use actual reported total cap then; at entry+10 close reset equal weights within each updated rank region, hold to entry+20 close. Same number of positions as initial region, canonical tie-break. No same-close signal execution.',
+          'cap':'Qlib total_mv if valid, HF fallback otherwise; exclude disagreement_10bp, no stale fill. Source vintage and cap units not independently certified. Formation cap rank agreement reported, not used to optimize.',
+          'primary':'dynamic membership reset versus fixed membership reset at same day10 close, equal initial wealth, 75.2bp per one-way turnover (half L1 weight change), same regional name counts. Six-region Bonferroni descriptive intervals. Gross, 50/100bp sensitivity secondary.',
+          'bias':'complete future quote paths are ex-post conditioning; same support on both arms, report attrition and initial-rank agreement. This is attribution, NOT ex-ante strategy, not survivorship-free, no account returns, no new signal selection. No actual limits, lot sizes, fills or legal settlements.',
+          'inference':'114 calendar months, equal identifiable monthly means, >=30 names and >=70% region coverage, >=60 months, 10000 non-circular 12-month moving blocks seed20261214.',
+          'gate':'RESEARCH_ONLY; BLOCKED_NOT_CERTIFIED; no holdout, no account simulation.'})
+          d=pd.read_parquet('prior/response_panel.parquet',columns=['canonical','formation_date','region','zero','net_limit','entry_known','exit_known','entry_at_upper_limit','exit_at_lower_limit'])
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==275320 and d.formation_date.nunique()==114 and not d.duplicated(['canonical','formation_date']).any()
+          assert d.formation_date.max()<cut
+          d=d.sort_values(['formation_date','canonical']).reset_index(drop=True)
+          d['pid']=np.arange(len(d),dtype=np.int64)
+          d[['pid','canonical','formation_date']].to_parquet(O/'keys.parquet',index=False)
+          c.execute("""CREATE TEMP TABLE valid AS WITH raw AS (
+          SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,research_close,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24')
+          SELECT * FROM raw WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END""").fetchall()
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,k FROM valid GROUP BY 1,2 HAVING count(*)>1)").fetchall()[0][0]==0
+          c.execute("""CREATE TEMP TABLE entry_keys AS SELECT f.pid,f.canonical,f.formation_date,v.k+1 ek
+          FROM read_parquet('out/keys.parquet') f JOIN valid v ON f.canonical=v.canonical AND f.formation_date=v.trade_date""").fetchall()
+          assert c.execute("SELECT count(*) FROM entry_keys").fetchall()[0][0]==len(d)
+          assert c.execute("SELECT max(ek+20)<=(SELECT max(k) FROM valid) FROM entry_keys").fetchall()[0][0]
+          # Return exactly 21 calendar slots per position. Missing or cross-segment
+          # marks stay null, with no look-ahead interpolation or ranking changes.
+          x=c.execute("""SELECT f.pid,j.off,
+          CASE WHEN e.strict_ok AND e.tradestatus=1 AND e.research_close>0 AND isfinite(e.research_close)
+          AND v.strict_ok AND v.tradestatus=1 AND v.research_close>0 AND isfinite(v.research_close)
+          AND e.code=v.code AND e.clean_seg=v.clean_seg
+          THEN v.research_close/e.research_close END AS relative_price
+          FROM entry_keys f CROSS JOIN range(21) j(off)
+          LEFT JOIN valid e ON f.canonical=e.canonical AND e.k=f.ek
+          LEFT JOIN valid v ON f.canonical=v.canonical AND v.k=f.ek+j.off
+          ORDER BY f.pid,j.off""").df()
+          assert len(x)==21*len(d)
+          assert np.array_equal(x.pid.to_numpy().reshape(-1,21)[:,0],d.pid.to_numpy())
+          assert np.array_equal(x.off.to_numpy().reshape(-1,21),np.tile(np.arange(21),(len(d),1)))
+          marks=x.relative_price.to_numpy(float).reshape(-1,21)
+          del x
+          good=np.isfinite(marks).all(axis=1)&(marks>0).all(axis=1)
+          assert np.allclose(marks[good,0],1.,atol=1e-12,rtol=0)
+          d['complete_path']=good
+          d['missing_marks']=np.sum(~np.isfinite(marks),axis=1)
+          d['chain20']=marks[:,20]-1
+          both=good&d.entry_known&d.exit_known
+          absdiff=np.abs(d.loc[both,'chain20']-d.loc[both,'zero'])
+          emit('PATH_AUDIT',{'positions':len(d),'complete_paths':int(good.sum()),'excluded_paths':int((~good).sum()),
+          'complete_with_original_known':int(both.sum()),'chain_vs_original_quote_abs_diff_median':float(absdiff.median()),
+          'chain_vs_original_quote_abs_diff_p99':float(absdiff.quantile(.99)),
+          'note':'Sources differ; this is a discrepancy diagnostic, not a certified return replay.'})
+          # Cap values at formation and signal date only; match exchange-effective code.
+          cap=c.execute("""WITH cap AS (
+          SELECT code,trade_date,CASE WHEN q_ok THEN qlib_total_mv_reported WHEN h_ok THEN hf_total_mv_reported END AS mv
+          FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24'
+          AND NOT disagreement_10bp)
+          SELECT f.pid,cf.mv AS cap_formation,cs.mv AS cap_signal,vs.trade_date signal_date
+          FROM entry_keys f
+          JOIN valid vf ON f.canonical=vf.canonical AND vf.k=f.ek-1
+          LEFT JOIN valid vs ON f.canonical=vs.canonical AND vs.k=f.ek+9
+          LEFT JOIN cap cf ON vf.code=cf.code AND vf.trade_date=cf.trade_date
+          LEFT JOIN cap cs ON vs.code=cs.code AND vs.trade_date=cs.trade_date
+          ORDER BY f.pid""").df()
+          assert len(cap)==len(d) and cap.pid.is_unique
+          assert pd.to_datetime(cap.signal_date).dropna().le(cut).all()
+          d=d.merge(cap,on='pid',how='left',validate='one_to_one')
+          d['cap_ok']=np.isfinite(d.cap_formation)&d.cap_formation.gt(0)&np.isfinite(d.cap_signal)&d.cap_signal.gt(0)
+          d['common']=d.complete_path&d.cap_ok
+          cov=d.groupby('region').agg(n=('pid','size'),complete=('complete_path','sum'),cap_ok=('cap_ok','sum'),common=('common','sum')).reset_index()
+          cov['coverage']=cov.common/cov.n
+          report('COVERAGE',cov)
+          report('ATTRITION',d.groupby(['region','common','formation_date']).agg(n=('pid','size'),original_zero=('zero','mean'),original_limit_net=('net_limit','mean')).reset_index().groupby(['region','common']).agg(months=('formation_date','nunique'),n=('n','sum'),original_zero=('original_zero','mean'),original_limit_net=('original_limit_net','mean')).reset_index())
+          regions=['00_05','05_10','10_20','20_30','30_50','50_100']
+          rows=[];flows=[];agreement=[]
+          for date,x in d.groupby('formation_date',sort=True):
+              z=x[x.common].copy()
+              n=z.groupby('region').size().reindex(regions,fill_value=0).to_numpy(int)
+              if n.min()<30:continue
+              # Region sizes fixed by original membership in the common sample.
+              ranks=np.repeat(regions,n)
+              initial=z.sort_values(['cap_formation','canonical']).assign(formation_rank_region=ranks)
+              agreement.append({'month':date,'n':len(z),'formation_rank_agreement':float(initial.region.eq(initial.formation_rank_region).mean())})
+              z=z.sort_values(['cap_signal','canonical']).assign(dynamic_region=ranks)
+              assert z.groupby('dynamic_region').size().reindex(regions).eq(pd.Series(n,index=regions)).all()
+              for (old,new),g in z.groupby(['region','dynamic_region']):
+                  flows.append({'month':date,'old_region':old,'new_region':new,'n':len(g)})
+              for rg in regions:
+                  old=z.loc[z.region.eq(rg),'pid'].to_numpy(int)
+                  new=z.loc[z.dynamic_region.eq(rg),'pid'].to_numpy(int)
+                  assert len(old)==len(new) and len(old)>=30
+                  N=len(old);A=marks[old];B=marks[new]
+                  first=float(A[:,10].mean())
+                  hold=float(A[:,20].mean()-1)
+                  last_fixed=float((A[:,20]/A[:,10]).mean())
+                  last_dynamic=float((B[:,20]/B[:,10]).mean())
+                  drift=pd.Series(A[:,10]/A[:,10].sum(),index=old)
+                  fixed=pd.Series(1/N,index=old);dynamic=pd.Series(1/N,index=new)
+                  tf=float(.5*drift.sub(fixed,fill_value=0).abs().sum())
+                  td=float(.5*drift.sub(dynamic,fill_value=0).abs().sum())
+                  replaced=1-len(np.intersect1d(old,new))/N
+                  assert 0<=tf<=1+1e-12 and 0<=td<=1+1e-12
+                  gf=first*last_fixed-1;gd=first*last_dynamic-1
+                  for bp in [0,50,75.2,100]:
+                      nf=first*(1-tf*bp/10000)*last_fixed-1
+                      nd=first*(1-td*bp/10000)*last_dynamic-1
+                      rows.append({'month':date,'region':rg,'cost_bp':bp,'original_n':int(x.region.eq(rg).sum()),'common_n':N,
+                      'hold':hold,'fixed_gross':gf,'dynamic_gross':gd,'fixed_net':nf,'dynamic_net':nd,
+                      'fixed_increment':nf-hold,'membership_increment':nd-nf,'total_increment':nd-hold,
+                      'fixed_turnover':tf,'dynamic_turnover':td,'replacement_fraction':replaced})
+          m=pd.DataFrame(rows);assert len(m)>0
+          report('monthly',m,5);report('membership_flows',pd.DataFrame(flows),5)
+          report('FORMATION_RANK_AGREEMENT',pd.DataFrame(agreement),5)
+          cols=['hold','fixed_net','dynamic_net','fixed_increment','membership_increment','total_increment','fixed_turnover','dynamic_turnover','replacement_fraction']
+          report('SUMMARY',m.groupby(['region','cost_bp'])[cols].mean().reset_index(),24)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M');N=len(months);L=12
+          assert N==114
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[]
+          for (region,bp),x in m.groupby(['region','cost_bp']):
+              for metric in ['membership_increment','fixed_increment','total_increment']:
+                  v=x.set_index(x.month.dt.to_period('M'))[metric].reindex(months).to_numpy(float)
+                  nn=int(np.isfinite(v).sum());lo=hi=lo6=hi6=np.nan
+                  if nn>=60:
+                      zz=v[ix];cnt=np.isfinite(zz).sum(axis=1)
+                      aa=np.divide(np.nansum(zz,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                      lo,hi,lo6,hi6=np.nanquantile(aa,[.025,.975,.025/6,1-.025/6])
+                  stats.append({'region':region,'cost_bp':float(bp),'metric':metric,'months':nn,'mean':float(np.nanmean(v)) if nn else np.nan,
+                  'lower95':lo,'upper95':hi,'lower_family95':lo6,'upper_family95':hi6})
+          ss=pd.DataFrame(stats);report('bootstrap',ss,5)
+          primary=ss[ss.cost_bp.eq(75.2)&ss.metric.eq('membership_increment')].merge(cov,on='region',how='right',validate='one_to_one')
+          primary['support_pass']=primary.months.ge(60)&primary.coverage.ge(.70)
+          report('PRIMARY_FAMILY',primary)
+          emit('STATUS',{'status':'R04B_CONDITIONAL_ATTRIBUTION_COMPLETE','regions':len(primary),'support_pass_regions':int(primary.support_pass.sum()),
+          'positive_family_interval_regions':int((primary.support_pass&primary.lower_family95.gt(0)).sum()),
+          'complete_path_conditioned':True,'account_backtests':0,'alpha_validated':False,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Conditional size reranking within a frozen initial universe; not replication of a commercial index or an executable strategy.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r04b-membership
+          path: out/
+          retention-days: 30
