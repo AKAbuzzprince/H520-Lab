@@ -1,0 +1,177 @@
+name: SC20K SC-04A rank retention and replacement
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc04a-rank-retention.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify frozen input
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          test -s prior/position_labels.parquet
+          test -s prior/monthly_cohorts.csv
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Rank transition and conditional return diagnostics
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=50):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          protocol={'stage':'SC04A_EXPLORATORY','cutoff':'2026-09-24','source_run':49136450867,'source_artifact':16684859579,
+          'pool':'original BASIC_TRADABLE TOTAL ranks, no reranking or quality filter',
+          'states':'previous calendar month G bottom10 and current G bottom10=STAY; previous G other90 and current bottom10=NEW; previous bottom10 and current 10-20%=BUFFER; previous bottom10 and current >20%=OUTSIDE; prior absent from G recorded separately',
+          'primary':'60-session STAY minus NEW return, missing-zero, current month exact original 1-percentage-point size rank bins, >=3 per group per bin, weighted by STAY count and equal month weighting; >=60 months and >=70% STAY support for formal interpretation',
+          'secondary':'unmatched STAY vs NEW; BUFFER minus NEW comparison (not size controlled, evaluates replacement opportunity cost); other horizons descriptive on common mature months; observed, exit-loss stress, entry-upper-limit cash and combined limit stress; -10% stress loss frequency',
+          'transition':'adjacent calendar formation months, previous bottom10 names carried forward for membership audit; absent current G not considered executable sale or zero-return',
+          'friction':'illustrative 75.2bp extra round-trip cost on replacement only, sensitivity 0/30/75.2/100bp fixed before run; not actual fills or account returns',
+          'inference':'12 calendar-month moving block bootstrap 10000 seed 20261214, 95% descriptive interval, no holdout or parameter selection',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; no account backtests, no actual turnover cost or execution claims; optional mathematical models deferred'}
+          emit('manifest',protocol)
+          c.execute("""CREATE TEMP VIEW l AS SELECT * FROM read_parquet('prior/position_labels.parquet') WHERE pool='BASIC_TRADABLE' AND factor='TOTAL'""")
+          assert c.execute("SELECT count(*) FROM l WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          assert c.execute("SELECT count(*) FROM (SELECT canonical,formation_date,horizon FROM l GROUP BY 1,2,3 HAVING count(*)>1)").fetchone()[0]==0
+          a=c.execute("SELECT * FROM l").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          a['month']=a.formation_date.dt.to_period('M')
+          a['small']=a.pctl<=.10
+          a['zero']=a.ret_proxy.fillna(0.)
+          a['known']=a.ret_proxy
+          a['stress']=a.ret_proxy.fillna(pd.Series(np.where(a.entry_known,-1.,0.),index=a.index))
+          a['entry_cash']=np.where(a.entry_at_upper_limit,0.,a.zero)
+          a['limit_stress']=np.where(a.entry_at_upper_limit,0.,np.where(a.entry_known & a.exit_at_lower_limit,-1.,a.stress))
+          a['down10']=(a.stress<=-.10).astype(float)
+          outcomes=['zero','known','stress','entry_cash','limit_stress','down10']
+          p=a[a.horizon.eq(60)]
+          assert len(p)==278915 and p.small.sum()==27842
+          orig=pd.read_csv('prior/monthly_cohorts.csv')
+          orig.formation_date=pd.to_datetime(orig.formation_date)
+          orig=orig[(orig.pool=='BASIC_TRADABLE')&(orig.factor=='TOTAL')&(orig.horizon==60)&(orig.grp=='BOTTOM10')]
+          rr=(p[p.small].groupby('formation_date')[['zero','known','stress']].mean()-p.groupby('formation_date')[['zero','known','stress']].mean()).reset_index()
+          z=rr.merge(orig[['formation_date','excess_zero','excess_known','excess_stress']],on='formation_date',validate='one_to_one')
+          assert len(z)==len(rr)==len(orig)==114
+          for v in ['zero','known','stress']:np.testing.assert_allclose(z[v],z['excess_'+v],atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'months':len(z),'positions':len(p),'bottom10':int(p.small.sum())})
+          # Use the longest available formation calendar (20-session labels), not horizon-specific future availability.
+          f=a[a.horizon.eq(20)][['canonical','month','formation_date','pctl','small']].copy()
+          assert not f.duplicated(['canonical','month']).any()
+          prior=f[['canonical','month','pctl','small']].copy()
+          prior['month']+=1
+          prior=prior.rename(columns={'pctl':'previous_rank','small':'previous_small'})
+          q=f.merge(prior,on=['canonical','month'],how='left',validate='one_to_one')
+          q['state']=np.select([q.small&q.previous_small.eq(True),q.small&q.previous_small.eq(False),q.small&q.previous_rank.isna(),q.previous_small.eq(True)&q.pctl.gt(.10)&q.pctl.le(.20),q.previous_small.eq(True)&q.pctl.gt(.20)],['STAY','NEW','PRIOR_ABSENT','BUFFER','OUTSIDE'],default='OTHER')
+          prev=f[f.small][['canonical','month']].copy();prev['month']+=1
+          available=set(f.month)
+          prev=prev[prev.month.isin(available)]
+          tr=prev.merge(q[['canonical','month','state']],on=['canonical','month'],how='left',validate='one_to_one')
+          tr['state']=tr.state.fillna('CURRENT_ABSENT')
+          counts=tr.groupby(['month','state']).size().unstack(fill_value=0).reindex(columns=['STAY','BUFFER','OUTSIDE','CURRENT_ABSENT'],fill_value=0)
+          counts['previous_bottom10']=counts.sum(axis=1)
+          counts['stay_fraction']=counts.STAY/counts.previous_bottom10
+          counts['buffer_fraction']=(counts.STAY+counts.BUFFER)/counts.previous_bottom10
+          counts.index=counts.index.astype(str)
+          report('TRANSITIONS',counts.reset_index(),12)
+          emit('TRANSITION_SUMMARY',{'months':len(counts),'prior_positions':int(counts.previous_bottom10.sum()),'monthly_mean_retained10':float(counts.stay_fraction.mean()),'monthly_mean_retained20':float(counts.buffer_fraction.mean()),'current_absent':int(counts.CURRENT_ABSENT.sum())})
+          d=a.merge(q[['canonical','month','previous_rank','state']],on=['canonical','month'],how='left',validate='many_to_one')
+          assert d.state.notna().all()
+          d['size_bin']=np.ceil(100*d.pctl-1e-10).astype(int)
+          d=d[d.state.isin(['STAY','NEW','PRIOR_ABSENT','BUFFER','OUTSIDE'])].copy()
+          report('STATE_SUPPORT',d.groupby(['horizon','state']).agg(positions=('canonical','size'),months=('formation_date','nunique'),known=('ret_proxy','count')).reset_index())
+          levels=d.groupby(['horizon','formation_date','state'])[outcomes].mean().reset_index()
+          report('STATE_LEVELS',levels.groupby(['horizon','state'])[outcomes].mean().reset_index(),30)
+          raw=[];matched=[];support=[]
+          for h,x in d.groupby('horizon'):
+              s=x[x.state.eq('STAY')];n=x[x.state.eq('NEW')]
+              elig=len(s)
+              cells=x[x.state.isin(['STAY','NEW'])].groupby(['formation_date','size_bin','state']).agg(n=('canonical','size'),**{v:(v,'mean') for v in outcomes}).reset_index()
+              cs=cells[cells.state.eq('STAY')].drop(columns='state')
+              cn=cells[cells.state.eq('NEW')].drop(columns='state')
+              j=cs.merge(cn,on=['formation_date','size_bin'],suffixes=('_s','_n'))
+              j=j[(j.n_s>=3)&(j.n_n>=3)].copy()
+              support.append({'horizon':int(h),'STAY_eligible':elig,'STAY_supported':int(j.n_s.sum()),'coverage':float(j.n_s.sum()/elig) if elig else None,'months':int(j.formation_date.nunique())})
+              for v in outcomes:j[v]=(j[v+'_s']-j[v+'_n'])*j.n_s
+              for month,g in j.groupby('formation_date'):
+                  for v in outcomes:
+                      valid=g[v].notna()
+                      matched.append({'horizon':int(h),'month':month,'comparison':'MATCHED_STAY_MINUS_NEW','metric':v,'difference':g.loc[valid,v].sum()/g.loc[valid,'n_s'].sum() if valid.any() else np.nan,'n_left':int(g.n_s.sum()),'n_right':int(g.n_n.sum())})
+              for month,g in x.groupby('formation_date'):
+                  for left,right in [('STAY','NEW'),('BUFFER','NEW')]:
+                      l=g[g.state.eq(left)];r=g[g.state.eq(right)]
+                      if min(len(l),len(r))<10:continue
+                      for v in outcomes:
+                          raw.append({'horizon':int(h),'month':month,'comparison':left+'_MINUS_'+right,'metric':v,'difference':l[v].mean()-r[v].mean(),'n_left':len(l),'n_right':len(r)})
+          report('MATCHED_SUPPORT',pd.DataFrame(support))
+          result=pd.DataFrame(raw+matched,columns=['horizon','month','comparison','metric','difference','n_left','n_right'])
+          report('monthly_comparisons',result,6)
+          report('COMPARISON_MEANS',result.groupby(['horizon','comparison','metric']).difference.agg(months='count',mean='mean').reset_index(),100)
+          common=set.intersection(*(set(result[result.horizon.eq(h)].month) for h in [20,60,120,250]))
+          report('COMMON_MONTH_COMPARISONS',result[result.month.isin(common)].groupby(['horizon','comparison','metric']).difference.agg(months='count',mean='mean').reset_index(),100)
+          m=result[result.horizon.eq(60)]
+          months=pd.period_range(p.formation_date.min(),p.formation_date.max(),freq='M')
+          N=len(months);L=12;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for (comparison,metric),g in m.groupby(['comparison','metric']):
+              s=g.set_index(pd.DatetimeIndex(g.month).to_period('M')).difference
+              assert s.index.is_unique
+              v=s.reindex(months).to_numpy(float);n=int(np.isfinite(v).sum())
+              lo=hi=np.nan
+              if n>=60:
+                  vv=v[ix];cnt=np.isfinite(vv).sum(axis=1)
+                  means=np.divide(np.nansum(vv,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                  lo,hi=np.nanquantile(means,[.025,.975])
+              stats.append({'comparison':comparison,'metric':metric,'months':n,'mean':float(np.nanmean(v)) if n else np.nan,'lower95':lo,'upper95':hi})
+              for year in sorted(g.month.dt.year.unique()):
+                  zz=g[g.month.dt.year.ne(year)]
+                  loo.append({'comparison':comparison,'metric':metric,'excluded_year':int(year),'mean':zz.difference.mean()})
+          b=pd.DataFrame(stats,columns=['comparison','metric','months','mean','lower95','upper95'])
+          report('BOOTSTRAP',b);report('leave_one_year_out',pd.DataFrame(loo),8)
+          friction=[]
+          for row in b[b.metric.isin(['zero','stress','entry_cash','limit_stress'])].itertuples():
+              for bp in [0,30,75.2,100]:
+                  friction.append({'comparison':row.comparison,'metric':row.metric,'extra_replacement_cost_bp':bp,'retention_minus_replacement_proxy':row.mean+bp/10000})
+          report('FRICTION_SENSITIVITY',pd.DataFrame(friction),48)
+          d[['canonical','formation_date','horizon','pctl','previous_rank','state','entry_date','exit_date','entry_known','exit_known','ret_proxy']].to_parquet(O/'rank_transition_labels.parquet',index=False)
+          primary=b[(b.comparison=='MATCHED_STAY_MINUS_NEW')&(b.metric=='zero')]
+          cov=next(x['coverage'] for x in support if x['horizon']==60)
+          def val(x):return float(x) if pd.notna(x) and np.isfinite(x) else None
+          r=None
+          if len(primary):
+              row=primary.iloc[0];r={'months':int(row.months),'mean':val(row['mean']),'interval':[val(row.lower95),val(row.upper95)]}
+          status={'status':'DESCRIPTIVE_COMPLETE' if r and r['months']>=60 and cov is not None and cov>=.70 else 'INSUFFICIENT_MATCH_SUPPORT',
+          'primary':r,'matched_support':cov,'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24','note':'Same-date conditional quote proxy, not an implementable hold/sell strategy; rank buffer uses percentiles, not 15-stock account rule.'}
+          emit('STATUS',status)
+          (O/'verdict.md').write_text('# SC04A\n\n'+json.dumps(status,ensure_ascii=False,indent=2)+'\n')
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc04a-rank-retention
+          path: out/
+          retention-days: 30
