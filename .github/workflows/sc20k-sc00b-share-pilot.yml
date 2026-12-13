@@ -1,0 +1,109 @@
+name: SC20K SC-00B CNINFO share event pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc00b-share-pilot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00-gate0
+          run-id: 49133183346
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Verify audit artifacts
+        run: |
+          set -euo pipefail
+          (cd baseline && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check akshare pandas pyarrow
+          mkdir -p pilot
+          python -m pip freeze > pilot/environment.txt
+      - name: Bounded official-source connector feasibility check
+        run: |
+          set -euo pipefail
+          cat > pilot/probe.py <<'PY'
+          import pandas as pd, json, inspect, subprocess, sys, time, hashlib, re
+          from pathlib import Path
+          O=Path('pilot')
+          cutoff=pd.Timestamp('2026-09-24')
+          if len(sys.argv)>1:
+              import akshare as ak
+              code,start,end,path=sys.argv[1:]
+              fn=ak.stock_share_change_cninfo
+              d=fn(symbol=code,start_date=start,end_date=end)
+              # Do not persist rows outside requested development date range.
+              date_col=next((x for x in ['变动日期','股本变动日期'] if x in d.columns),None)
+              ann_col=next((x for x in ['公告日期','公告时间','发布日期'] if x in d.columns),None)
+              schema={'columns':list(d.columns),'signature':str(inspect.signature(fn)),'version':getattr(ak,'__version__','unknown'),'rows':len(d),'date_column':date_col,'announcement_column':ann_col}
+              if not date_col:
+                  print(json.dumps(schema,ensure_ascii=False));sys.exit(0)
+              dates=pd.to_datetime(d[date_col],errors='coerce')
+              valid=dates.notna()&(dates<=pd.Timestamp(end))&(dates>=pd.Timestamp(start))
+              if ann_col:
+                  ad=pd.to_datetime(d[ann_col],errors='coerce')
+                  valid &= ad.notna()&(ad<=pd.Timestamp(end))
+              d=d.loc[valid].copy()
+              d.to_csv(path,index=False)
+              schema.update({'retained':len(d),'filtered':int((~valid).sum()),'first':str(dates[valid].min().date()) if valid.any() else None,'last':str(dates[valid].max().date()) if valid.any() else None})
+              print(json.dumps(schema,ensure_ascii=False));sys.exit(0)
+          x=pd.read_csv('baseline/delisted_cap_coverage.csv')
+          x['delist_date']=pd.to_datetime(x.delist_date)
+          missing=x[x.cap_rows==0].sort_values(['delist_date','code'])
+          # Date-stratified deterministic pilot; select 3 per chronological quartile, no returns.
+          targets=[]
+          for group in range(4):
+              lo=group*len(missing)//4;hi=(group+1)*len(missing)//4
+              for r in missing.iloc[lo:hi].head(3).itertuples():
+                  targets.append({'code':r.code,'cohort':'DELISTED_NO_CAP','end':min(r.delist_date,cutoff).strftime('%Y%m%d')})
+          for code in ['sz.000001','sh.600000','sz.000002','sh.600519','sh.600506','sz.000011']:
+              targets.append({'code':code,'cohort':'CONTROL','end':'20260924'})
+          pd.DataFrame(targets).to_csv(O/'targets.csv',index=False)
+          out=[]
+          for t in targets:
+              code=t['code'].split('.')[1]
+              p=O/(t['code']+'.csv')
+              z={**t,'start':'19900101','status':'UNKNOWN'}
+              try:
+                  q=subprocess.run([sys.executable,__file__,code,'19900101',t['end'],str(p)],capture_output=True,text=True,timeout=38)
+                  if q.returncode!=0:
+                      z.update(status='ERROR',detail=q.stderr[-1200:])
+                  else:
+                      j=json.loads(q.stdout.strip().splitlines()[-1]);z.update(j)
+                      z['status']='RETRIEVED' if j.get('retained',0)>0 else 'NO_USABLE_ROWS'
+              except subprocess.TimeoutExpired:z.update(status='TIMEOUT')
+              except Exception as e:z.update(status='ERROR',detail=str(e)[:600])
+              out.append(z);print('SC00B_PROBE',json.dumps(z,ensure_ascii=False),flush=True)
+              (O/'probe_results.json').write_text(json.dumps(out,ensure_ascii=False,indent=2))
+              time.sleep(1)
+          # Compare known historical share anchors, NOT infer units or certify source on a fit.
+          p=O/'sz.000001.csv'
+          if p.exists():
+              d=pd.read_csv(p)
+              date_col=next((x for x in ['变动日期','股本变动日期'] if x in d),None)
+              if date_col and '总股本' in d:
+                  d['d']=pd.to_datetime(d[date_col],errors='coerce')
+                  rows=[]
+                  for date,hf in [('2017-01-26',1717041.1366),('2019-12-31',1940591.8198),('2023-12-29',1940591.8198),('2025-12-31',1940591.8198)]:
+                      a=d[d.d<=pd.Timestamp(date)]
+                      if a.empty:continue
+                      a=a[a.d==a.d.max()]
+                      rows.append({'date':date,'hf_total_share_reported':hf,'cninfo_latest_event_date':str(a.d.iloc[0].date()),'cninfo_total_share_reported':a['总股本'].astype(str).tolist(),'unit_certified':False})
+                  (O/'anchor_comparison.json').write_text(json.dumps(rows,ensure_ascii=False,indent=2));print('SC00B_ANCHORS',json.dumps(rows,ensure_ascii=False),flush=True)
+          summary={'targets':len(out),'delisted_targets':sum(x['cohort']=='DELISTED_NO_CAP' for x in out),'retrieved':sum(x['status']=='RETRIEVED' for x in out),'delisted_retrieved':sum(x['status']=='RETRIEVED' and x['cohort']=='DELISTED_NO_CAP' for x in out),'control_retrieved':sum(x['status']=='RETRIEVED' and x['cohort']=='CONTROL' for x in out),'gate':'BLOCKED_NOT_CERTIFIED','strategy_runs':0,'cutoff':'2026-09-24','limits':'connectivity and schema probe only; no validation of full historical share event sequence or economic effective date, units, announcement version chain, delisting terminal coverage, or five PIT financial fields. No synthetic forward-fill or returns.'}
+          print('SC00B_SUMMARY',json.dumps(summary),flush=True)
+          (O/'summary.json').write_text(json.dumps(summary,indent=2))
+          PY
+          python -u pilot/probe.py
+          (cd pilot && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc00b-share-pilot
+          path: pilot/
