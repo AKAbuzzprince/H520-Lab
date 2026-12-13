@@ -74,7 +74,7 @@ jobs:
               a=a[pd.MultiIndex.from_frame(a[['date','industry']]).isin(good)].reset_index(drop=True)
               t=a['T'].to_numpy(np.int8)
               assert len(a) and (t==1).any() and (t==0).any()
-              X=a[features].to_numpy(float)
+              X=a[features].to_numpy(dtype=float,copy=True)
               means=a.groupby(['date','industry'])[features].transform('mean').to_numpy(float)
               X-=means;del means
               scale=X.std(axis=0);assert (scale>1e-10).all();X/=scale
