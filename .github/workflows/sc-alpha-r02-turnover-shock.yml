@@ -1,0 +1,177 @@
+name: SC-Alpha R02 turnover shock and repair
+on:
+  push:
+    paths:
+      - '.github/workflows/sc-alpha-r02-turnover-shock.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc-alpha-r01-reversal
+          run-id: 49146462741
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in prior clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s prior/diagnostic_panel.parquet
+          test -s clean/clean_candidate_v12.parquet
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Cross-sectional turnover expansion diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          c=duckdb.connect()
+          c.execute("SET threads=4").fetchall()
+          c.execute("SET memory_limit='5GB'").fetchall()
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'R02_TURNOVER_EXPANSION_REPAIR_DEVELOPMENT','cutoff':'2026-09-24',
+          'source_runs':[49146462741,49128732303],'source_artifacts':[16689553315,16682277244],
+          'hypothesis':'Among prior five-session relative losers, expansion of turnover relative to the immediately preceding 20 sessions may identify temporary liquidity pressure rather than persistent price weakness; daily data cannot distinguish forced selling, informed trading or order direction.',
+          'population':'identical R01 feature-valid monthly formation rows, six original size regions, original tail labels frozen, no reselection. 20-session SC01 quote outcomes only.',
+          'feature':'mean daily turnover over sessions t-4..t divided by mean daily turnover t-24..t-5. Require 25 contiguous active strict-valid observations of same actual code and clean segment, finite nonnegative turnover each day, both window means positive. Source turnover units cancel in ratio but vintage and denominator are not independently certified.',
+          'split':'EXPAND if ratio>1, otherwise NO_EXPAND. This natural fixed boundary is not optimized, and does not establish that all EXPAND cases are extreme shocks. No quantile tuning.',
+          'primary':'LOSER+EXPAND mean 20-session combined limit stress minus 75.2bp per assumed entry, relative to full turnover-valid regional pool with identical cost convention; six-region Bonferroni descriptive intervals, 12-month blocks, no account backtest',
+          'mechanism_secondary':'difference of expansion contrast in LOSER versus MIDDLE; all four cells >=5. Within LOSER regress net outcome on EXPAND indicator, prior reversal rank, ADV rank, volatility rank, current 1pp size fixed effects. Report unadjusted and adjusted expansion contrasts, gross and stress, absolute net, loss probability; no causal interpretation.',
+          'support':'>=70% turnover feature coverage of original region and original losers, >=60 common months with four cells >=5 and >=30 total losers for conditional regression; publish all missing coverage and no backfill.',
+          'inference':'10000 non-circular 12-calendar-month block draws seed20261214, equal identifiable monthly means, six-region adjusted interval primary only. Secondary descriptive. No independent validation or sealed sample.',
+          'gate':'RESEARCH_ONLY; BLOCKED_NOT_CERTIFIED; corporate-action, delisting and execution verification incomplete. No strategy tuning.'})
+          p=pd.read_parquet('prior/diagnostic_panel.parquet')
+          d=p[p.horizon.eq(20)].copy()
+          del p
+          d.formation_date=pd.to_datetime(d.formation_date)
+          assert len(d)==275973 and d.formation_date.nunique()==114
+          assert d.source.eq('SC01_QUOTE').all()
+          assert not d.duplicated(['canonical','formation_date']).any()
+          assert d.formation_date.max()<cut
+          old=pd.read_csv('prior/monthly.csv')
+          old.month=pd.to_datetime(old.month)
+          old=old[old.horizon.eq(20)&old.metric.eq('zero')]
+          a=d[d['tail'].isin(['LOSER','WINNER'])].groupby(['formation_date','region','tail']).zero.mean().unstack()
+          a['raw_diff_replay']=a.LOSER-a.WINNER
+          a=a.reset_index().rename(columns={'formation_date':'month'})
+          ck=a.merge(old[['month','region','raw_diff']],on=['month','region'],validate='one_to_one')
+          assert len(ck)==114*6
+          np.testing.assert_allclose(ck.raw_diff_replay,ck.raw_diff,atol=1e-10,rtol=0)
+          emit('REPLAY_PASS',{'positions':len(d),'months':114,'contrasts':len(ck),'max_error':float(np.max(np.abs(ck.raw_diff_replay-ck.raw_diff)))})
+          d[['canonical','formation_date']].to_parquet(O/'formation_keys.parquet',index=False)
+          q=c.execute("""WITH raw AS (SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,
+          try_cast(turn AS DOUBLE) AS turnover,
+          CASE code WHEN 'sz.000022' THEN 'sz.001872' WHEN 'sz.000043' THEN 'sz.001914' ELSE code END canonical
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24'),
+          eligible AS (SELECT * FROM raw WHERE code=CASE WHEN canonical='sz.001872' AND trade_date<DATE '2018-12-26' THEN 'sz.000022'
+          WHEN canonical='sz.001914' AND trade_date<DATE '2019-12-16' THEN 'sz.000043' ELSE canonical END),
+          win AS (SELECT *,lag(k,24) OVER w AS k24,
+          count(*) FILTER (WHERE strict_ok AND tradestatus=1 AND turnover>=0 AND isfinite(turnover)) OVER w25 AS valid25,
+          avg(turnover) OVER w5 AS recent5,avg(turnover) OVER wprev AS prior20
+          FROM eligible WINDOW w AS(PARTITION BY code,clean_seg ORDER BY k),
+          w25 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 24 PRECEDING AND CURRENT ROW),
+          w5 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+          wprev AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 24 PRECEDING AND 5 PRECEDING))
+          SELECT w.canonical,w.trade_date formation_date,w.valid25,w.recent5,w.prior20,
+          CASE WHEN w.k-w.k24=24 AND valid25=25 AND recent5>0 AND prior20>0 AND isfinite(recent5) AND isfinite(prior20)
+          THEN recent5/prior20 END AS turnover_ratio
+          FROM win w JOIN read_parquet('out/formation_keys.parquet') f ON w.canonical=f.canonical AND w.trade_date=f.formation_date""").df()
+          q.formation_date=pd.to_datetime(q.formation_date)
+          assert not q.duplicated(['canonical','formation_date']).any()
+          d=d.merge(q,on=['canonical','formation_date'],how='left',validate='one_to_one')
+          d['valid_turn']=np.isfinite(d.turnover_ratio)&d.turnover_ratio.gt(0)
+          d['is_loser']=d['tail'].eq('LOSER')
+          d['valid_loser']=d.valid_turn&d.is_loser
+          cov=d.groupby('region').agg(n=('canonical','size'),valid=('valid_turn','sum'),losers=('is_loser','sum'),valid_losers=('valid_loser','sum')).reset_index()
+          cov['coverage']=cov.valid/cov.n;cov['loser_coverage']=cov.valid_losers/cov.losers
+          report('FEATURE_COVERAGE',cov)
+          d=d[d.valid_turn].copy()
+          d['expand']=d.turnover_ratio.gt(1)
+          d['net_limit']=d.limit_stress-.00752*(d.entry_known&~d.entry_at_upper_limit).astype(float)
+          d['net_zero']=d.zero-.00752*d.entry_known.astype(float)
+          d['net_down10']=d.net_limit.le(-.10).astype(float)
+          ys=['zero','net_zero','stress','net_limit','net_down10']
+          assert np.isfinite(d[ys]).all().all()
+          d.to_parquet(O/'turnover_panel.parquet',index=False)
+          rows=[];counts=[]
+          for (date,region),x in d.groupby(['formation_date','region'],sort=True):
+              lo=x[x['tail'].eq('LOSER')];mi=x[x['tail'].eq('MIDDLE')]
+              le=lo[lo.expand];ln=lo[~lo.expand];me=mi[mi.expand];mn=mi[~mi.expand]
+              counts.append({'month':date,'region':region,'pool_n':len(x),'loser_expand':len(le),'loser_no_expand':len(ln),'middle_expand':len(me),'middle_no_expand':len(mn)})
+              if min(len(le),len(ln),len(me),len(mn))<5:continue
+              for y in ys:
+                  L,H,M,N,P=[float(g[y].mean()) for g in [le,ln,me,mn,x]]
+                  beta=np.nan
+                  if len(lo)>=30:
+                      t=lo.assign(expand_numeric=lo.expand.astype(float))
+                      cols=['expand_numeric','rev_rank','adv_rank','vol_rank',y]
+                      v=t[cols]-t.groupby('size_bin')[cols].transform('mean')
+                      b,_,rank,_=np.linalg.lstsq(v[cols[:4]].to_numpy(float),v[y].to_numpy(float),rcond=None)
+                      if rank==4:beta=float(b[0])
+                  rows.append({'month':date,'region':region,'metric':y,'loser_expand':L,'loser_no_expand':H,'middle_expand':M,'middle_no_expand':N,'pool':P,
+                  'long_excess':L-P,'expand_effect_loser':L-H,'expand_effect_middle':M-N,'interaction':(L-H)-(M-N),'controlled_expand_loser':beta,
+                  'loser_expand_n':len(le),'pool_n':len(x)})
+          m=pd.DataFrame(rows);cnt=pd.DataFrame(counts)
+          assert len(m)>0
+          report('monthly',m,5);report('cell_counts',cnt,5)
+          cols=['loser_expand','loser_no_expand','middle_expand','middle_no_expand','pool','long_excess','expand_effect_loser','expand_effect_middle','interaction','controlled_expand_loser']
+          report('SUMMARY',m.groupby(['region','metric'])[cols].mean().reset_index(),60)
+          report('YEAR_SUMMARY',m.assign(year=m.month.dt.year).groupby(['region','metric','year'])[cols].mean().reset_index(),5)
+          months=pd.period_range(d.formation_date.min(),d.formation_date.max(),freq='M')
+          N=len(months);L=12;assert N==114
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[]
+          for (region,y),x in m.groupby(['region','metric']):
+              for col in ['loser_expand','long_excess','expand_effect_loser','interaction','controlled_expand_loser']:
+                  v=x.set_index(x.month.dt.to_period('M'))[col].reindex(months).to_numpy(float)
+                  nn=int(np.isfinite(v).sum());lo=hi=lo6=hi6=np.nan
+                  if nn>=60:
+                      z=v[ix];nc=np.isfinite(z).sum(axis=1)
+                      avg=np.divide(np.nansum(z,axis=1),nc,out=np.full(len(nc),np.nan),where=nc>0)
+                      lo,hi,lo6,hi6=np.nanquantile(avg,[.025,.975,.025/6,1-.025/6])
+                  stats.append({'region':region,'metric':y,'stat':col,'months':nn,'mean':float(np.nanmean(v)) if nn else np.nan,
+                  'lower95':lo,'upper95':hi,'lower_family95':lo6,'upper_family95':hi6})
+          s=pd.DataFrame(stats)
+          report('bootstrap',s,5)
+          primary=s[s.metric.eq('net_limit')&s.stat.eq('long_excess')].merge(cov,on='region',how='right',validate='one_to_one')
+          primary['support_pass']=primary.months.ge(60)&primary.coverage.ge(.70)&primary.loser_coverage.ge(.70)
+          report('PRIMARY_FAMILY',primary)
+          report('MECHANISM',s[s.metric.eq('net_limit')&s.stat.isin(['expand_effect_loser','interaction','controlled_expand_loser'])])
+          report('ABSOLUTE_NET',s[s.metric.eq('net_limit')&s.stat.eq('loser_expand')])
+          emit('STATUS',{'status':'R02_DEVELOPMENT_SCREEN_COMPLETE','primary_regions':len(primary),
+          'support_pass_regions':int(primary.support_pass.sum()),'positive_family_interval_regions':int((primary.support_pass&primary.lower_family95.gt(0)).sum()),
+          'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24',
+          'note':'Exploratory turnover expansion proxy, not direct order flow or causal liquidity shock identification. No actual fills or independent validation.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc-alpha-r02-turnover-shock
+          path: out/
+          retention-days: 30
