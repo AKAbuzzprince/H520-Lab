@@ -1,0 +1,197 @@
+name: SC20K SC-04B rank migration attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/sc20k-sc04b-migration-attribution.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc01-size-diagnostic
+          run-id: 49136450867
+          github-token: ${{ github.token }}
+          path: original
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc02a-pool-bridge
+          run-id: 49138309363
+          github-token: ${{ github.token }}
+          path: bridge
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc04a-rank-retention
+          run-id: 49141959863
+          github-token: ${{ github.token }}
+          path: retention
+      - name: Verify development artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in original bridge retention; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          test -s original/position_labels.parquet
+          test -s bridge/p0_positions.parquet
+          test -s retention/rank_transition_labels.parquet
+          test -s retention/monthly_comparisons.csv
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Reconstruct transitions and isolate migration
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import duckdb,numpy as np,pandas as pd,json
+          from pathlib import Path
+          O=Path('out');c=duckdb.connect()
+          def emit(tag,obj):
+              (O/(tag+'.json')).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(obj,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=50):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'SC04B_EXPLORATORY_ATTRIBUTION','cutoff':'2026-09-24','source_runs':[49136450867,49138309363,49141959863],
+          'primary':'60-session BUFFER minus ordinary current 10-20% G names, both in prior calendar-month G; ordinary prior rank >10%; exact current integer 1pp size bins; >=3 per cell each; treated weighted then month equal',
+          'secondary':'same comparison adding terciles of prior-to-current log total capitalization change, determined in current month and size bin before outcome; descriptive cap change and raw price/implicit shares decomposition, not certified adjusted returns or shares',
+          'bridge':'on common supported months, raw B-N = (B-C)+(C-N), where C is ordinary current 10-20% prior G non-bottom10; separate matched estimates, never treat residual as causal',
+          'pool_exit_audit':'previous bottom10 absent current G: in current U but ADV gate fails, present ALL_SEASONED but other formation criteria fail, or absent ALL_SEASONED; restrict identical mature calendar months, first month excluded; no assertion that absent is saleable or delisted',
+          'risk':'zero proxy primary, observed, exit-loss stress, entry-upper cash, combined limit stress and loss>=10%; inherited quote proxies, not settlement or fills',
+          'support':'>=60 months and >=70% treated coverage; >=10 each for raw contrasts; exact SC04A identity and raw contrasts replay before new calculations',
+          'inference':'12-calendar-month moving blocks, 10000 seed 20261214, 95% descriptive intervals; secondary exploratory; no threshold optimization or holdout',
+          'formal_gate':'BLOCKED_NOT_CERTIFIED; no account simulation; optional models deferred'})
+          c.execute("CREATE TEMP VIEW l AS SELECT * FROM read_parquet('original/position_labels.parquet') WHERE factor='TOTAL'")
+          assert c.execute("SELECT count(*) FROM l WHERE formation_date>=entry_date OR entry_date>=exit_date OR exit_date>DATE '2026-09-24'").fetchone()[0]==0
+          a=c.execute("SELECT * FROM l WHERE pool='BASIC_TRADABLE' AND horizon=60").df()
+          a.formation_date=pd.to_datetime(a.formation_date)
+          a['month']=a.formation_date.dt.to_period('M')
+          assert len(a)==278915 and (a.pctl<=.10).sum()==27842 and not a.duplicated(['canonical','month']).any()
+          p=a[['canonical','month','pctl','cap_value']].copy();p['month']+=1
+          p=p.rename(columns={'pctl':'prior_rank','cap_value':'prior_cap'})
+          d=a.merge(p,on=['canonical','month'],how='left',validate='one_to_one')
+          d['state']=np.select([d.pctl.le(.10)&d.prior_rank.le(.10),d.pctl.le(.10)&d.prior_rank.gt(.10),d.pctl.le(.10)&d.prior_rank.isna(),d.prior_rank.le(.10)&d.pctl.gt(.10)&d.pctl.le(.20),d.prior_rank.le(.10)&d.pctl.gt(.20)],['STAY','NEW','PRIOR_ABSENT','BUFFER','OUTSIDE'],default='OTHER')
+          old=c.execute("SELECT canonical,formation_date,state,previous_rank,ret_proxy FROM read_parquet('retention/rank_transition_labels.parquet') WHERE horizon=60").df()
+          old.formation_date=pd.to_datetime(old.formation_date)
+          check=d[d.state.ne('OTHER')].merge(old,on=['canonical','formation_date'],how='outer',suffixes=('_new','_old'),indicator=True,validate='one_to_one')
+          assert check._merge.eq('both').all() and check.state_new.eq(check.state_old).all()
+          np.testing.assert_allclose(check.prior_rank,check.previous_rank,atol=1e-12,rtol=0,equal_nan=True)
+          np.testing.assert_allclose(check.ret_proxy_new,check.ret_proxy_old,atol=1e-12,rtol=0,equal_nan=True)
+          d['known']=d.ret_proxy;d['zero']=d.ret_proxy.fillna(0.)
+          d['stress']=d.ret_proxy.fillna(pd.Series(np.where(d.entry_known,-1.,0.),index=d.index))
+          d['entry_cash']=np.where(d.entry_at_upper_limit,0.,d.zero)
+          d['limit_stress']=np.where(d.entry_at_upper_limit,0.,np.where(d.entry_known&d.exit_at_lower_limit,-1.,d.stress))
+          d['down10']=(d.stress<=-.10).astype(float)
+          ys=['zero','known','stress','entry_cash','limit_stress','down10']
+          prev=pd.read_csv('retention/monthly_comparisons.csv')
+          prev['month']=pd.to_datetime(prev.month)
+          prev=prev[(prev.horizon==60)&(prev.comparison=='BUFFER_MINUS_NEW')]
+          rows=[]
+          for t,x in d.groupby('formation_date'):
+              b=x[x.state.eq('BUFFER')];n=x[x.state.eq('NEW')]
+              if min(len(b),len(n))<10:continue
+              for y in ys:rows.append({'month':t,'metric':y,'replay':b[y].mean()-n[y].mean()})
+          rr=pd.DataFrame(rows).merge(prev[['month','metric','difference']],on=['month','metric'],how='outer',indicator=True,validate='one_to_one')
+          assert rr._merge.eq('both').all()
+          np.testing.assert_allclose(rr.replay,rr.difference,atol=1e-10,rtol=0,equal_nan=True)
+          emit('REPLAY_PASS',{'G_rows':len(d),'transition_rows':len(check),'buffer_new_months':int(rr.month.nunique()),'contrasts_replayed':len(rr)})
+          # Reconcile U/G and explicitly distinguish liquidity failure from other exclusions.
+          u=c.execute("SELECT canonical,formation_date,G,raw_close,adv20,cap_value FROM read_parquet('bridge/p0_positions.parquet')").df()
+          u.formation_date=pd.to_datetime(u.formation_date);u['month']=u.formation_date.dt.to_period('M')
+          assert not u.duplicated(['canonical','month']).any()
+          j=d.merge(u[u.G][['canonical','month','raw_close','adv20','cap_value']],on=['canonical','month'],suffixes=('','_u'),how='outer',indicator=True,validate='one_to_one')
+          assert j._merge.eq('both').all()
+          np.testing.assert_allclose(j.cap_value,j.cap_value_u,atol=1e-10,rtol=0)
+          d=j.drop(columns=['_merge','cap_value_u'])
+          earlier=d[['canonical','month','raw_close','adv20']].copy();earlier['month']+=1
+          earlier=earlier.rename(columns={'raw_close':'prior_raw_close','adv20':'prior_adv20'})
+          d=d.merge(earlier,on=['canonical','month'],how='left',validate='one_to_one')
+          d['cap_change']=np.log(d.cap_value/d.prior_cap)
+          d['raw_price_change']=np.log(d.raw_close/d.prior_raw_close)
+          d['implied_share_change']=d.cap_change-d.raw_price_change
+          d['size_bin']=np.ceil(100*d.pctl-1e-10).astype(int)
+          d['ordinary']=d.pctl.gt(.10)&d.pctl.le(.20)&d.prior_rank.gt(.10)
+          d['cohort']=np.where(d.state.eq('BUFFER'),'BUFFER',np.where(d.ordinary,'ORDINARY','OTHER'))
+          panel=d[d.cohort.ne('OTHER')].copy()
+          report('MIGRATION_FEATURES',panel.groupby('cohort').agg(positions=('canonical','size'),cap_change_mean=('cap_change','mean'),cap_change_median=('cap_change','median'),raw_price_change_mean=('raw_price_change','mean'),implied_share_change_mean=('implied_share_change','mean')).reset_index())
+          old_bottom=d[d.pctl.le(.10)][['canonical','month']].copy();old_bottom['month']+=1
+          old_bottom=old_bottom[old_bottom.month.isin(set(d.month))]
+          e=old_bottom.merge(d[['canonical','month','state']],on=['canonical','month'],how='left',validate='one_to_one')
+          e=e.merge(u[['canonical','month','G']],on=['canonical','month'],how='left',validate='one_to_one')
+          seasoned=c.execute("SELECT canonical,formation_date FROM l WHERE horizon=60 AND pool='ALL_SEASONED'").df()
+          seasoned['month']=pd.to_datetime(seasoned.formation_date).dt.to_period('M')
+          assert not seasoned.duplicated(['canonical','month']).any()
+          e=e.merge(seasoned[['canonical','month']].assign(seasoned=True),on=['canonical','month'],how='left',validate='one_to_one')
+          e['exit_state']=e.state.fillna('ABSENT')
+          absent=e.state.isna()
+          e.loc[absent&e.G.eq(False),'exit_state']='ADV_FAIL'
+          e.loc[absent&e.G.isna()&e.seasoned.eq(True),'exit_state']='OTHER_GATE_FAIL'
+          e.loc[absent&e.G.isna()&e.seasoned.isna(),'exit_state']='ABSENT_SEASONED'
+          assert not e.exit_state.eq('ABSENT').any()
+          report('POOL_TRANSITION',e.groupby('exit_state').size().rename('positions').reset_index())
+          exit_month=e.groupby(['month','exit_state']).size().rename('positions').reset_index();exit_month['month']=exit_month.month.astype(str)
+          report('pool_exit_monthly',exit_month,12)
+          # Accounting bridge for the raw buffer-new gap on common support.
+          bm=[]
+          for t,x in d.groupby('formation_date'):
+              b=x[x.state.eq('BUFFER')];o=x[x.ordinary];n=x[x.state.eq('NEW')]
+              if min(len(b),len(o),len(n))<10:continue
+              for y in ys:
+                  B=b[y].mean();C=o[y].mean();N=n[y].mean()
+                  assert abs((B-N)-((B-C)+(C-N)))<1e-10 or not np.isfinite(B+C+N)
+                  bm.append({'month':t,'metric':y,'B_minus_N':B-N,'B_minus_C':B-C,'C_minus_N':C-N,'n_buffer':len(b),'n_ordinary':len(o),'n_new':len(n)})
+          b=pd.DataFrame(bm);report('bridge_monthly',b,5)
+          report('BRIDGE_MEANS',b.groupby('metric')[['B_minus_N','B_minus_C','C_minus_N']].mean().reset_index())
+          # Fixed matching; cap-growth bins built using only same-month pre-formation information.
+          panel=panel[np.isfinite(panel.cap_change)].copy()
+          panel=panel.sort_values(['formation_date','size_bin','cap_change','canonical'])
+          keys=['formation_date','size_bin'];rank=panel.groupby(keys).cumcount();count=panel.groupby(keys).canonical.transform('size')
+          panel['growth_bin']=(rank*3//count).astype(int)
+          target=int(panel.cohort.eq('BUFFER').sum())
+          results=[];support=[]
+          for name,keys in [('SIZE',['formation_date','size_bin']),('SIZE_GROWTH',['formation_date','size_bin','growth_bin'])]:
+              cells=panel.groupby(keys+['cohort']).agg(n=('canonical','size'),**{y:(y,'mean') for y in ys}).reset_index()
+              b=cells[cells.cohort.eq('BUFFER')].drop(columns='cohort');o=cells[cells.cohort.eq('ORDINARY')].drop(columns='cohort')
+              m=b.merge(o,on=keys,suffixes=('_b','_o'));m=m[(m.n_b>=3)&(m.n_o>=3)].copy()
+              support.append({'spec':name,'treated_total':target,'treated_matched':int(m.n_b.sum()),'coverage':float(m.n_b.sum()/target) if target else None,'months':int(m.formation_date.nunique())})
+              for y in ys:m[y]=(m[y+'_b']-m[y+'_o'])*m.n_b
+              for month,x in m.groupby('formation_date'):
+                  for y in ys:
+                      ok=x[y].notna()
+                      results.append({'spec':name,'month':month,'metric':y,'difference':x.loc[ok,y].sum()/x.loc[ok,'n_b'].sum() if ok.any() else np.nan,'n_buffer':int(x.n_b.sum()),'n_control':int(x.n_o.sum())})
+          report('MATCH_SUPPORT',pd.DataFrame(support))
+          m=pd.DataFrame(results,columns=['spec','month','metric','difference','n_buffer','n_control']);report('matched_monthly',m,5)
+          months=pd.period_range(d.month.min(),d.month.max(),freq='M');N=len(months);L=12;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for (spec,metric),x in m.groupby(['spec','metric']):
+              s=x.set_index(pd.DatetimeIndex(x.month).to_period('M')).difference.reindex(months).to_numpy(float)
+              n=int(np.isfinite(s).sum());lo=hi=np.nan
+              if n>=60:
+                  vv=s[ix];cnt=np.isfinite(vv).sum(axis=1)
+                  avg=np.divide(np.nansum(vv,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0);lo,hi=np.nanquantile(avg,[.025,.975])
+              stats.append({'spec':spec,'metric':metric,'months':n,'mean':float(np.nanmean(s)) if n else np.nan,'lower95':lo,'upper95':hi})
+              for year in sorted(x.month.dt.year.unique()):
+                  z=x[x.month.dt.year.ne(year)];loo.append({'spec':spec,'metric':metric,'excluded_year':int(year),'mean':z.difference.mean()})
+          z=pd.DataFrame(stats,columns=['spec','metric','months','mean','lower95','upper95']);report('BOOTSTRAP',z)
+          report('leave_one_year_out',pd.DataFrame(loo),8)
+          d.drop(columns='month').to_parquet(O/'migration_panel.parquet',index=False)
+          e['month']=e.month.astype(str);e.to_parquet(O/'pool_exit_positions.parquet',index=False)
+          def val(v):return float(v) if np.isfinite(v) else None
+          p=z[(z.spec=='SIZE')&(z.metric=='zero')]
+          primary=None if p.empty else {'months':int(p.iloc[0].months),'mean':val(p.iloc[0]['mean']),'interval':[val(p.iloc[0].lower95),val(p.iloc[0].upper95)]}
+          cv=support[0]['coverage']
+          emit('STATUS',{'status':'DESCRIPTIVE_COMPLETE' if primary and primary['months']>=60 and cv is not None and cv>=.70 else 'INSUFFICIENT_SUPPORT','primary':primary,'match_coverage':cv,'alpha_validated':False,'account_backtests':0,'formal_gate':'BLOCKED_NOT_CERTIFIED','cutoff':'2026-09-24','note':'Rank migration attribution only; raw price and implied share change are arithmetic proxies; absent pool not a verified exit.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sc20k-sc04b-migration-attribution
+          path: out/
+          retention-days: 30
