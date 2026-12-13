@@ -182,7 +182,7 @@ jobs:
           for (date,region,horizon),x in d.groupby(['formation_date','region','horizon']):
               for y in ['zero','known','stress','limit_stress','down10']:
                   t=x[np.isfinite(x[y])].copy()
-                  lose=t[t.tail.eq('LOSER')];win=t[t.tail.eq('WINNER')]
+                  lose=t[t['tail'].eq('LOSER')];win=t[t['tail'].eq('WINNER')]
                   if len(t)<30 or min(len(lose),len(win))<5:continue
                   # Within exact 1pp current size bins, partial out fixed effects,
                   # then regress on signal and the two rank controls.
@@ -194,7 +194,7 @@ jobs:
                   rows.append({'month':date,'region':region,'horizon':int(horizon),'metric':y,'n':len(t),
                   'n_loser':len(lose),'n_winner':len(win),'loser':lose[y].mean(),'winner':win[y].mean(),
                   'raw_diff':lose[y].mean()-win[y].mean(),'controlled_beta':coef[0],
-                  'signal_ic':t.rev_rank.corr(t[y],method='spearman')})
+                  'signal_ic':t.rev_rank.rank(method='average').corr(t[y].rank(method='average'))})
           m=pd.DataFrame(rows)
           report('monthly',m,6)
           report('RAW_AND_CONTROLLED',m.groupby(['region','horizon','metric']).agg(months=('month','size'),mean_n=('n','mean'),loser=('loser','mean'),winner=('winner','mean'),raw_diff=('raw_diff','mean'),controlled_beta=('controlled_beta','mean'),signal_ic=('signal_ic','mean')).reset_index(),120)
