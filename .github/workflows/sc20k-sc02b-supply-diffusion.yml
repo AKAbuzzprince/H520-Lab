@@ -269,7 +269,7 @@ jobs:
               if len(x)==0:return None
               x['interaction']=x.Q_z*x.L_z
               # Sparse indicators: group-specific intercepts, common integer size FE, industry x q.
-              group=pd.factorize(list(zip(x.formation_date,x.industry)))[0]
+              group=pd.factorize(pd.MultiIndex.from_frame(x[['formation_date','industry']]),sort=False)[0]
               industry=pd.factorize(x.industry)[0];size=pd.factorize(x.size_bin)[0]
               n=len(x);rr=np.arange(n)
               def indicator(code,values):
