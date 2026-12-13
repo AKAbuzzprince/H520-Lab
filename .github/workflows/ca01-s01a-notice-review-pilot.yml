@@ -1,0 +1,164 @@
+name: CA01 S01A blind notice review pilot
+on:
+  workflow_run:
+    workflows: ["CA01 S00 blind announcement source and discovery"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: S00 source run ID
+        required: true
+        default: '49151694786'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review-pilot:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ca01-s00-announcement-discovery
+          run-id: ${{ github.event.workflow_run.id || inputs.source_run }}
+          github-token: ${{ github.token }}
+          path: source
+      - name: Verify source and prepare environment
+        run: |
+          set -euo pipefail
+          mkdir -p out/pdfs out/text
+          (cd source && sha256sum -c SHA256SUMS.txt) > out/source_verification.txt
+          python -m pip install --disable-pip-version-check requests pymupdf pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Bounded evidence extraction pilot
+        env:
+          SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+        run: |
+          set -euo pipefail
+          cat > out/review_pilot.py <<'PY'
+          import datetime as dt,hashlib,json,os,re,time
+          from pathlib import Path
+          from urllib.parse import urlparse
+          import requests,fitz,pandas as pd
+          O=Path('out');S=Path('source');CUT=dt.date(2026,9,24)
+          SH='3261f7f3f33a39900949414d155145aacb888dbce3fb520a49c17a92fcd87110'
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2))
+              print(tag,json.dumps(x,ensure_ascii=False),flush=True)
+          def digest(b):return hashlib.sha256(b).hexdigest()
+          source=json.loads((S/'STATUS.json').read_text())
+          manifest=json.loads((S/'manifest.json').read_text())
+          assert manifest['protocol_sha256']==SH and manifest['cutoff']==str(CUT)
+          assert source['future_returns_read']==0
+          emit('manifest',{'stage':'CA01_S01A_NOTICE_REVIEW_PILOT','protocol_sha256':SH,
+          'source_run':os.environ['SOURCE_RUN'],'cutoff':str(CUT),'source_status':source,
+          'purpose':'Download a bounded, deterministic PDF pilot, preserve source and page text; prepare two independent human review templates. No semantic eligibility counts or return analysis.',
+          'sampling':'By year and SHA256 of year|announcement_id|code|CA01S01A. Up to 4 priority title records and 20 nonpriority records per year, plus the four original seed records. Nonpriority sample is a retrieval recall pilot, NOT the required final sample of verified exclusions.',
+          'source_gate':'Require S00 seed source gate and a complete audited keyword-query inventory; otherwise do not download more PDFs. Keyword completeness itself is uncertified; exchange reconciliation and all candidate review remain outstanding.',
+          'limits':'No price data. No post-cutoff notices. Text extraction is not semantic review. Do not infer public timestamp, remaining quantity, channel or eligibility from title or regex.',
+          'request_policy':'Official static CNINFO host only, at least one second between requests, no access bypass, bounded downloads. Stop on access denial or rate limit.'})
+          if source.get('status')!='DISCOVERY_METADATA_ONLY' or not source.get('seed_gate_pass'):
+              emit('STATUS',{'status':'BLOCKED_SOURCE_INVENTORY','eligible_events':None,'matched_events':None,'pdf_downloads':0,
+              'future_returns_read':0,'semantic_review':'NOT_RUN','source_status':source.get('status'),'cutoff':str(CUT)})
+              raise SystemExit(0)
+          d=pd.read_parquet(S/'mainboard_review_queue.parquet')
+          assert not d.duplicated(['announcement_id','code']).any()
+          assert d.mainboard_prefix.eq(True).all()
+          assert all(dt.date.fromisoformat(x)<=CUT for x in d.discovery_date)
+          d['year']=d.discovery_date.str[:4]
+          d['review_id']=[digest((str(a)+'|'+str(c)).encode())[:24] for a,c in zip(d.announcement_id,d.code)]
+          assert d.review_id.is_unique
+          d['sample_key']=[digest((y+'|'+str(a)+'|'+str(c)+'|CA01S01A').encode()) for y,a,c in zip(d.year,d.announcement_id,d.code)]
+          d=d.sort_values(['year','sample_key'])
+          picks=[]
+          for yr,x in d.groupby('year'):
+              picks.append(x[x.review_priority.eq(True)].head(4).assign(pilot_reason='PRIORITY_TITLE_SAMPLE'))
+              picks.append(x[x.review_priority.eq(False)].head(20).assign(pilot_reason='NONPRIORITY_RECALL_SAMPLE'))
+          seed_ids=['1217445950','1217679796','1224813525','1225435426']
+          for aid in seed_ids:
+              g=d[d.url.str.contains(aid,regex=False)]
+              assert len(g)>=1,'seed missing from review queue'
+              picks.append(g.assign(pilot_reason='FROZEN_SEED'))
+          p=pd.concat(picks,ignore_index=True).drop_duplicates('review_id',keep='last')
+          assert len(p)<=24*d.year.nunique()+4
+          p=p.sort_values(['year','sample_key'])
+          p.to_parquet(O/'pilot_selection.parquet',index=False)
+          d[['review_id','announcement_id','code','org_id','title','url','discovery_date','review_priority']].to_parquet(O/'full_review_inventory.parquet',index=False)
+          sess=requests.Session()
+          sess.headers.update({'User-Agent':'CA01-research/1.0 (bounded public disclosure PDF pilot)','Accept':'application/pdf'})
+          rows=[];cache={};halted=None
+          for row in p.itertuples(index=False):
+              info={'review_id':row.review_id,'announcement_id':row.announcement_id,'code':row.code,'org_id':row.org_id,
+              'title':row.title,'url':row.url,'source_timestamp_raw':row.source_timestamp_raw,
+              'source_timestamp_cn':row.source_timestamp_cn,'url_date':row.url_date,
+              'discovery_date':row.discovery_date,'pilot_reason':row.pilot_reason}
+              try:
+                  u=urlparse(row.url)
+                  if u.scheme!='https' or u.hostname!='static.cninfo.com.cn':raise ValueError('unexpected_attachment_url')
+                  if dt.date.fromisoformat(row.discovery_date)>CUT:raise ValueError('post_cutoff')
+                  if row.url not in cache:
+                      seed=re.search(r'/('+'|'.join(seed_ids)+r')\.PDF$',u.path,re.I)
+                      if seed and (S/'seeds'/(seed.group(1)+'.pdf')).is_file():
+                          b=(S/'seeds'/(seed.group(1)+'.pdf')).read_bytes()
+                      else:
+                          time.sleep(1.0)
+                          with sess.get(row.url,timeout=(15,45),stream=True) as r:
+                              if r.status_code in (401,403,429):
+                                  halted='source_http_'+str(r.status_code)
+                                  raise RuntimeError(halted)
+                              r.raise_for_status()
+                              if urlparse(r.url).hostname!='static.cninfo.com.cn':raise ValueError('unexpected_redirect_host')
+                              chunks=[];size=0
+                              for chunk in r.iter_content(65536):
+                                  size+=len(chunk)
+                                  if size>30*1024*1024:raise ValueError('pdf_exceeds_30MiB_limit')
+                                  chunks.append(chunk)
+                              b=b''.join(chunks)
+                      if not b.startswith(b'%PDF'):raise ValueError('not_pdf')
+                      h=digest(b)
+                      (O/'pdfs'/(h+'.pdf')).write_bytes(b)
+                      with fitz.open(stream=b,filetype='pdf') as doc:
+                          pages=[pg.get_text() for pg in doc]
+                      (O/'text'/(h+'.txt')).write_text('\n'.join(f'--- PAGE {i+1} ---\n'+t for i,t in enumerate(pages)))
+                      cache[row.url]={'pdf_sha256':h,'pages':len(pages),'text_chars':sum(map(len,pages)),
+                      'status':'PDF_TEXT_EXTRACTED' if sum(map(len,pages))>100 else 'TEXT_INSUFFICIENT'}
+                  info.update(cache[row.url])
+              except Exception as e:
+                  info.update({'status':'PDF_FAILED','error':str(e)[:500]})
+              rows.append(info)
+              if halted:break
+          result=pd.DataFrame(rows)
+          p=p.merge(result[['review_id','status','pdf_sha256','pages','text_chars']].reindex(columns=['review_id','status','pdf_sha256','pages','text_chars']),on='review_id',how='left',validate='one_to_one') if len(result) else p.assign(status=None)
+          p['status']=p.status.fillna('NOT_ATTEMPTED')
+          result.to_parquet(O/'pdf_evidence.parquet',index=False)
+          p.to_csv(O/'pilot_inventory.csv',index=False)
+          # Both reviewers receive identical evidence but separate empty judgment columns.
+          # One notice may describe multiple sellers/plans: reviewers must add one row per seller-plan-channel.
+          fields=['stable_issuer_id','historical_code','plan_id','seller_name','seller_category','channel',
+          'original_plan_url','original_plan_pdf_sha256','original_plan_page','first_public_time_cn','time_precision',
+          'correction_chain','original_start','original_deadline','decision_reason_verbatim','reason_page',
+          'original_cap_shares','corporate_action_conversion','sold_shares','remaining_auction_cap_shares',
+          'balance_known_before_disclosure','same_day_replacement_plan','regulatory_restriction','legal_eligibility_evidence',
+          'event_semantic_class','decision_reason','evidence_pages','reviewer_id','review_status']
+          template=p[['review_id','announcement_id','code','title','url','discovery_date','status']].copy()
+          for f in fields:template[f]=''
+          for rev in ['A','B']:
+              template.assign(reviewer_id=rev,review_status='NOT_REVIEWED').to_csv(O/f'reviewer_{rev}_blank.csv',index=False)
+          emit('STATUS',{'status':'PILOT_EVIDENCE_ONLY' if not halted else 'PARTIAL_PILOT_ACCESS_BLOCKED',
+          'inventory_records':len(d),'pilot_selected':len(p),'attempted':len(result),
+          'pdf_text_extracted':int(p.status.eq('PDF_TEXT_EXTRACTED').sum()),'unique_pdf_urls':len(cache),
+          'halted':halted,'eligible_events':None,'matched_events':None,'future_returns_read':0,'account_backtests':0,
+          'semantic_review':'NOT_RUN','independent_review':'NOT_RUN','exchange_reconciliation':'NOT_RUN',
+          'cutoff':str(CUT),'formal_gate':'BLOCKED_NOT_CERTIFIED'})
+          PY
+          python -m py_compile out/review_pilot.py
+          python -u out/review_pilot.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ca01-s01a-notice-review-pilot
+          path: out/
+          retention-days: 30
