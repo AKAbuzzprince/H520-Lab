@@ -1,0 +1,199 @@
+name: H520 BURST-M04 persistent limit memory conditional on extreme moves
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-m04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m03
+          run-id: 49216000545
+          github-token: ${{ github.token }}
+          path: m03
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Frozen source verification
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m03 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check pandas numpy pyarrow duckdb 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Persistent history diagnostic
+        run: |
+          set -euo pipefail
+          export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          shock=['up21_60','dn21_60','up61_120','dn61_120']
+          board=['board21_60','board61_120']
+          specs={'BASE':base,'SHOCK':base+shock,'BOARD':base+shock+board}
+          emit('manifest',{'stage':'BURST_M04_PERSISTENT_MEMORY','cutoff':str(cut.date()),
+          'source_runs':[49216000545,49128732303,49134639260],'source_artifacts':[16718821556,16682277244,16684462723],
+          'question':'Does old closing limit-up frequency supply incremental predictive information beyond original 11 features and near-limit extreme positive/negative move frequencies? M03 rare matched controls remain unresolved.',
+          'population':'M03 original state7 and state3 complete B5 events; FRESH=20 prior active nonboard sessions. Require complete valid old-history windows 21..60 and 61..120 and common features. Original fixed candidate dates, >=20 common candidates for ranking and daily loss metrics. No relaxation, no strategy promotion.',
+          'history':'Active non-ST known provider price limits; raw reference close >0; nominal up/down widths each 8%-12%. Up shock=close at upper limit or >=90% of upper width; down shock=close at lower limit or >=90% of lower width. Count separately in fixed past 21..60,61..120. Board counts nested within up shock, reconstructed M03 agreement for eligible windows. No days within last20 added.',
+          'models':'Three fixed L2 logistic C=1 models, identical support, no tuning. BASE original 11; SHOCK adds four extreme counts; BOARD adds two exact limit-up counts to SHOCK. Separate state, expanding 2021 onward, test 2023..2026, training k+5 strictly before first test session; scaler train only.',
+          'primary':'State7 mean daily log-loss improvement SHOCK minus BOARD on common mature dates, 60-session calendar block 10000 bootstrap seed20261214, 95% CI; >=250 dates, >=70% common history coverage among fresh test events. State3 and BASE-vs-SHOCK descriptive; top4 board and +/-10% known terminal quote tails descriptive. Not a causal identification, does not eliminate unmeasured attention or persistent stock style.',
+          'status':'RESEARCH_ONLY; prior STOP_BRANCH unchanged; no independent holdout or account; CA-01 unchanged.'})
+          p=pd.read_parquet('m03/history_panel.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
+          assert len(p)==295277 and p.b5.notna().all()
+          p=p[p.history.eq('FRESH')].copy()
+          assert p.history_known20.eq(20).all() and p.history_hits20.eq(0).all()
+          p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.tradestatus,v.isST,v.raw_close,v.raw_reference_close,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,tradestatus,isST,raw_close,raw_reference_close
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2020-05-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2020-05-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          assert cal.k.is_unique and cal.trade_date.is_unique
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.trade_date.max()<=cut
+          f=c.execute("""WITH b AS (
+          SELECT *,CASE WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005
+          AND raw_reference_close>0 AND isfinite(raw_reference_close)
+          AND (up_limit-raw_reference_close)/raw_reference_close BETWEEN .08 AND .12
+          AND (raw_reference_close-down_limit)/raw_reference_close BETWEEN .08 AND .12
+          THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS bu
+          FROM raw), a AS (
+          SELECT *,CASE WHEN bu IS NOT NULL THEN CAST(bu=1 OR
+          (raw_close-raw_reference_close)/(up_limit-raw_reference_close)>=.90 AS INTEGER) END AS us,
+          CASE WHEN bu IS NOT NULL THEN CAST(abs(raw_close-down_limit)<.005001 OR
+          (raw_reference_close-raw_close)/(raw_reference_close-down_limit)>=.90 AS INTEGER) END AS ds FROM b),
+          w AS (SELECT code,trade_date,k,
+          count(bu) OVER h40 AS m04_known21_60,count(bu) OVER h60 AS m04_known61_120,
+          sum(bu) OVER h40 AS m04_board21_60,sum(bu) OVER h60 AS m04_board61_120,
+          sum(us) OVER h40 AS up21_60,sum(us) OVER h60 AS up61_120,
+          sum(ds) OVER h40 AS dn21_60,sum(ds) OVER h60 AS dn61_120
+          FROM a WINDOW h40 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 60 PRECEDING AND 21 PRECEDING),
+          h60 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 120 PRECEDING AND 61 PRECEDING))
+          SELECT f.code,f.date,w.k AS m04_k,w.* EXCLUDE(code,trade_date,k)
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN w ON f.code=w.code AND f.date=w.trade_date""").df()
+          f.date=pd.to_datetime(f.date)
+          assert len(f)==len(p) and set(p.columns).intersection(f.columns)=={'code','date'}
+          p=p.merge(f,on=['code','date'],validate='one_to_one')
+          assert p.m04_k.eq(p.k).all()
+          p['year']=p.date.dt.year
+          p['complete']=p.m04_known21_60.eq(40)&p.m04_known61_120.eq(60)&np.isfinite(p[specs['BOARD']].to_numpy(float,na_value=np.nan)).all(axis=1)
+          z=p[p.complete].copy()
+          assert z.m04_board21_60.eq(z.board21_60).all() and z.m04_board61_120.eq(z.board61_120).all()
+          assert z.board21_60.le(z.up21_60).all() and z.board61_120.le(z.up61_120).all()
+          cv=p.groupby(['state','year']).agg(n=('code','size'),complete=('complete','sum')).reset_index()
+          cv['coverage']=cv.complete/cv.n
+          report('HISTORY_COVERAGE',cv)
+          z.to_parquet(O/'history_features.parquet',index=False,compression='zstd')
+          folds=[];pred=[]
+          for state in [7,3]:
+              a=z[z.state.eq(state)]
+              for yr in range(2023,2027):
+                  first=int(cal.loc[cal.trade_date.dt.year.eq(yr),'k'].min())
+                  tr=a[a.k.lt(first-5)&a.m5].copy()
+                  te=a[a.year.eq(yr)].copy()
+                  assert len(tr)>1000 and len(te)>100 and tr.b5.nunique()==2 and te.b5.nunique()==2
+                  assert tr.k.max()+5<first<=te.k.min()
+                  for name,fields in specs.items():
+                      scaler=StandardScaler()
+                      model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+                      model.fit(scaler.fit_transform(tr[fields].to_numpy(float)),tr.b5.to_numpy(int))
+                      assert model.n_iter_.max()<1000
+                      te['p_'+name]=model.predict_proba(scaler.transform(te[fields].to_numpy(float)))[:,1]
+                      folds.append({'state':state,'year':yr,'model':name,'train_n':len(tr),'test_n':len(te),
+                      'AP':average_precision_score(te.b5,te['p_'+name]),'AUC':roc_auc_score(te.b5,te['p_'+name]),
+                      'coef':json.dumps(dict(zip(fields,map(float,model.coef_[0]))))})
+                  pred.append(te)
+          x=pd.concat(pred,ignore_index=True)
+          report('FOLDS',pd.DataFrame(folds),24)
+          x.to_parquet(O/'predictions.parquet',index=False,compression='zstd')
+          rows=[]
+          for (state,date),g in x.groupby(['state','date'],sort=True):
+              if len(g)<20:continue
+              assert g.b5.notna().all() and g.m5.all()
+              y=g.b5.to_numpy(float)
+              for name in specs:
+                  col='p_'+name
+                  pr=np.clip(g[col].to_numpy(float),1e-12,1-1e-12)
+                  t=g.sort_values([col,'code'],ascending=[False,True]).head(4)
+                  rr=t.r5.dropna()
+                  rows.append({'state':state,'date':date,'model':name,'n':len(g),
+                  'logloss':float(np.mean(-(y*np.log(pr)+(1-y)*np.log1p(-pr)))),
+                  'brier':float(np.mean((pr-y)**2)),'hit4':t.b5.mean(),'upper10':rr.ge(.10).mean(),
+                  'lower10':rr.le(-.10).mean(),'return_coverage4':len(rr)/4})
+          d=pd.DataFrame(rows)
+          assert not d.duplicated(['state','date','model']).any()
+          report('daily',d,4)
+          report('MODEL_SUMMARY',d.groupby(['state','model']).agg(dates=('date','size'),events=('n','sum'),logloss=('logloss','mean'),brier=('brier','mean'),hit4=('hit4','mean'),upper10=('upper10','mean'),lower10=('lower10','mean'),return_coverage4=('return_coverage4','mean')).reset_index())
+          dates=pd.DatetimeIndex(cal.loc[cal.trade_date.dt.year.ge(2023),'trade_date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          out=[];annual=[]
+          for state in [7,3]:
+              w=d[d.state.eq(state)].pivot(index='date',columns='model',values='logloss')
+              eligible=p[p.state.eq(state)&p.year.ge(2023)]
+              coverage=float(eligible.complete.mean())
+              for left,right in [('BASE','SHOCK'),('SHOCK','BOARD')]:
+                  v=(w[left]-w[right]).reindex(dates).to_numpy(float)
+                  n=int(np.isfinite(v).sum())
+                  a=v[ix];cnt=np.isfinite(a).sum(axis=1)
+                  boot=np.divide(np.nansum(a,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                  lo,hi=np.nanquantile(boot,[.025,.975]) if n>=60 else (np.nan,np.nan)
+                  support=bool(n>=250 and coverage>=.70)
+                  out.append({'state':state,'left':left,'right':right,'days':n,'history_coverage':coverage,'improvement':float(np.nanmean(v)),
+                  'lower95':lo,'upper95':hi,'support_pass':support,'positive_interval':bool(support and lo>0)})
+                  for yr in range(2023,2027):
+                      a=v[dates.year==yr]
+                      annual.append({'state':state,'left':left,'right':right,'year':yr,'days':int(np.isfinite(a).sum()),'improvement':float(np.nanmean(a))})
+          r=pd.DataFrame(out);report('PRIMARY_AND_CONTROLS',r);report('YEAR_SUMMARY',pd.DataFrame(annual))
+          q=r[r.state.eq(7)&r.left.eq('SHOCK')].iloc[0]
+          emit('STATUS',{'status':'BURST_M04_PERSISTENT_MEMORY_COMPLETE','primary_support_pass':bool(q.support_pass),
+          'board_memory_increment_supported':bool(q.positive_interval),'causal_mechanism_identified':False,
+          'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED','cutoff':str(cut.date()),
+          'note':'Incremental information only, within revised development cohort; M03 match remains unresolved.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m04
+          path: out/
+          retention-days: 30
