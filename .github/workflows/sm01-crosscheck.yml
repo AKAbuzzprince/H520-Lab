@@ -1,0 +1,76 @@
+name: SM01 independent platform reconciliation
+on:
+  push:
+    paths: ['.github/workflows/sm01-crosscheck.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-reset03a-events-2021-22
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: old
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-reset03a-events-2023-24
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: new
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Slice archived state7 outcomes
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          sha256sum old/events.parquet new/events.parquet > out/source_sha256.txt
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/compare.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out')
+          start='2022-12-30';end='2023-03-24';cost=.00752
+          # Only the original RESET03A event archives, not D1 feature filtering,
+          # cooldown or forecasts. Compare actual completed signal dates, including
+          # the Dec 30 signal bought Jan 3. Original and SM01 fill/quality differ.
+          cols=['code','date','state','entry','r5','mature5']
+          dfs=[pd.read_parquet(f,columns=cols,filters=[('date','>=',start),('date','<=',end),('state','=',7)]) for f in ['old/events.parquet','new/events.parquet']]
+          p=pd.concat(dfs,ignore_index=True)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.between(start,end).all() and p.state.eq(7).all()
+          assert not p.duplicated(['code','date']).any() and p.mature5.all()
+          assert p.entry.notna().all() and not (p.r5.notna()&~p.entry).any()
+          p['r5']=p.r5.astype('float64')
+          p['known']=p.r5.notna()
+          p['net']=p.r5.fillna(0)-cost*p.entry.astype(float)
+          p['net_loss']=p.net-(p.entry&~p.known).astype(float)
+          p['win']=p.known&p.net.gt(0)
+          d=p.groupby('date').agg(n=('code','size'),entered=('entry','sum'),known=('known','sum'),gross_sum=('r5','sum'),net_sum=('net','sum'),loss_sum=('net_loss','sum'),wins=('win','sum')).reset_index()
+          assert len(d)==55
+          d['missing']=d.entered-d.known
+          d['net']=d.net_sum/d.n
+          d.to_csv(O/'daily.csv',index=False)
+          def summary(g):
+              return {'days':len(g),'signals':int(g.n.sum()),'entered':int(g.entered.sum()),'known':int(g.known.sum()),'missing':int(g.missing.sum()),'gross_known':float(g.gross_sum.sum()/g.known.sum()),'net_event':float(g.net_sum.sum()/g.n.sum()),'net_date':float(g.net.mean()),'net_loss':float(g.loss_sum.sum()/g.n.sum()),'win_rate':float(g.wins.sum()/g.known.sum())}
+          status={'status':'SM01_ARCHIVE_COMPARISON_COMPLETE','source_run':49092802238,'source_artifacts':['h520-reset03a-events-2021-22','h520-reset03a-events-2023-24'],'dates':[start,end],'cost':cost,'summary':summary(d),'monthly':{str(m):summary(g) for m,g in d.groupby(d.date.dt.to_period('M'))},'exact_same_stock_keys_certified':False,'no_new_data':True,'alpha_validated':False,'limitations':'Original 21-session price/bridge checks, price cap, limit approximation and complete holding path differ from SM01. Archive fingerprints computed here; not proof of independent raw database integrity. No account simulation.'}
+          (O/'STATUS.json').write_text(json.dumps(status,indent=2,allow_nan=False))
+          print('SM01_ARCHIVE_STATUS',json.dumps(status,allow_nan=False),flush=True)
+          print('SM01_ARCHIVE_DAILY',d[['date','n','entered','known','net']].to_json(orient='records',date_format='iso',double_precision=10),flush=True)
+          PY
+          python -u out/compare.py
+          (cd out && sha256sum * > ../hashes.txt && mv ../hashes.txt SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sm01-crosscheck
+          path: out/
+          retention-days: 30
