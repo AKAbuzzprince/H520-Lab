@@ -1,0 +1,181 @@
+name: H520-REPAIR01 state-dependent continuation and exit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-repair01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exit_replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p repair01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('repair01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('repair01/results.jsonl','w')")
+          extra=r'''
+          # Frozen state hypothesis, not a fitted policy.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          frozen={k:sorted(conditional_pool(ids,F),key=lambda e:sort_key(e,conditional[F][2])) for k,ids in origin.items()}
+          assert sum(bool(v) for v in frozen.values())==311
+          assert sum(map(len,frozen.values()))==573
+          def state(si,k,i,ac):
+              m=holding_ma20[si][k]; m0=holding_ma20[si][i]
+              atr=holding_atr[si][k]*ac[k]
+              fixed=ac[k]/m0-1 if np.isfinite(m0) and m0>0 else np.nan
+              dynamic=ac[k]/m-1 if np.isfinite(m) and m>0 else np.nan
+              z=(ac[k]-m)/atr if np.isfinite(atr) and atr>0 and np.isfinite(m) else np.nan
+              return fixed,dynamic,z
+          def state_bin(x):
+              if not np.isfinite(x):return 'UNKNOWN'
+              return 'BELOW' if x<0 else 'AT_ABOVE'
+          def z_bin(x):
+              if not np.isfinite(x):return 'UNKNOWN'
+              return 'LT_M1' if x<-1 else 'M1_TO_0' if x<0 else '0_TO_1' if x<1 else 'GE_1'
+          def exit_rule(mode,pos,k,ac,ma5,si):
+              fixed,dynamic,z=state(si,k,pos['signal'],ac)
+              m=holding_ma20[si][k]
+              if mode=='STATIC20' and fixed>=0:return 'static20'
+              if mode=='DYNAMIC20' and dynamic>=0:return 'dynamic20'
+              if mode=='Z_PLUS1' and z>=1:return 'z_plus1'
+              if mode=='CROSS520' and np.isfinite(m) and np.isfinite(ma5[k]) and ma5[k]>=m:return 'cross520'
+              if mode=='FAIL_MA5' and np.isfinite(ma5[k]) and ac[k]<ma5[k]:return 'fail_ma5'
+              if mode=='TURN_MA5' and k>0 and np.isfinite(ma5[k-1:k+1]).all() and ma5[k]<ma5[k-1]:return 'turn_ma5'
+              return None
+          assert state_bin(-.01)=='BELOW' and state_bin(0)=='AT_ABOVE'
+          assert [z_bin(x) for x in [-2,-1,0,1]]==['LT_M1','M1_TO_0','0_TO_1','GE_1']
+          arms={'BASE5':5,'TIME20':20,'STATIC20':20,'DYNAMIC20':20,'Z_PLUS1':20,'CROSS520':20,'FAIL_MA5':20,'TURN_MA5':20}
+          emit('REPAIR01_PROTOCOL',{'scope':'2025-01-02..2026-09-24 reused development only','panel':'one highest-ranked affordable candidate per frozen signal date, independent 20k budget, no after-open replacement; plus actual BASE5 entries. Follow hypothetical continuation to 19th holding close even beyond BASE5 exit, stop observation at known STOP8/ST/identity/missing/bridge state. At each eligible close compare net proceeds at next open vs open h sessions later (h=1,3,5). Same share quantity, exit fee recalculated; entry fee sunk. Fixed future endpoints ignore subsequent stop and intervening signals; no execution claim if blocked; report attrition. Group by entry age 1-3/4-5/6-10/11-19 and exact age in separate tables, signal-date equal-weight summaries. Descriptive, correlated repeated observations, no cutoff selection.','states':'fixed signal-day MA20 percentage distance, current MA20 percentage distance, current (adjusted close-MA20)/adjusted ATR14 simple mean. Fixed/dynamic bins below zero vs at or above; Z bins <-1,[-1,0),[0,1),>=1. MA20 not fair value.','accounts':arms,'execution':'same F60 rank and selection, fixed 20k, 1 slot, STOP8 preserved, original 5 or 20 session scheduled close proxy, other exits at close signal next feasible open, 50/20bps per side, annual resets and full period; no optimization or promotion'})
+          def replay(mode,beg,end,bps):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              if mode not in ('BASE5','TIME20'):
+                  extra_exit_rules['STOP8']=lambda pos,k,ac,ma5,si:exit_rule(mode,pos,k,ac,ma5,si)
+              try:return run('520',q,'REPAIR01',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,arms[mode],False,False)
+              finally:
+                  extra_exit_rules.pop('STOP8',None)
+                  initial=20000.;cost_floor=0.;budget_policy=None
+          # Actual BASE5 ledger and all independent affordable orders, both built before inspecting future states.
+          base=replay('BASE5',first,last,50)
+          assert abs(base['return']-1.5232678550344922)<1e-8 and base['sells']==76
+          cost_floor=.005
+          codeidx={c:i for i,c in enumerate(codes)}
+          actual=[(int(k)-1,codeidx[code],int(qty)) for k,phase,side,code,qty,*_ in base['ledger'] if side=='BUY']
+          assert len(actual)==base['buys']
+          independent=[];ordersqa=Counter()
+          for i,ids in frozen.items():
+              if not ids:continue
+              for e in ids:
+                  si=int(S[e]);cap=math.floor(paths[si][3][i]*1.10*100+.50000001)/100
+                  qty=quantity(20000.,cap,5.)
+                  if qty<=0:continue
+                  ordersqa['ordered']+=1
+                  if open_gate[si][0][i+1] and paths[si][2][i+1]<=cap+1e-8:
+                      independent.append((i,si,qty));ordersqa['filled']+=1
+                  else:ordersqa['blocked']+=1
+                  break
+              else:ordersqa['unaffordable']+=1
+          emit('REPAIR01_COHORT',{'independent':dict(ordersqa),'actual_entries':len(actual)})
+          panel=[];qa=Counter()
+          for cohort,entries in [('INDEPENDENT_TOP',independent),('BASE5_ACTUAL',actual)]:
+              for i,si,qty in entries:
+                  a=i+1;ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                  sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                  entry_px=open_gate[si][2][a]
+                  for k in range(a,min(a+19,last+1)):
+                      if dead[k] or (reused and pd.notna(ids[k]) and ids[k]!=ids[a]) or not normal[k] or bridge[k] or not np.isfinite(ac[k]):
+                          qa[cohort,'current_invalid']+=1;break
+                      if ac[k]/entry_px-1<=-.08:
+                          qa[cohort,'stop8']+=1;break
+                      fixed,dynamic,z=state(si,k,i,ac);age=k-a+1
+                      band='01_03' if age<=3 else '04_05' if age<=5 else '06_10' if age<=10 else '11_19'
+                      for h in (1,3,5):
+                          qa[cohort,'eligible_'+str(h)]+=1
+                          u,v=k+1,k+1+h
+                          if v>last:
+                              qa[cohort,'boundary_'+str(h)]+=1;continue
+                          if dead[u:v+1].any() or bridge[u:v+1].any() or (reused and any(pd.notna(x) and x!=ids[a] for x in ids[u:v+1])):
+                              qa[cohort,'future_invalid_'+str(h)]+=1;continue
+                          if not open_gate[si][1][u] or not open_gate[si][1][v]:
+                              qa[cohort,'blocked_'+str(h)]+=1;continue
+                          vu=qty*open_gate[si][2][u]/fac[a];vv=qty*open_gate[si][2][v]/fac[a]
+                          netu=vu-fee(vu,'sell');netv=vv-fee(vv,'sell')
+                          if not np.isfinite(netu) or not np.isfinite(netv) or netu<=0:
+                              qa[cohort,'invalid_value_'+str(h)]+=1;continue
+                          panel.append({'cohort':cohort,'signal_k':i,'signal_date':str(dates[i].date()),'state_date':str(dates[k].date()),'code':codes[si],'age':age,'age_band':band,'h':h,'fixed':fixed,'dynamic':dynamic,'z':z,'fixed_bin':state_bin(fixed),'dynamic_bin':state_bin(dynamic),'z_bin':z_bin(z),'hold_net_increment':netv/netu-1})
+                          qa[cohort,'ok_'+str(h)]+=1
+          cost_floor=0.
+          for cohort in ('INDEPENDENT_TOP','BASE5_ACTUAL'):
+              for h in (1,3,5):
+                  assert qa[cohort,'eligible_'+str(h)]==sum(qa[cohort,key+'_'+str(h)] for key in ('boundary','future_invalid','blocked','invalid_value','ok'))
+          emit('REPAIR01_PANEL_QA',{cohort:{key:v for (c,key),v in qa.items() if c==cohort} for cohort in ('INDEPENDENT_TOP','BASE5_ACTUAL')})
+          df=pd.DataFrame(panel);assert len(df)>0
+          df.to_csv('repair01/state_panel.csv.gz',index=False,compression='gzip')
+          summary=[]
+          for axis in ('fixed_bin','dynamic_bin','z_bin'):
+              for age_axis in ('age_band','age'):
+                  for keys,g in df.groupby(['cohort',age_axis,'h',axis],dropna=False):
+                      daily=g.groupby('signal_k').hold_net_increment.mean()
+                      d={'cohort':keys[0],'age_axis':age_axis,'age':str(keys[1]),'h':int(keys[2]),'axis':axis,'state':keys[3],'rows':len(g),'signal_dates':len(daily),'mean_increment':float(daily.mean()),'median_increment':float(daily.median()),'positive_date_rate':float((daily>0).mean())}
+                      summary.append(d)
+                      if age_axis=='age_band' and axis=='z_bin' and keys[0]=='INDEPENDENT_TOP':emit('REPAIR01_STATE',d)
+          pd.DataFrame(summary).to_csv('repair01/state_summary.csv',index=False)
+          rows=[]
+          for period,beg,end in periods:
+              for bps in (50,20):
+                  ref=None
+                  for mode in arms:
+                      z=base if (period=='FULL' and bps==50 and mode=='BASE5') else replay(mode,beg,end,bps)
+                      if mode=='BASE5':ref=z
+                      if period=='FULL' and bps==20 and mode=='BASE5':assert abs(z['return']-1.9174369802255526)<1e-8
+                      ret=np.array([t['ret'] for t in z['trades']],float)
+                      d={k:z[k] for k in ('return','mdd','cagr252','buys','sells','avg_hold','avg_exposure','trade_win','trade_payoff','fees','ledger_hash','open_positions','stress_return','without_top_two_pnl_return','counters')}
+                      d.update(period=period,bps=bps,arm=mode,delta_return=z['return']-ref['return'],delta_mdd=z['mdd']-ref['mdd'],log_growth=float(np.log1p(z['return'])),mean_trade=float(ret.mean()) if len(ret) else None,tail10=int((ret>=.1).sum()),loss8=int((ret<=-.08).sum()),exit_reasons=dict(Counter(t['reason'] for t in z['trades'])))
+                      emit('REPAIR01_RESULT',d);rows.append(d)
+                      if period=='FULL':
+                          tr=pd.DataFrame(z['trades'])
+                          if len(tr):
+                              tr['entry_date']=dates[tr.entry.to_numpy(int)].strftime('%Y-%m-%d')
+                              tr['exit_date']=dates[tr.exit.to_numpy(int)].strftime('%Y-%m-%d')
+                          tr.to_csv(f'repair01/{mode}_{bps}_trades.csv',index=False)
+                          pd.DataFrame({'date':dates[beg:end+1],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'repair01/{mode}_{bps}_nav.csv',index=False)
+          pd.DataFrame(rows).to_csv('repair01/summary.csv',index=False)
+          emit('REPAIR01_COMPLETE',{'runs':len(rows),'panel_rows':len(df),'status':'exploratory, no rule selection','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'repair01','exec')
+          Path('repair01/experiment.py').write_text(final)
+          print('REPAIR01_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run repair state and exit replay
+        run: python -u repair01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-repair01
+          path: repair01/
