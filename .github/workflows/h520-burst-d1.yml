@@ -1,0 +1,321 @@
+name: H520 BURST D1 signed net return falsification
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-d1.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst01
+          run-id: 49204028804
+          github-token: ${{ github.token }}
+          path: burst
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst02-ranking
+          run-id: 49207307985
+          github-token: ${{ github.token }}
+          path: baseline
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in burst baseline clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          sha256sum -c burst/reset03a_input_sha256.txt > out/reset03a_verification.txt
+          find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset_input_sha256.txt
+          test "$(find prior -name events.parquet | wc -l)" = 5
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Chronological pre-board predictive diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score,brier_score_loss
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          # Confirm dependency compatibility before fitting historical data.
+          from sklearn import __version__ as sklearn_version
+          assert sklearn_version=='1.7.2'
+          smoke=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+          smoke.fit(np.array([[-2.],[-1.],[1.],[2.]]),np.array([0,0,1,1]))
+          assert smoke.predict_proba(np.array([[1.]]))[0,1]>.5
+          print('LOGISTIC_DEPENDENCY_QA_PASS',sklearn_version,flush=True)
+          features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          emit('manifest',{'stage':'BURST_D1_SINGLE_FALSIFICATION','protocol_sha256':'ad295f07eafa55925347383ab620d1ab863bbe194641a8d9782983223cd54925','audit_sha256':'35ca80abcb2621e00668461c1e240c6d2a2212531d806c7172b4c759a2268d4d',
+          'source_runs':[49204028804,49092802238,49207307985,49128732303,49134639260],
+          'source_artifacts':[16713683580,16714784930,16682277244,16684462723],
+          'cutoff':'2026-09-24','features':features,
+          'model':'Single alternative. Date total training weight one, each row weight 1/n for its training date. Weighted training-only mean and population SD, intercept, weighted least squares via numpy.linalg.lstsq with rcond=None (minimum norm). Training 2017 onward with mature k+5 strictly before test year first calendar session. All matured net_zero targets incl missing board label; no future outcome used in selection. Annual test 2021..2026.',
+          'target':'Original net_zero = no entry 0; assumed entry missing r5 zero gross minus .00752; otherwise r5-.00752. Same frozen quote proxies. No target transformation or alternative regression.',
+          'comparison':'Replay exact original MODEL4 selection keys, scores, 1154 dates and POOL daily net returns; VOL4 descending sigma20 and ascending code. D1 same universe, top4 predicted value descending, code ascending, no score threshold. Rank before filtering outcomes, require >=20 feature-valid candidates and calendar maturity.',
+          'primary':'D1 absolute net_zero >=.005; D1 minus each MODEL4,VOL4,POOL >=.0025. All four Bonferroni two-sided family95 lower bounds >0, 10000 full calendar 60-session moving blocks seed20261214. >=250 shared days, each arm board coverage>=.90 and entered return coverage>=.95.',
+          'additional_gates':'Every leave-one-year-out absolute and relative MODEL4 >0; net at 100bp total and missing-exit all-loss absolute and relative MODEL4 >0; non-B known gross contribution strictly improves vs MODEL4; net_zero<=-.10 and worst5% mean not worse.',
+          'lot_gate':'Original diagnose.py not supplied; reconstruct disclosed 5000 seat, floor((5000-5.10)/(100*next upper))*100, actual open quote not used to determine quantity, entry proxy, commissions min5 or 3bp, historical transfer/stamp dates, 20bp one-side on assumed buy and sell notional, zero gross for unknown r5 with fees and separate failure count. Validate MODEL4 against published -0.295% (rounded tolerance 0.001pp). This is reconstructed sensitivity not exact diagnose.py; positive result cannot clear exact reproduction gate absent source. Save raw quote/limits, ST/segment/factor snapshots, actual historical code, flag identity uncertified. No assumed real fills, no account simulation.',
+          'stop':'If support inadequate inconclusive; if supported and any required economic primary fails, STOP_BRANCH regardless of unresolved optional replication. If all primary pass but later gates fail stop; if exact lot protocol unavailable mark BLOCKED not promotion. No other target/model/threshold search. No holdout. CA-01 unchanged.'})
+          cols=['pid','code','date','state','label','entry','turn20','g5','vr','r5','r10','m5','b5','b10','pair10','cooldown10','k','next_open_below_upper']
+          d=pd.read_parquet('burst/burst_panel.parquet',columns=cols)
+          d.date=pd.to_datetime(d.date)
+          assert len(d)==2433611 and d.date.max()<=cut and not d.duplicated(['code','date']).any()
+          p=d[d.state.eq(7)&d.cooldown10].copy()
+          assert int(p.b5.eq(1).sum())==12772 and int(p.b5.notna().sum())==267465
+          emit('REPLAY_PASS',{'nonboard_rows':len(d),'cooldown_520':len(p),'board5_hits':int(p.b5.eq(1).sum()),'board5_known':int(p.b5.notna().sum())})
+          calendar=d[['k','date']].drop_duplicates().sort_values('k')
+          assert calendar.k.is_unique and calendar.date.is_unique
+          del d
+          extra=[f for f in features if f not in p.columns]
+          fs=sorted(Path('prior').rglob('events.parquet'));assert len(fs)==5
+          q=pd.concat([pd.read_parquet(f,columns=['code','date','state']+extra) for f in fs],ignore_index=True)
+          q=q[q.state.eq(7)].drop(columns='state')
+          q.date=pd.to_datetime(q.date)
+          assert not q.duplicated(['code','date']).any()
+          p=p.merge(q,on=['code','date'],how='left',validate='one_to_one')
+          del q
+          p['feature_ok']=np.isfinite(p[features].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          p['year']=p.date.dt.year
+          coverage=p.groupby('year').agg(n=('code','size'),feature_ok=('feature_ok','sum')).reset_index()
+          coverage['coverage']=coverage.feature_ok/coverage.n
+          report('FEATURE_COVERAGE',coverage)
+          test_base=p[p.year.ge(2021)]
+          test_coverage=float(test_base.feature_ok.mean())
+          z=p[p.feature_ok].copy()
+          assert z.entry.notna().all()
+          z['entry_ok']=z.entry.astype(bool)
+          z['ret_known']=np.isfinite(z.r5.to_numpy(dtype=float,na_value=np.nan))
+          z['net_known']=np.where(z.ret_known,z.r5-.00752,np.nan)
+          z['net_zero']=np.where(z.entry_ok,z.r5.fillna(0)-.00752,0.)
+          z['net_loss']=np.where(z.entry_ok,z.r5.fillna(-1)-.00752,0.)
+          assert not (z.ret_known&~z.entry_ok).any()
+          z['net100']=np.where(z.entry_ok,z.r5.fillna(0)-.01,0.)
+          assert z.k.notna().all()
+          folds=[];coefs=[];pred=[]
+          for yr in range(2021,2027):
+              test=z[z.year.eq(yr)].copy()
+              first=int(calendar[calendar.date.dt.year.eq(yr)].k.min())
+              train=z[z.k.lt(first-5)&z.m5].copy()
+              assert len(train)>1000 and len(test)>0 and train.k.max()+5<first<=test.k.min()
+              n=train.groupby('date').code.transform('size').to_numpy(float)
+              weight=1/n
+              np.testing.assert_allclose(pd.Series(weight,index=train.index).groupby(train.date).sum(),1.,atol=1e-12,rtol=0)
+              X=train[features].to_numpy(float)
+              mu=np.average(X,axis=0,weights=weight)
+              sd=np.sqrt(np.average((X-mu)**2,axis=0,weights=weight))
+              assert np.isfinite(sd).all() and (sd>0).all()
+              A=np.column_stack([np.ones(len(train)),(X-mu)/sd])
+              y=train.net_zero.to_numpy(float);sw=np.sqrt(weight)
+              beta,_,rank,sv=np.linalg.lstsq(A*sw[:,None],y*sw,rcond=None)
+              pred_d=np.column_stack([np.ones(len(test)),(test[features].to_numpy(float)-mu)/sd])@beta
+              assert np.isfinite(pred_d).all()
+              test['d1_score']=pred_d
+              # Reproduce frozen logistic comparator with the original known-B training sample.
+              tr=train[train.b5.notna()]
+              scaler=StandardScaler()
+              model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+              model.fit(scaler.fit_transform(tr[features].to_numpy(float)),tr.b5.to_numpy(int))
+              assert model.n_iter_.max()<1000
+              test['score']=model.predict_proba(scaler.transform(test[features].to_numpy(float)))[:,1]
+              folds.append({'year':yr,'train_n':len(train),'train_dates':train.date.nunique(),'train_last':train.date.max(),'test_n':len(test),'known_B':int(test.b5.notna().sum()),'rank':int(rank),'min_singular':float(sv[-1]),'max_singular':float(sv[0])})
+              coefs.append({'year':yr,'feature':'intercept','mean':0.,'sd':1.,'coef':float(beta[0])})
+              for name,m,s,b in zip(features,mu,sd,beta[1:]):
+                  coefs.append({'year':yr,'feature':name,'mean':float(m),'sd':float(s),'coef':float(b)})
+              pred.append(test)
+          x=pd.concat(pred,ignore_index=True)
+          report('FOLDS',pd.DataFrame(folds));report('COEFFICIENTS',pd.DataFrame(coefs),72)
+          x.to_parquet(O/'predictions.parquet',index=False,compression='zstd')
+          # Do not select using label/return availability: date maturity uses the
+          # bounded exchange calendar and ranking is on all feature-complete names.
+          rows=[];selections=[]
+          maxk=int(calendar.k.max())
+          for date,g in x.groupby('date',sort=True):
+              assert g.k.nunique()==1
+              if len(g)<20 or int(g.k.iloc[0])+5>maxk:continue
+              assert g.m5.all()
+              arms={'POOL':g,'D1':g.sort_values(['d1_score','code'],ascending=[False,True]).head(4),
+              'MODEL4':g.sort_values(['score','code'],ascending=[False,True]).head(4),
+              'VOL4':g.sort_values(['sigma20','code'],ascending=[False,True]).head(4)}
+              for arm,j in arms.items():
+                  n=len(j); B=j.b5.eq(1); NB=j.b5.eq(0); known=j.ret_known
+                  b=j.r5.where(known&B,0.).sum()/n; nb=j.r5.where(known&NB,0.).sum()/n
+                  unknown_b=j.r5.where(known&j.b5.isna(),0.).sum()/n
+                  cost=.00752*j.entry_ok.mean()
+                  np.testing.assert_allclose(b+nb+unknown_b-cost,j.net_zero.mean(),atol=1e-8,rtol=0)
+                  rows.append({'date':date,'arm':arm,'n':n,'B_known':int(j.b5.notna().sum()),'B_hits':int(B.sum()),
+                  'entry':int(j.entry_ok.sum()),'known_return':int(known.sum()),
+                  'entry_fail':int((~j.entry_ok).sum()),'exit_unknown':int((j.entry_ok&~known).sum()),
+                  'B_return_known':int((B&known).sum()),'NB_return_known':int((NB&known).sum()),
+                  'board5':j.b5.mean(),'B_contribution':b,'NB_contribution':nb,'unknown_B_contribution':unknown_b,'cost':cost,
+                  'net_zero':j.net_zero.mean(),'net_loss':j.net_loss.mean(),'net100':j.net100.mean(),
+                  'down10':j.net_zero.le(-.1).mean(),'gross':j.r5.fillna(0).mean()})
+                  selections.append(j.assign(arm=arm))
+          m=pd.DataFrame(rows);sel=pd.concat(selections,ignore_index=True)
+          old=pd.read_csv('baseline/daily.csv');old.date=pd.to_datetime(old.date)
+          assert m.date.nunique()==1154 and len(m)==4616
+          for arm in ['MODEL4','POOL']:
+              cc=m[m.arm.eq(arm)].merge(old[old.arm.eq(arm)],on='date',suffixes=('_new','_old'),validate='one_to_one')
+              assert len(cc)==1154
+              for col in ['net_zero','net_loss','board5']:
+                  np.testing.assert_allclose(cc[col+'_new'],cc[col+'_old'],atol=1e-8,rtol=0)
+          original=pd.read_parquet('baseline/selection_panel.parquet')
+          original.date=pd.to_datetime(original.date)
+          original=original[original.arm.eq('MODEL4')&original.m5].sort_values(['date','code']).reset_index(drop=True)
+          replay=sel[sel.arm.eq('MODEL4')].sort_values(['date','code']).reset_index(drop=True)
+          assert len(original)==len(replay)==4616
+          assert original[['code','date']].equals(replay[['code','date']])
+          np.testing.assert_allclose(original.score,replay.score,atol=1e-10,rtol=0)
+          emit('BASELINE_REPLAY_PASS',{'dates':1154,'model4_seats':4616,'max_score_error':float(np.abs(original.score-replay.score).max()),
+          'pool_and_model4_daily_contrasts':2308})
+          report('daily',m,5)
+          sm=m.groupby('arm').agg(dates=('date','size'),signals=('n','sum'),B_known=('B_known','sum'),B_hits=('B_hits','sum'),
+          entry=('entry','sum'),known_return=('known_return','sum'),entry_fail=('entry_fail','sum'),exit_unknown=('exit_unknown','sum'),
+          B_return_known=('B_return_known','sum'),NB_return_known=('NB_return_known','sum'),board5=('board5','mean'),
+          B_contribution=('B_contribution','mean'),NB_contribution=('NB_contribution','mean'),cost=('cost','mean'),
+          net_zero=('net_zero','mean'),net_loss=('net_loss','mean'),net100=('net100','mean'),down10=('down10','mean')).reset_index()
+          sm['B_coverage']=sm.B_known/sm.signals
+          sm['entered_return_coverage']=sm.known_return/sm.entry
+          for arm,j in sel.groupby('arm'):
+              # Date-equal for equal four-seat arms; POOL worst tail descriptive record-weight.
+              n=int(np.ceil(.05*len(j)))
+              sm.loc[sm.arm.eq(arm),'worst5_mean']=j.net_zero.nsmallest(n).mean()
+              sm.loc[sm.arm.eq(arm),'positive_profit_mass']=j.net_zero.clip(lower=0).sum()
+              sm.loc[sm.arm.eq(arm),'negative_profit_mass']=j.net_zero.clip(upper=0).sum()
+          report('ARM_SUMMARY',sm)
+          report('YEAR_SUMMARY',m.assign(year=m.date.dt.year).groupby(['arm','year'])[['net_zero','net100','net_loss','board5','NB_contribution','down10']].mean().reset_index(),24)
+          # Frozen raw evidence and independently reconstructed lot sensitivity.
+          lot=sel[sel.arm.isin(['D1','MODEL4','VOL4'])].copy()
+          keys=lot[['pid','code','date','k']].drop_duplicates()
+          assert keys.pid.is_unique
+          keys.to_parquet(O/'lot_keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.raw_open,v.raw_close,v.research_open,v.research_close,v.legacy_factor,
+          v.clean_seg,v.strict_ok,v.tradestatus,v.isST,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,raw_open,raw_close,research_open,research_close,legacy_factor,clean_seg,strict_ok,tradestatus,isST
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2017-01-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          evidence=c.execute("""SELECT f.pid,f.code AS historical_source_code,f.date AS signal_date,j.off,r.* EXCLUDE(code,k)
+          FROM read_parquet('out/lot_keys.parquet') f CROSS JOIN (VALUES (0),(1),(5)) j(off)
+          LEFT JOIN raw r ON r.code=f.code AND r.k=f.k+j.off ORDER BY f.pid,j.off""").df()
+          assert len(evidence)==3*len(keys) and not evidence.duplicated(['pid','off']).any()
+          assert pd.to_datetime(evidence.trade_date).dropna().le(cut).all()
+          evidence.to_parquet(O/'raw_execution_evidence.parquet',index=False)
+          e=evidence[evidence.off.eq(1)][['pid','trade_date','raw_open','up_limit','down_limit','isST','tradestatus']].rename(columns={'trade_date':'buy_date','raw_open':'buy_open','up_limit':'buy_upper','down_limit':'buy_lower','isST':'buy_st','tradestatus':'buy_status'})
+          ex=evidence[evidence.off.eq(5)][['pid','trade_date','raw_close','down_limit','tradestatus','isST']].rename(columns={'trade_date':'sell_date','raw_close':'sell_close','down_limit':'sell_lower','tradestatus':'sell_status','isST':'sell_st'})
+          lot=lot.merge(e,on='pid',how='left',validate='many_to_one').merge(ex,on='pid',how='left',validate='many_to_one')
+          lot.buy_date=pd.to_datetime(lot.buy_date);lot.sell_date=pd.to_datetime(lot.sell_date)
+          u=lot.buy_upper.to_numpy(dtype=float,na_value=np.nan);o=lot.buy_open.to_numpy(dtype=float,na_value=np.nan)
+          valid=np.isfinite(u)&(u>0)&np.isfinite(o)&(o>0)&(o<=u+.005)
+          qty=np.zeros(len(lot),dtype=np.int64);qty[valid]=(np.floor((5000-5.10)/(100*u[valid]))*100).astype(np.int64)
+          can=valid&lot.entry_ok.to_numpy(bool)&(qty>=100)
+          qty[~can]=0
+          buy=np.where(can,qty*o,0.)
+          ret=lot.r5.fillna(0).to_numpy(float)
+          sell=buy*(1+ret)
+          buy_transfer=np.where(lot.buy_date.lt(pd.Timestamp('2022-04-29')),0.00002,0.00001)
+          sell_transfer=np.where(lot.sell_date.lt(pd.Timestamp('2022-04-29')),0.00002,0.00001)
+          stamp=np.where(lot.sell_date.lt(pd.Timestamp('2023-08-28')),0.001,0.0005)
+          fee=np.where(can,np.maximum(5,buy*.0003)+np.maximum(5,sell*.0003)+buy*buy_transfer+sell*sell_transfer+sell*stamp,0.)
+          lot['qty']=qty;lot['buy_value']=buy;lot['sell_value_proxy']=sell;lot['fee_proxy']=fee
+          lot['lot_entry_ok']=can
+          lot['lot_missing_exit']=can&~lot.ret_known
+          lot['lot_net0']=(sell-buy-fee)/5000
+          lot['lot_net20']=(sell-buy-fee-.002*(buy+sell))/5000
+          lot['lot_net20_loss']=lot.lot_net20-np.where(lot.lot_missing_exit,buy/5000,0.)
+          lot.to_parquet(O/'lot_sensitivity.parquet',index=False,compression='zstd')
+          lm=lot.groupby(['arm','date'])[['lot_net0','lot_net20','lot_net20_loss','buy_value','lot_entry_ok','lot_missing_exit']].mean().reset_index()
+          ls=lm.groupby('arm').mean(numeric_only=True).reset_index()
+          report('LOT_SENSITIVITY_RECONSTRUCTED',ls)
+          model_lot=float(ls.loc[ls.arm.eq('MODEL4'),'lot_net20'].iloc[0])
+          lot_replay=abs(model_lot-(-.00295))<=.00001
+          emit('LOT_REPLAY_CHECK',{'reconstructed_MODEL4':model_lot,'audit_rounded_MODEL4':-.00295,'within_rounding_tolerance':bool(lot_replay),
+          'exact_diagnose_py_available':False,'status':'RECONSTRUCTED_NOT_EXACT','note':'Actual broker charges, limit price availability and historical code identity not independently certified.'})
+          sel.to_parquet(O/'selection_panel.parquet',index=False,compression='zstd')
+          sel[~sel.entry_ok|(sel.entry_ok&~sel.ret_known)].to_parquet(O/'failure_panel.parquet',index=False,compression='zstd')
+          # Four fixed primary comparisons, same calendar for all bootstrap draws.
+          dates=pd.DatetimeIndex(calendar.loc[calendar.date.dt.year.ge(2021),'date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          w=m.pivot(index='date',columns='arm',values='net_zero')
+          primary=[];loo=[]
+          for right in ['CASH','MODEL4','VOL4','POOL']:
+              v=(w.D1 if right=='CASH' else w.D1-w[right]).reindex(dates).to_numpy(float)
+              nn=int(np.isfinite(v).sum());assert nn==1154
+              zz=v[ix];cnt=np.isfinite(zz).sum(axis=1)
+              avg=np.divide(np.nansum(zz,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              lo,hi,lo4,hi4=np.nanquantile(avg,[.025,.975,.025/4,1-.025/4])
+              threshold=.005 if right=='CASH' else .0025
+              primary.append({'right':right,'days':nn,'mean':np.nanmean(v),'threshold':threshold,'lower95':lo,'upper95':hi,'lower_family95':lo4,'upper_family95':hi4,
+              'pass':bool(np.nanmean(v)>=threshold and lo4>0)})
+              for yr in range(2021,2027):
+                  loo.append({'right':right,'excluded_year':yr,'mean':np.nanmean(v[dates.year!=yr])})
+          pri=pd.DataFrame(primary);ly=pd.DataFrame(loo)
+          report('PRIMARY',pri);report('LEAVE_ONE_YEAR_OUT',ly)
+          support=bool(pri.days.ge(250).all() and sm.B_coverage.ge(.9).all() and sm.entered_return_coverage.ge(.95).all())
+          stress=[]
+          for metric in ['net100','net_loss']:
+              t=m.pivot(index='date',columns='arm',values=metric)
+              stress.append({'metric':metric,'absolute':t.D1.mean(),'relative_MODEL4':(t.D1-t.MODEL4).mean()})
+          for metric in ['lot_net20','lot_net20_loss']:
+              t=lm.pivot(index='date',columns='arm',values=metric)
+              stress.append({'metric':metric,'absolute':t.D1.mean(),'relative_MODEL4':(t.D1-t.MODEL4).mean()})
+          st=pd.DataFrame(stress);report('STRESS',st)
+          sr=sm.set_index('arm')
+          gates={'primary_support':support,'primary_all':bool(pri['pass'].all()),'loo_absolute_relative':bool(ly[ly.right.isin(['CASH','MODEL4'])]['mean'].gt(0).all()),
+          'stress_100bp_full_loss':bool(st[st.metric.isin(['net100','net_loss'])][['absolute','relative_MODEL4']].gt(0).all().all()),
+          'lot_reconstructed_positive':bool(st[st.metric.eq('lot_net20')][['absolute','relative_MODEL4']].gt(0).all().all()),
+          'lot_replay_rounding':bool(lot_replay),'lot_exact_protocol_reproduced':False,
+          'down10_not_worse':bool(sr.loc['D1','down10']<=sr.loc['MODEL4','down10']),
+          'worst5_not_worse':bool(sr.loc['D1','worst5_mean']>=sr.loc['MODEL4','worst5_mean']),
+          'nonB_contribution_improves':bool(sr.loc['D1','NB_contribution']>sr.loc['MODEL4','NB_contribution'])}
+          emit('GATES',gates)
+          nonlot=['primary_all','loo_absolute_relative','stress_100bp_full_loss','down10_not_worse','worst5_not_worse','nonB_contribution_improves']
+          verdict='INCONCLUSIVE_SUPPORT' if not support else ('STOP_BRANCH' if not all(gates[k] for k in nonlot) or (lot_replay and not gates['lot_reconstructed_positive']) else 'BLOCKED_EXACT_LOT_PROTOCOL')
+          emit('STATUS',{'status':'BURST_D1_DEVELOPMENT_COMPLETE','verdict':verdict,'gates':gates,
+          'alpha_validated':False,'account_backtests':0,'cutoff':str(cut.date()),'formal_gate':'BLOCKED_NOT_CERTIFIED',
+          'note':'No alternate model permitted. Exact diagnose.py not attached; reconstruction not certified. No independent validation or fills.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-d1
+          path: out/
+          retention-days: 30
