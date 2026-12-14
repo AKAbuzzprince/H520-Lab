@@ -1,0 +1,154 @@
+name: META-01B sparse opportunity sensitivity
+on:
+  push:
+    paths: ['.github/workflows/meta-01b.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      OPENBLAS_NUM_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-d1
+          run-id: 49212500858
+          github-token: ${{ github.token }}
+          path: d1
+      - uses: actions/download-artifact@v4
+        with:
+          name: meta-01a
+          run-id: 49263642361
+          github-token: ${{ github.token }}
+          path: a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Frozen sparse-proxy calibration
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in d1 a; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/calibrate.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prev=json.loads(Path('a/STATUS.json').read_text())
+          assert prev['status']=='META_01A_CALIBRATION_COMPLETE' and not prev['alpha_validated']
+          manifest={'stage':'META_01B','source_runs':[49212500858,49263642361],'cutoff':str(cut.date()),'purpose':'Measure how an imperfect observable proxy of a sparse synthetic opportunity behaves under independent and stock/block-clustered latent signals. Compare direct conditional opportunity detection and fixed-capacity net capital returns, not select a market strategy. No new market data or real alpha test.','cohort':'Same feature-complete state7, >=20 candidates and mature five-day date support as A; only 2023-26 test dates. Original returns, entry and unknown outcomes unchanged except explicit injected gross component. Do not select using future entry or outcome availability.','design':'100 replicates, fixed seed20261216, iid normal latent and independent normal proxy noise, or sqrt(.5)*issuer-by-20-session-block normal plus sqrt(.5)*row normal for each. Latent high=Z>1.6448536269514722 (~5% marginal). Observed score P=rho*Z+sqrt(1-rho^2)*noise; fixed same threshold; rho 1,.75,.5. Synthetic effect a*latent_high*known_entered, a=0,.005,.01,.02,.04. Shared latent/noise across rho and amplitudes. No threshold optimization. Correlation is latent/observed before threshold, not binary accuracy.','endpoints':'DIRECT: equal active-date mean net return of observed-high minus observed-not-high on all date candidates; inactive dates missing, report active days. CASH4: select up to 4 highest observed scores above threshold, unfilled seats stay cash. FORCE4: top4 always. Each capital return divided by fixed 4 slots, each date included; compare with independently randomized ranks from identical candidates and identical number of active slots (same random ranks across cash/forced). Outcome unavailable follows archived net_zero; synthetic increment only where realized return known. Each arm receives same injected return for same key. No claims of real fills or overlapping-account PnL.','inference':'10000 common moving-block bootstrap draws of 60 session indices over full calendar including dates with no eligible cohort. Direct two-sided95 lower>0, requires >=250 active dates; economic stage point estimates >=.005 absolute and >=.0025 excess plus both 97.5% two-sided lower>0, as a new diagnostic gate, not exact D1 and not a validated trading rule. 100 replicates descriptive conditional calibration; no universal FPR. Date bootstrap not issuer-cluster-certified. Report full cell matrix, no result-driven selection.','stop':'Do not reopen old strategies, change CB-END or read sealed period. Synthetic-only. Keep failures and exact source hashes.'}
+          (O/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False))
+          cols=['code','date','k','state','m5','entry_ok','ret_known','net_zero']
+          p=pd.read_parquet('d1/predictions.parquet',columns=cols)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
+          q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
+          q=q[q.n.ge(20)&q.mature].sort_index()
+          p=p[p.date.isin(q.index)&p.date.dt.year.ge(2023)].sort_values(['date','code']).reset_index(drop=True)
+          q=q[q.index.year>=2023]
+          T=len(q);counts=q.n.to_numpy(int);k=q.k.to_numpy(int);M=int(counts.max())
+          assert T==prev['test_dates']==739 and len(p)==prev['test_rows']==104030 and np.all(np.diff(k)>0)
+          mask=np.arange(M)[None,:]<counts[:,None]
+          def pad(v,fill=0,dtype=float):
+              a=np.full((T,M),fill,dtype=dtype);a[mask]=v;return a
+          y=pad(p.net_zero.to_numpy(float));known=pad((p.entry_ok&p.ret_known).to_numpy(bool),False,bool)
+          assert np.isfinite(y[mask]).all()
+          old=pd.read_csv('d1/daily.csv');old.date=pd.to_datetime(old.date)
+          pool=old[old.arm.eq('POOL')].set_index('date').reindex(q.index).net_zero.to_numpy()
+          replay=float(np.max(np.abs(y.sum(axis=1)/counts-pool)));assert replay<1e-6
+          groups=pd.factorize(pd.MultiIndex.from_arrays([p.code,p.k.astype(int)//20]),sort=True)[0]
+          G=int(groups.max()+1);N=int(k.max()-k.min()+1);L=60
+          assert N==900
+          brng=np.random.default_rng(20261217)
+          ix=(brng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          bw=np.stack([np.bincount(i,minlength=N)[k-k.min()] for i in ix]).astype(float)
+          assert np.all(bw.sum(axis=1)>0)
+          bw/=bw.sum(axis=1)[:,None]
+          del ix
+          def top(a):return np.argsort(-np.where(mask,a,-np.inf),axis=1,kind='stable')[:,:4]
+          def take(a,i):return np.take_along_axis(a,i,axis=1)
+          def direct(a,high,active,nh,nl):
+              lo=mask&~high
+              return np.divide(np.where(high,a,0).sum(axis=1),nh,out=np.zeros(T),where=active)-np.divide(np.where(lo,a,0).sum(axis=1),nl,out=np.zeros(T),where=active)
+          rng=np.random.default_rng(20261216)
+          rows=[];vec=[];active_vec=[]
+          amps=[0.,.005,.01,.02,.04];threshold=1.6448536269514722
+          for rep in range(100):
+              zi=rng.standard_normal(len(p));ei=rng.standard_normal(len(p))
+              zg=rng.standard_normal(G);eg=rng.standard_normal(G)
+              random_idx=top(pad(rng.random(len(p))))
+              for family in ['IID','BLOCK20']:
+                  z=zi if family=='IID' else (zi+zg[groups])/np.sqrt(2)
+                  e=ei if family=='IID' else (ei+eg[groups])/np.sqrt(2)
+                  latent=pad(z>threshold,False,bool)&mask
+                  unit=latent*known
+                  for rho in [1.,.75,.5]:
+                      pr=pad(rho*z+np.sqrt(1-rho*rho)*e)
+                      high=(pr>threshold)&mask
+                      nh=high.sum(axis=1);nl=counts-nh;active=(nh>0)&(nl>0)
+                      selected=top(pr);act=take(high,selected)
+                      # Same number of active positions for the randomized arm.
+                      assert np.all(act.sum(axis=1)==np.minimum(nh,4))
+                      cash_base=(take(y,selected)*act).mean(axis=1)
+                      cash_unit=(take(unit,selected)*act).mean(axis=1)
+                      random_base=(take(y,random_idx)*act).mean(axis=1)
+                      random_unit=(take(unit,random_idx)*act).mean(axis=1)
+                      force_base=take(y,selected).mean(axis=1);force_unit=take(unit,selected).mean(axis=1)
+                      random_force_base=take(y,random_idx).mean(axis=1);random_force_unit=take(unit,random_idx).mean(axis=1)
+                      a0=np.stack([direct(y,high,active,nh,nl),cash_base,cash_base-random_base,force_base,force_base-random_force_base],axis=1)
+                      a1=np.stack([direct(unit,high,active,nh,nl),cash_unit,cash_unit-random_unit,force_unit,force_unit-random_force_unit],axis=1)
+                      precision=float((latent&high).sum()/max(high.sum(),1));recall=float((latent&high).sum()/max(latent.sum(),1))
+                      for amp in amps:
+                          v=a0+amp*a1
+                          m=v.mean(axis=0);m[0]=v[active,0].mean()
+                          rows.append({'rep':rep,'family':family,'rho':rho,'amplitude':amp,'active_dates':int(active.sum()),'latent_fraction':float(latent.sum()/mask.sum()),'proxy_fraction':float(high.sum()/mask.sum()),'precision':precision,'recall':recall,'cash_utilization':float(act.mean()),'direct_mean':float(m[0]),'cash_net':float(m[1]),'cash_excess':float(m[2]),'force_net':float(m[3]),'force_excess':float(m[4]),'cash_realized_injection':float(amp*cash_unit.mean()),'force_realized_injection':float(amp*force_unit.mean())})
+                          vec.append(v);active_vec.append(active.astype(float))
+              if (rep+1)%10==0:print('META_01B_PROGRESS',rep+1,flush=True)
+          for i in range(0,len(rows),24):
+              v=np.stack(vec[i:i+24],axis=1);a=np.column_stack(active_vec[i:i+24])
+              boot=(bw@v.reshape(T,-1)).reshape(len(bw),v.shape[1],5)
+              denom=bw@a
+              assert np.all(denom>0)
+              boot[:,:,0]/=denom
+              direct_lo=np.quantile(boot[:,:,0],.025,axis=0)
+              econ_lo=np.quantile(boot[:,:,1:],.0125,axis=0)
+              for j in range(v.shape[1]):
+                  r=rows[i+j];d=float(direct_lo[j]);c=econ_lo[j,:2];f=econ_lo[j,2:]
+                  r['direct_lower']=d;r['direct_detect']=bool(r['active_dates']>=250 and d>0)
+                  r['direct_025pp_detect']=bool(r['active_dates']>=250 and d>.0025)
+                  r['cash_mean_gate']=bool(r['cash_net']>=.005 and r['cash_excess']>=.0025)
+                  r['force_mean_gate']=bool(r['force_net']>=.005 and r['force_excess']>=.0025)
+                  r['cash_ci_gate']=bool(np.all(c>0));r['force_ci_gate']=bool(np.all(f>0))
+                  r['cash_econ_gate']=bool(r['cash_mean_gate'] and r['cash_ci_gate'])
+                  r['force_econ_gate']=bool(r['force_mean_gate'] and r['force_ci_gate'])
+          d=pd.DataFrame(rows);keys=['family','rho','amplitude']
+          assert len(d)==3000 and not d.duplicated(['rep']+keys).any()
+          d.to_csv(O/'trials.csv',index=False)
+          fields=['active_dates','latent_fraction','proxy_fraction','precision','recall','cash_utilization','direct_mean','cash_net','cash_excess','force_net','force_excess','cash_realized_injection','force_realized_injection','direct_detect','direct_025pp_detect','cash_mean_gate','force_mean_gate','cash_ci_gate','force_ci_gate','cash_econ_gate','force_econ_gate']
+          s=d.groupby(keys,as_index=False)[fields].mean()
+          s['trials']=100;s.to_csv(O/'summary.csv',index=False)
+          status={'status':'META_01B_CALIBRATION_COMPLETE','test_dates':T,'test_rows':len(p),'groups':G,'replay_max_error':replay,'trials_per_cell':100,'cells':len(s),'alpha_validated':False,'actual_fills_validated':False,'no_new_data':True,'cutoff':str(cut.date())}
+          (O/'STATUS.json').write_text(json.dumps({**status,'summary':s.to_dict('records')},indent=2,allow_nan=False))
+          print('META_01B_STATUS',json.dumps(status),flush=True)
+          print('META_01B_SUMMARY',s.to_json(orient='records',double_precision=8),flush=True)
+          PY
+          python -m py_compile out/calibrate.py
+          python -u out/calibrate.py
+          rm -rf out/__pycache__
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meta-01b
+          path: out/
+          retention-days: 30
