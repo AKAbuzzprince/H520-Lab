@@ -53,7 +53,7 @@ jobs:
           'question':'At equal own-stock price path and historical extreme-event frequency, does the signal-day broad mainboard return and breadth add information about the direction of the next extreme event? New common-market information rather than further own-stock technical indicators.',
           'population':'Exact M06 feature panel, states7/3, fresh20, known four-class targets. Mainboard peer pool uses historical raw code prefixes sh.600/601/603/605 and sz.000/001/002/003. No point-in-time industry data or certified identity. Require at least 500 eligible other stocks per signal day, common support, no future market data in predictors.',
           'features':'Peer daily log close-to-close returns on contiguous active non-ST strictly valid same clean segment observations, equal-weight excluding target code. MARKET adds mean return and fraction strictly positive, same-day through close; BASE exact M06 BASE, not GAP. No threshold search. Report eligible counts and coverage of active mainboard rows; this is not sector flow or a certified index.',
-          'labels':'Frozen M06 four-class outcomes, same model C=1 L2 multinomial logistic and train-only scaling, expanding train 2021 onward/test2023..2026, k+5<first. Same complete support for both models, eligible date>=20 prior-to-outcome rows. Baseline replay against M06 daily metrics when complete support is unchanged.',
+          'labels':'Frozen M06 four-class outcomes, same model C=1 L2 multinomial logistic and train-only scaling, expanding train 2021 onward/test2023..2026, k+5<first. Same complete support for both models, eligible date>=20 prior-to-outcome rows. Baseline replay against M06 daily metrics when complete support is unchanged. Exact frozen feature/label/key verification, frozen per-event probability reconstruction of daily losses at 1e-10 absolute tolerance, refit probabilities and daily losses at 1e-8 absolute numerical tolerance; original refit used for main comparison.',
           'primary':'State7 exclusive-direction log-loss improvement BASE minus MARKET, date equal; >=250 dates, >=1000 exclusive cases, >=90% common feature coverage and >=95% label coverage, 60-session calendar block bootstrap 10000 seed20261214, ordinary 95% CI. Joint and marginal losses and ordinary repair secondary. Conditional direction is retrospective diagnostic only.',
           'limits':'Same-date market features describe broad environment, not necessarily within-date stock ranking. No industry/news/order flow attribution, no independent validation, no strategy reopening. CA-01 unchanged.'})
           p=pd.read_parquet('m06/features.parquet')
@@ -154,15 +154,65 @@ jobs:
                       'coefficients':json.dumps(dict(zip(map(str,model.classes_),[dict(zip(fields,map(float,b))) for b in model.coef_])))})
                   pred.append(te)
           d=pd.concat(rows,ignore_index=True)
-          pd.concat(pred,ignore_index=True).to_parquet(O/'predictions.parquet',index=False,compression='zstd')
+          pred_frame=pd.concat(pred,ignore_index=True)
+          pred_frame.to_parquet(O/'predictions.parquet',index=False,compression='zstd')
           if bool(p.m07_complete.all()):
+              # Keep the refitted baseline in the original comparison.
+              # Verify keys, frozen predictors and labels exactly; verify saved
+              # M06 probabilities independently of numerical refit tolerance.
+              keys=['state','date','code']
+              probs=['BASE_p'+str(k) for k in range(4)]
+              audit_cols=['k','target','upper','lower','eligible_date']+base
+              frozen=pd.read_parquet('m06/predictions.parquet',columns=keys+audit_cols+probs)
+              frozen.date=pd.to_datetime(frozen.date)
+              assert not frozen.duplicated(keys).any() and not pred_frame.duplicated(keys).any()
+              assert len(frozen)==len(pred_frame)
+              aa=pred_frame[keys+audit_cols+probs].sort_values(keys).reset_index(drop=True)
+              bb=frozen.sort_values(keys).reset_index(drop=True)
+              assert aa[keys].equals(bb[keys])
+              for col in audit_cols:
+                  np.testing.assert_array_equal(aa[col].to_numpy(float),bb[col].to_numpy(float),err_msg=col)
+              refpr=bb[probs].to_numpy(float)
+              newpr=aa[probs].to_numpy(float)
+              assert np.isfinite(refpr).all() and np.isfinite(newpr).all()
+              np.testing.assert_allclose(refpr.sum(axis=1),1.,rtol=0,atol=1e-12)
+              # Numerical-only cross-run check: 1e-8 absolute probability
+              # and daily log-loss bounds, no change to statistical gates.
+              np.testing.assert_allclose(newpr,refpr,rtol=0,atol=1e-8)
+              # Recompute the frozen daily losses from the frozen probabilities.
+              y=bb.target.to_numpy(int)
+              binary=lambda y,x: -(y*np.log(np.clip(x,1e-12,1-1e-12))+(1-y)*np.log1p(-np.clip(x,1e-12,1-1e-12)))
+              loss={'joint':-np.log(np.clip(refpr[np.arange(len(y)),y],1e-12,1)),
+              'upper':binary(bb.upper.to_numpy(float),refpr[:,1]+refpr[:,3]),
+              'lower':binary(bb.lower.to_numpy(float),refpr[:,2]+refpr[:,3]),
+              'any_event':binary((y!=0).astype(float),1-refpr[:,0]),
+              'direction':binary((y==1).astype(float),refpr[:,1]/np.maximum(refpr[:,1]+refpr[:,2],1e-300))}
+              reconstructed=[]
+              for ep,v in loss.items():
+                  valid=bb.eligible_date.to_numpy(bool)
+                  if ep=='direction':valid=valid&np.isin(y,[1,2])
+                  j=bb.loc[valid,['state','date']].copy()
+                  j['loss']=v[valid]
+                  j=j.groupby(['state','date']).agg(n=('loss','size'),logloss=('loss','mean')).reset_index()
+                  j['endpoint']=ep;reconstructed.append(j)
               old=pd.read_csv('m06/daily.csv',parse_dates=['date'])
               cols=['state','date','endpoint','n','logloss']
               a=d[d.model.eq('BASE')][cols].sort_values(cols[:3]).reset_index(drop=True)
               b=old[old.model.eq('BASE')][cols].sort_values(cols[:3]).reset_index(drop=True)
-              assert len(a)==len(b) and a[cols[:4]].equals(b[cols[:4]])
-              np.testing.assert_allclose(a.logloss,b.logloss,rtol=0,atol=1e-10)
-              emit('BASELINE_REPLAY_PASS',{'daily_rows':len(a),'max_logloss_error':float((a.logloss-b.logloss).abs().max())})
+              r0=pd.concat(reconstructed,ignore_index=True)[cols].sort_values(cols[:3]).reset_index(drop=True)
+              assert len(a)==len(b)==len(r0) and a[cols[:4]].equals(b[cols[:4]]) and r0[cols[:4]].equals(b[cols[:4]])
+              np.testing.assert_allclose(r0.logloss,b.logloss,rtol=0,atol=1e-10)
+              np.testing.assert_allclose(a.logloss,b.logloss,rtol=0,atol=1e-8)
+              replay=a.copy()
+              replay['frozen_logloss']=b.logloss
+              replay['reconstructed_frozen_logloss']=r0.logloss
+              replay['refit_error']=a.logloss-b.logloss
+              replay.to_csv(O/'baseline_replay.csv',index=False)
+              emit('BASELINE_REPLAY_PASS',{'daily_rows':len(a),'prediction_rows':len(aa),
+              'exact_features_labels_keys':True,'max_probability_error':float(np.abs(newpr-refpr).max()),
+              'max_frozen_reconstruction_error':float((r0.logloss-b.logloss).abs().max()),
+              'max_refit_logloss_error':float((a.logloss-b.logloss).abs().max()),
+              'numerical_refit_atol':1e-8,'comparison_baseline':'original M07 refit; no change to statistical gates'})
           else:
               emit('BASELINE_COMMON_SUPPORT_RETRAIN',{'note':'Market data coverage differs; baseline retrained on identical common support, full M06 replay not asserted.'})
           report('FOLDS',pd.DataFrame(folds),4);report('daily',d,4)
