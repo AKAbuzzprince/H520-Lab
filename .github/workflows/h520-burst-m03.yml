@@ -1,0 +1,223 @@
+name: H520 BURST-M03 limit memory versus extreme-rise memory
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-m03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m02
+          run-id: 49214383120
+          github-token: ${{ github.token }}
+          path: m02
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Frozen source verification
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m02 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb
+          python -m pip freeze > out/environment.txt
+      - name: Fixed history episode diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          controls=['logcap','logamt20','turn20','sigma20','down20','vr','r60_20','r20_10','r10_5','r5_1','r1_0','distance_high60']
+          emit('manifest',{'stage':'BURST_M03_HISTORICAL_LIMIT_MEMORY',
+          'source_runs':[49214383120,49128732303,49134639260],'source_artifacts':[16718810035,16682277244,16684462723],
+          'cutoff':str(cut.date()),'question':'Does a prior closing limit-up episode contain predictive information beyond a nearly equally large rise? Is recent-board memory distinguishable from general extreme-rise memory? Historical associations, not causal evidence.',
+          'population':'Exact M02 event panel, fixed original cooldown and state, complete B5 label and candidate support. No optimization, new buy rules, model fitting, or trading; strategy remains closed.',
+          'history':'Past t-20..t-1. Active non-ST, valid observed vendor price limits, raw reference close >0, upper distance/reference between .08 and .12. Relative move=(raw_close-raw_reference_close)/(up_limit-raw_reference_close). Board follows M02 closing limit definition. Shock=board or nonboard relative move>=.90. Require all 20 valid slots, exactly one shock. B_ONLY=that single shock is a closing board; NEAR_ONLY=nonboard shock; compare these groups. No future data used to define groups.',
+          'matching':'Within same state/date and same age bin (1-5,6-10,11-20 exchange days); each control used at most once per day; deterministic greedy treated code ascending, control minimum sum squared rank distances then code. Rank controls within whole original state/date pool, 12 controls, each absolute rank difference<=.20; exact prechosen thresholds, no relaxation. Primary state7 B_ONLY minus NEAR_ONLY B5 on dates with >=1 matched pair, equally weighted dates. Compare all eligible treated denominator and overlap-day denominator, require >=250 dates, >=70% of ALL eligible treated seats matched, absolute pooled rank standardized mean differences <=.10 for all controls, label completeness=1. Date-level imbalance disclosed. These controls include post-history shock but pre-signal quantities, so estimates are not causal total effects.',
+          'inference':'10000 60-session moving blocks on actual calendar, seed20261214, ordinary 95% primary CI; positive interval only interpreted conditional on support+balance. State3 secondary. Show raw group incidence, conditional tails and 21-60/61-120 history among fresh20; descriptive. No exact historical security identity or transaction data. Reused development only, CA-01 unchanged.'})
+          p=pd.read_parquet('m02/event_panel.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
+          for st,n,nd in [(7,157104,1154),(3,138173,1263)]:
+              j=p[p.state.eq(st)];assert len(j)==n and j.date.nunique()==nd
+          assert p.b5.notna().all() and p.path_complete.all()
+          assert np.isfinite(p[controls].to_numpy(float)).all()
+          p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.tradestatus,v.isST,v.raw_close,v.raw_reference_close,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,tradestatus,isST,raw_close,raw_reference_close
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2020-05-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2020-05-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          calendar=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          assert calendar.k.is_unique and calendar.trade_date.is_unique
+          assert pd.to_datetime(calendar.trade_date).max()<=cut
+          feat=c.execute("""WITH b AS (
+          SELECT *,CASE WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005
+          THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS active_board
+          FROM raw), g AS (
+          SELECT *,CASE WHEN active_board IS NOT NULL AND raw_reference_close>0 AND isfinite(raw_reference_close)
+          AND (up_limit-raw_reference_close)/raw_reference_close BETWEEN .08 AND .12
+          THEN (raw_close-raw_reference_close)/(up_limit-raw_reference_close) END AS relative_move
+          FROM b), a AS (
+          SELECT *,CASE WHEN relative_move IS NOT NULL THEN CAST(active_board=1 OR relative_move>=.90 AS INTEGER) END AS shock
+          FROM g), w AS (
+          SELECT code,trade_date,k,
+          count(active_board) OVER h20 AS known20,coalesce(sum(active_board) OVER h20,0) AS board20,
+          count(active_board) OVER h40 AS known21_60,coalesce(sum(active_board) OVER h40,0) AS board21_60,
+          count(active_board) OVER h60 AS known61_120,coalesce(sum(active_board) OVER h60,0) AS board61_120,
+          count(shock) OVER h20 AS shock_known20,coalesce(sum(shock) OVER h20,0) AS shock_count20,
+          k-max(CASE WHEN shock=1 THEN k END) OVER h20 AS shock_age,
+          max(CASE WHEN shock=1 THEN relative_move END) OVER h20 AS shock_move
+          FROM a
+          WINDOW h20 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING),
+          h40 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 60 PRECEDING AND 21 PRECEDING),
+          h60 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 120 PRECEDING AND 61 PRECEDING))
+          SELECT f.code,f.date,w.* EXCLUDE(code,trade_date) FROM read_parquet('out/keys.parquet') f
+          LEFT JOIN w ON f.code=w.code AND f.date=w.trade_date""").df()
+          feat.date=pd.to_datetime(feat.date)
+          feat=feat.rename(columns={'k':'source_k'})
+          assert len(feat)==len(p) and not feat.duplicated(['code','date']).any()
+          p=p.merge(feat,on=['code','date'],validate='one_to_one')
+          assert p.source_k.notna().all() and p.source_k.eq(p.k).all()
+          assert p.known20.eq(p.history_known20).all() and p.board20.eq(p.history_hits20).all()
+          p['episode']=np.select([p.shock_known20.ne(20),p.shock_count20.eq(0),p.shock_count20.eq(1)&p.board20.eq(1),p.shock_count20.eq(1)&p.board20.eq(0)],['UNKNOWN','NO_SHOCK','B_ONLY','NEAR_ONLY'],default='MULTIPLE')
+          p['agebin']=pd.cut(p.shock_age,[0,5,10,20],labels=['01_05','06_10','11_20'])
+          p.to_parquet(O/'history_panel.parquet',index=False,compression='zstd')
+          report('EPISODE_COVERAGE',p.groupby(['state','episode']).agg(n=('code','size'),dates=('date','nunique'),hits=('b5','sum'),record_rate=('b5','mean')).reset_index())
+          rates=[];memory=[];matches=[];daily=[];all_treated=[]
+          for (state,date),g in p.groupby(['state','date'],sort=True):
+              for epi,j in g.groupby('episode'):
+                  rates.append({'state':state,'date':date,'episode':epi,'n':len(j),'hits':int(j.b5.sum()),'rate':j.b5.mean()})
+              fresh=g[g.history.eq('FRESH')]
+              for col,nknown,nreq in [('board21_60','known21_60',40),('board61_120','known61_120',60)]:
+                  q=fresh[fresh[nknown].eq(nreq)]
+                  for has,j in q.groupby(q[col].gt(0)):
+                      memory.append({'state':state,'date':date,'window':col,'prior_board':bool(has),'n':len(j),'rate':j.b5.mean()})
+              # Ranks are computed from the whole original date pool before matching.
+              h=g.copy()
+              rank=h[controls].rank(method='average',pct=True)
+              h=h.join(rank.add_prefix('rank_'))
+              t=h[h.episode.eq('B_ONLY')].sort_values('code')
+              u=h[h.episode.eq('NEAR_ONLY')].sort_values('code')
+              all_treated.append({'state':state,'date':date,'treated':len(t),'controls':len(u)})
+              if not len(t) or not len(u):continue
+              rc=['rank_'+col for col in controls]
+              u=u.reset_index(drop=True);U=u[rc].to_numpy(float);available=np.ones(len(u),bool)
+              ages=u.agebin.astype(str).to_numpy()
+              selected=[]
+              for _,a in t.iterrows():
+                  delta=U-a[rc].to_numpy(float)
+                  valid=available&(ages==str(a.agebin))&(np.abs(delta)<=.20+1e-12).all(axis=1)
+                  idx=np.flatnonzero(valid)
+                  if not len(idx):continue
+                  pos=idx[np.argmin(np.square(delta[idx]).sum(axis=1))]
+                  available[pos]=False;b=u.iloc[pos]
+                  rec={'state':state,'date':date,'treated_code':a.code,'control_code':b.code,'agebin':str(a.agebin),
+                  'treated_age':a.shock_age,'control_age':b.shock_age,'treated_move':a.shock_move,'control_move':b.shock_move,
+                  'treated_B5':a.b5,'control_B5':b.b5,'treated_r5':a.r5,'control_r5':b.r5,
+                  'distance2':float(np.square(delta[pos]).sum())}
+                  for col in rc:rec['t_'+col]=float(a[col]);rec['c_'+col]=float(b[col])
+                  selected.append(rec)
+              if not selected:continue
+              j=pd.DataFrame(selected);matches.extend(selected)
+              row={'state':state,'date':date,'pairs':len(j),'treated':len(t),'controls':len(u),
+              'treated_rate':j.treated_B5.mean(),'control_rate':j.control_B5.mean(),
+              'difference':(j.treated_B5-j.control_B5).mean(),
+              'treated_upper10':j.treated_r5.dropna().ge(.10).mean(),'control_upper10':j.control_r5.dropna().ge(.10).mean(),
+              'treated_lower10':j.treated_r5.dropna().le(-.10).mean(),'control_lower10':j.control_r5.dropna().le(-.10).mean(),
+              'treated_known_return':int(j.treated_r5.notna().sum()),'control_known_return':int(j.control_r5.notna().sum())}
+              for col in rc:row['mean_rank_diff_'+col]=float((j['t_'+col]-j['c_'+col]).mean())
+              daily.append(row)
+          rr=pd.DataFrame(rates);mm=pd.DataFrame(memory);aa=pd.DataFrame(all_treated)
+          report('EPISODE_RATE',rr.groupby(['state','episode']).agg(dates=('date','size'),n=('n','sum'),hits=('hits','sum'),equal_date_rate=('rate','mean')).reset_index())
+          report('daily_episode',rr,4);report('daily_longer_memory',mm,4);report('daily_matching_support',aa,4)
+          long=[]
+          for (state,win),g in mm.groupby(['state','window']):
+              w=g.pivot(index='date',columns='prior_board',values='rate')
+              if not {False,True}.issubset(w.columns):continue
+              w=w.dropna()
+              long.append({'state':state,'window':win,'common_dates':len(w),'history_board':w[True].mean(),'no_history_board':w[False].mean(),'difference':(w[True]-w[False]).mean()})
+          report('LONGER_MEMORY',pd.DataFrame(long))
+          dc=pd.DataFrame(daily);mp=pd.DataFrame(matches)
+          if len(mp):
+              assert not mp.duplicated(['state','date','treated_code']).any() and not mp.duplicated(['state','date','control_code']).any()
+              mp.to_parquet(O/'matched_pairs.parquet',index=False,compression='zstd')
+          report('daily_matched',dc,4)
+          dates=pd.DatetimeIndex(pd.to_datetime(calendar.loc[pd.to_datetime(calendar.trade_date).dt.year.ge(2021),'trade_date']))
+          rng=np.random.default_rng(20261214);N=len(dates);L=60
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def ci(v):
+              a=v.reindex(dates).to_numpy(float)
+              if np.isfinite(a).sum()<60:return np.nan,np.nan
+              z=a[ix];n=np.isfinite(z).sum(axis=1);m=np.divide(np.nansum(z,axis=1),n,out=np.full(len(n),np.nan),where=n>0)
+              return np.nanquantile(m,[.025,.975])
+          results=[];balance=[]
+          for state in [7,3]:
+              at=aa[aa.state.eq(state)]
+              nt=int(at.treated.sum());overlap=int(at.loc[at.controls.gt(0),'treated'].sum())
+              j=dc[dc.state.eq(state)].set_index('date') if len(dc) else pd.DataFrame()
+              if not len(j):
+                  results.append({'state':state,'dates':0,'treated_total':nt,'matched':0,'support_pass':False,'positive_interval':False});continue
+              v=mp[mp.state.eq(state)];lo,hi=ci(j.difference)
+              smds=[]
+              for col in controls:
+                  a=v['t_rank_'+col].to_numpy(float);b=v['c_rank_'+col].to_numpy(float)
+                  sd=np.sqrt((a.var()+b.var())/2)
+                  smd=(a.mean()-b.mean())/sd if sd>0 else (0. if a.mean()==b.mean() else np.inf)
+                  smds.append(abs(smd))
+                  balance.append({'state':state,'control':col,'pooled_rank_smd':smd,'mean_abs_daily_rank_diff':j['mean_rank_diff_rank_'+col].abs().mean()})
+              n=len(v);assert n==int(j.pairs.sum())
+              support=bool(len(j)>=250 and n/nt>=.70 and max(smds)<=.10)
+              results.append({'state':state,'dates':len(j),'treated_total':nt,'treated_overlap_dates':overlap,'matched':n,
+              'match_rate_all':n/nt,'match_rate_overlap':n/overlap if overlap else np.nan,'max_abs_pooled_rank_smd':max(smds),
+              'treated_rate':j.treated_rate.mean(),'control_rate':j.control_rate.mean(),'difference':j.difference.mean(),'lower95':lo,'upper95':hi,
+              'treated_upper10':j.treated_upper10.mean(),'control_upper10':j.control_upper10.mean(),
+              'treated_lower10':j.treated_lower10.mean(),'control_lower10':j.control_lower10.mean(),
+              'treated_return_coverage':j.treated_known_return.sum()/n,'control_return_coverage':j.control_known_return.sum()/n,
+              'support_pass':support,'positive_interval':bool(support and lo>0)})
+          result=pd.DataFrame(results)
+          report('MATCH_BALANCE',pd.DataFrame(balance));report('PRIMARY_AND_STATE_CONTROL',result)
+          q=result[result.state.eq(7)].iloc[0]
+          emit('STATUS',{'status':'BURST_M03_MEMORY_DIAGNOSTIC_COMPLETE','primary_support_pass':bool(q.support_pass),
+          'limit_specific_increment_supported':bool(q.positive_interval),'causal_mechanism_identified':False,'alpha_validated':False,
+          'strategy_branch':'STOP_BRANCH_UNCHANGED','account_backtests':0,'cutoff':str(cut.date()),
+          'note':'No relaxation or search. Failed support means unresolved, not proof of no limit memory; matched association is not a causal effect.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m03
+          path: out/
+          retention-days: 30
