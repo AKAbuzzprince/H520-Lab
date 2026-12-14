@@ -1,0 +1,104 @@
+name: H520-LIFE06 market-session and survivor confounding
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-life06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-life05
+          run-id: 49354446403
+          github-token: ${{ github.token }}
+          path: input
+      - name: Fixed effect and common support diagnostic
+        run: |
+          set -euo pipefail
+          mkdir -p life06
+          python -m pip install --disable-pip-version-check pandas numpy
+          cat > life06/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          p=list(Path('input').rglob('panel.csv.gz'));assert len(p)==1
+          df=pd.read_csv(p[0])
+          assert len(df)==42887 and df.date.max()<='2026-09-24'
+          assert not df.duplicated(['date','code','age','h']).any()
+          # Same global exchange-session index, next-open entry at signal+1.
+          df=df[(df.h==3)&df.age.between(1,5)&df.state.isin(['WAIT_BELOW','WAIT_ABOVE'])].copy()
+          df['decision_k']=df.signal_k+df.age
+          df['below']=(df.state=='WAIT_BELOW').astype(int)
+          df['late']=(df.age>=4).astype(int)
+          df['interaction']=df.below*df.late
+          assert (df.decision_k>df.signal_k).all()
+          emit('LIFE06_PROTOCOL',{'scope':'same frozen LIFE05 open-known panel, 2021-09-25..2026-09-24; core 2023-09-25 onward; development only; no new data or parameters','primary':'within actual decision-session fixed effects, regress three-session marginal proceeds return on exact holding-age indicators (ages 2..5), below-MA20 and below x late (age4-5). Report negative interaction coefficient (early relative to late). Equal total weight per decision session; mixed below/above sessions only; require >=100 such sessions, >=30 sessions per aggregate cell, full rank and condition <=1e9. Calendar block bootstrap 3000, 60 sessions, 98.75% intervals over two windows x two descriptive axes conservatively. Same-signal-session fixed effects as secondary control. No causal claim, no optimization.','secondary':'common event survivors with both early and late observation and within-event fixed effects, descriptive only; event composition and endpoint selection are still endogenous; report support and no strategy promotion. Fixed endpoints do not account for risk exits or capital recycling.'})
+          def regress(g,axis,window,bootstrap):
+              cols=['age2','age3','age4','age5','below','interaction']
+              g=g.copy()
+              for j in range(2,6):g['age'+str(j)]=(g.age==j).astype(int)
+              # Decision date / signal date: keep both signs, not required to have all four states.
+              keep=g.groupby(axis).below.nunique()
+              g=g[g[axis].isin(keep[keep==2].index)]
+              if g.empty:
+                  emit('LIFE06_RESULT',{'window':window,'axis':axis,'support_pass':False,'reason':'no mixed groups'});return
+              gs=g.groupby(axis)
+              cnts=[int(g[(g.below==b)&(g.late==l)][axis].nunique()) for l in (0,1) for b in (1,0)]
+              lo=int(g[axis].min());hi=int(g[axis].max());N=hi-lo+1
+              A=np.zeros((N,6,6));B=np.zeros((N,6));nonzero=np.zeros(N,int)
+              for k,t in gs:
+                  x=t[cols].to_numpy(float);y=t.r.to_numpy(float)
+                  x=x-x.mean(axis=0);y=y-y.mean()
+                  i=int(k)-lo;A[i]=x.T@x/len(t);B[i]=x.T@y/len(t);nonzero[i]=1
+              def calc(w):
+                  a=np.einsum('nij,n->ij',A,w);b=np.einsum('ni,n->i',B,w)
+                  if np.linalg.matrix_rank(a)<6 or np.linalg.cond(a)>1e9:return None
+                  return -float(np.linalg.solve(a,b)[-1])
+              ones=np.ones(N);point=calc(ones);m=A.sum(axis=0)
+              passed=point is not None and min(cnts)>=30 and int(nonzero.sum())>=100
+              draw=[]
+              if bootstrap and passed:
+                  rng=np.random.default_rng(52096)
+                  for _ in range(3000):
+                      idx=(rng.integers(0,N,size=int(np.ceil(N/60)))[:,None]+np.arange(60)).ravel()[:N]%N
+                      z=calc(np.bincount(idx,minlength=N))
+                      if z is not None:draw.append(z)
+              # Drop each signal year in turn, using fixed estimator (not selecting subsets for deployment).
+              out={'window':window,'axis':axis,'mixed_sessions':int(nonzero.sum()),'rows':len(g),'cell_sessions':cnts,'support_pass':passed,'rank':int(np.linalg.matrix_rank(m)),'condition':float(np.linalg.cond(m)) if np.isfinite(np.linalg.cond(m)) else None,'effect':point,'ci_adjusted':np.quantile(draw,[.00625,.99375]).tolist() if len(draw)>=2850 else None,'bootstrap_valid':len(draw)}
+              emit('LIFE06_RESULT',out);return out
+          def paired(g,window):
+              g=g.copy()
+              for j in range(2,6):g['age'+str(j)]=(g.age==j).astype(int)
+              cols=['age2','age3','age4','age5','below','interaction']
+              A=np.zeros((6,6));B=np.zeros(6);n=0;changed=0
+              for _,t in g.groupby(['date','code']):
+                  if t.late.nunique()!=2:continue
+                  n+=1;changed+=int(t.below.nunique()==2)
+                  x=t[cols].to_numpy(float);y=t.r.to_numpy(float);x-=x.mean(axis=0);y-=y.mean()
+                  A+=x.T@x/len(t);B+=x.T@y/len(t)
+              rank=int(np.linalg.matrix_rank(A));cond=np.linalg.cond(A)
+              effect=-float(np.linalg.solve(A,B)[-1]) if rank==6 and cond<=1e9 else None
+              emit('LIFE06_PAIRED',{'window':window,'both_age_events':n,'state_switch_events':changed,'rank':rank,'condition':float(cond) if np.isfinite(cond) else None,'effect':effect,'note':'condition on survival and observed labels; descriptive, not same estimand'})
+          res=[]
+          for window,cut in [('5Y','2021-09-25'),('3Y','2023-09-25')]:
+              g=df[df.date>=cut]
+              for axis in ('decision_k','signal_k'):
+                  z=regress(g,axis,window,True)
+                  if z:res.append(z)
+              paired(g,window)
+          pd.DataFrame(res).to_json('life06/results.json',orient='records',indent=2)
+          emit('LIFE06_COMPLETE',{'tests':len(res),'status':'diagnostic only; no rule selection'})
+          PY
+          python -m py_compile life06/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u life06/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-life06
+          path: life06/
