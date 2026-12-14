@@ -1,0 +1,146 @@
+name: PEER-H2-D01 next-session dynamic event risk
+on:
+  push:
+    paths: ['.github/workflows/peer-h2-d01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m04
+          run-id: 49217520221
+          github-token: ${{ github.token }}
+          path: m04
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m09
+          run-id: 49222722888
+          github-token: ${{ github.token }}
+          path: m09
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-h1-e01
+          run-id: 49252086355
+          github-token: ${{ github.token }}
+          path: h1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Frozen expanding-year probability comparison
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in m04 m09 h1; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0 scikit-learn==1.6.1
+          python -u - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prior=json.loads(Path('h1/STATUS.json').read_text())
+          assert prior['status']=='H1_E01_DIAGNOSTIC_COMPLETE' and not prior['conditional_response_heterogeneity_supported'] and not prior['alpha_validated']
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          hist=['up21_60','dn21_60','up61_120','dn61_120']
+          common=base+hist+['offset','prev_own','prev_market']
+          specs={'BASE':common,'PEER':common+['prev_peer'],'RANDOM':common+['prev_random'],'BOTH':common+['prev_random','prev_peer']}
+          manifest={'stage':'PEER_H2_D01','source_runs':[49217520221,49222722888,49252086355],'cutoff':str(cut.date()),'question':'Does lagged related-peer residual return improve next-session first upper-limit event probability, compared with baseline and conditional on random peers?','cohort':'Inherited M09 at-risk rows, state7 primary and state3 secondary; known next-session labels only, retrospective availability and complete-label cohort caveats. Not full PIT universe or executable strategy. No same-day features, no current-day common flag. Complete prior-close predictors shared across all models.','models':specs,'protocol':'Fixed multinomial logistic regression C=1, StandardScaler trained on training rows, no tuning, separate state, 2023 train and expanding calendar years 2024-26 test, five-session embargo before each year. Train event-date weights equal, normalized mean one. Upper event binary marginal log loss primary; both BASE minus PEER and RANDOM minus BOTH must have positive 97.5% CI. Date equal weights; 60-session moving blocks, 10000 draws, seed 20261214. At least 250 test dates, 1000 upper events, 70% inherited test rows coverage and all 3 folds. Joint and lower binary log loss descriptive; do not select direction by significance.','limitations':'Previous close is observable in principle; M09 inherited cohort and realized target availability are retrospective. Not formal population validation, no causal inference, no account backtest, no new L2, H1 and H3 prior failures retained.'}
+          (O/'manifest.json').write_text(json.dumps(manifest,indent=2))
+          h=pd.read_parquet('m04/history_features.parquet',columns=['code','date','state','k']+base+hist)
+          h.date=pd.to_datetime(h.date)
+          assert h.date.max()<=cut and not h.duplicated(['code','date']).any()
+          cols=['code','date','state','k','event_date','event_k','offset','hit','prev_own','prev_market','prev_peer','prev_random']
+          r=pd.read_parquet('m09/risk_set.parquet',columns=cols)
+          r.date=pd.to_datetime(r.date);r.event_date=pd.to_datetime(r.event_date)
+          assert r.event_date.max()<=cut and r.date.lt(r.event_date).all() and r.hit.isin([-1,0,1]).all()
+          assert r.event_k.eq(r.k+r.offset).all() and not r.duplicated(['code','date','offset']).any()
+          r=r[r.event_date.dt.year.ge(2023)&r.state.isin([7,3])].copy()
+          r['year']=r.event_date.dt.year
+          z=r.merge(h,on=['code','date','state','k'],how='left',validate='many_to_one',indicator=True)
+          z['eligible']=z['_merge'].eq('both')&np.isfinite(z[specs['BOTH']].to_numpy(float)).all(axis=1)
+          calendar=r[['event_k','event_date']].drop_duplicates().sort_values('event_k')
+          assert calendar.event_k.is_unique and calendar.event_date.is_unique
+          coverage=[];folds=[];pred=[]
+          for state in [7,3]:
+              a=z[z.state.eq(state)]
+              for year in [2024,2025,2026]:
+                  first=int(calendar.loc[calendar.event_date.dt.year.eq(year),'event_k'].min())
+                  tr=a[a.eligible&a.event_k.lt(first-5)].copy()
+                  raw=a[a.year.eq(year)]
+                  te=raw[raw.eligible].copy()
+                  coverage.append({'state':state,'year':year,'raw':len(raw),'eligible':len(te),'raw_upper':int(raw.hit.eq(1).sum()),'eligible_upper':int(te.hit.eq(1).sum())})
+                  assert len(tr)>1000 and len(te)>100 and set(tr.hit.unique())=={-1,0,1}
+                  assert tr.event_k.max()<first-5
+                  w=1/tr.groupby('event_k').event_k.transform('size').to_numpy(float);w=w/w.mean()
+                  y=te.hit.to_numpy(int)
+                  q=te[['code','date','event_date','event_k','state','offset','hit','year']].copy()
+                  for name,features in specs.items():
+                      x=tr[features].to_numpy(float);xt=te[features].to_numpy(float)
+                      sc=StandardScaler().fit(x,sample_weight=w)
+                      m=LogisticRegression(C=1,solver='lbfgs',max_iter=2000,tol=1e-8).fit(sc.transform(x),tr.hit.to_numpy(int),sample_weight=w)
+                      assert np.array_equal(m.classes_,[-1,0,1]) and m.n_iter_.max()<2000
+                      prob=m.predict_proba(sc.transform(xt))
+                      assert np.isfinite(prob).all() and np.allclose(prob.sum(axis=1),1)
+                      p=np.clip(prob,1e-12,1-1e-12)
+                      q[name+'_upper']=-np.where(y==1,np.log(p[:,2]),np.log1p(-p[:,2]))
+                      q[name+'_lower']=-np.where(y==-1,np.log(p[:,0]),np.log1p(-p[:,0]))
+                      q[name+'_joint']=-np.log(p[np.arange(len(y)),y+1])
+                      q[name+'_pup']=prob[:,2]
+                      folds.append({'state':state,'year':year,'model':name,'train_rows':len(tr),'train_last_k':int(tr.event_k.max()),'test_first_k':int(te.event_k.min()),'test_rows':len(te),'iterations':int(m.n_iter_.max())})
+                  pred.append(q)
+          p=pd.concat(pred,ignore_index=True)
+          assert not p.duplicated(['code','date','offset']).any()
+          p.to_parquet(O/'predictions.parquet',index=False)
+          cov=pd.DataFrame(coverage);cov.to_csv(O/'coverage.csv',index=False)
+          pd.DataFrame(folds).to_csv(O/'folds.csv',index=False)
+          daily=p.groupby(['state','event_k','event_date','year'],as_index=False).agg(**{name+'_'+endpoint:(name+'_'+endpoint,'mean') for name in specs for endpoint in ['upper','lower','joint']},n=('hit','size'),upper=('hit',lambda x:int((x==1).sum())))
+          daily.to_csv(O/'daily.csv',index=False)
+          lo_k=int(calendar.loc[calendar.event_date.dt.year.ge(2024),'event_k'].min());hi_k=int(calendar.event_k.max())
+          N=hi_k-lo_k+1;L=60
+          assert N>=L
+          rng=np.random.default_rng(20261214)
+          idx=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          reports=[]
+          for state in [7,3]:
+              a=daily[daily.state.eq(state)].copy();c=cov[cov.state.eq(state)]
+              cv=float(c.eligible.sum()/c.raw.sum())
+              support=len(a)>=250 and int(a.upper.sum())>=1000 and cv>=.70 and a.year.nunique()==3
+              result={'state':state,'test_dates':len(a),'test_rows':int(a.n.sum()),'upper_events':int(a.upper.sum()),'coverage':cv,'support_pass':bool(support),'metrics':{}}
+              for endpoint in ['upper','joint','lower']:
+                  for left,right in [('BASE','PEER'),('RANDOM','PEER'),('RANDOM','BOTH')]:
+                      v=a[left+'_'+endpoint]-a[right+'_'+endpoint]
+                      series=pd.Series(v.to_numpy(float),index=a.event_k).reindex(range(lo_k,hi_k+1)).to_numpy(float)
+                      boot=series[idx];counts=np.isfinite(boot).sum(axis=1)
+                      mean=np.divide(np.nansum(boot,axis=1),counts,out=np.full(len(counts),np.nan),where=counts>0)
+                      primary=state==7 and endpoint=='upper' and (left,right) in [('BASE','PEER'),('RANDOM','BOTH')]
+                      alpha=.025 if primary else .05
+                      lo,hi=np.nanquantile(mean,[alpha/2,1-alpha/2])
+                      result['metrics'][endpoint+'_'+left+'_minus_'+right]={'mean':float(v.mean()),'lower':float(lo),'upper':float(hi),'interval_level':1-alpha,'baseline_loss':float(a[left+'_'+endpoint].mean()),'positive_dates':int(v.gt(0).sum()),'by_year':{str(y):float(v.loc[g.index].mean()) for y,g in a.groupby('year')}}
+              reports.append(result)
+          q=reports[0];m=q['metrics']
+          passed=q['support_pass'] and m['upper_BASE_minus_PEER']['lower']>0 and m['upper_RANDOM_minus_BOTH']['lower']>0
+          result={'status':'H2_D01_DIAGNOSTIC_COMPLETE','reports':reports,'next_session_upper_probability_increment_supported':bool(passed),'alpha_validated':False,'causal_mechanism_identified':False,'formal_network_gate_pass':False,'account_backtests':0,'no_new_l2_read':True,'cutoff':str(cut.date()),'strategy_branch':'STOP_BRANCH_UNCHANGED'}
+          (O/'STATUS.json').write_text(json.dumps(result,allow_nan=False,indent=2))
+          print('PEER_H2_D01_STATUS',json.dumps(result,allow_nan=False))
+          PY
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: peer-h2-d01
+          path: out/
+          retention-days: 30
