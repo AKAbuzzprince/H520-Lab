@@ -1,0 +1,130 @@
+name: META-02B archived selective decision attribution
+on:
+  push:
+    paths: ['.github/workflows/meta-02b.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-d1
+          run-id: 49212500858
+          github-token: ${{ github.token }}
+          path: d1
+      - uses: actions/download-artifact@v4
+        with:
+          name: meta-02a
+          run-id: 49267760251
+          github-token: ${{ github.token }}
+          path: a
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Attribute fixed selective decision and replay archived lots
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in d1 a; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/audit.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prior=json.loads(Path('a/STATUS.json').read_text())
+          assert prior['status']=='META_02A_COMPLETE' and not prior['alpha_validated']
+          protocol={'stage':'META_02B','source_runs':[49212500858,49267760251],'cutoff':str(cut.date()),'purpose':'Post-result attribution, not an independent confirmation or strategy promotion. Keep CASH50 exactly fixed, no alternate threshold/refit/feature search.','decision':'Same archived D1 top4 ranked score then score>=.005, all original eligible dates, inactive slots cash. Replay A all and 2023-26.','decomposition':'With a_t active slots/4, p_t whole eligible pool mean net proxy and s_t selected fixed-slot net, exact mean s = mean(a)*mean(p) + cov(a,p) + mean(s-a*p). Terms: unconditional pool exposure, allocation timing covariance, same-date selection increment vs uniform random expectation. Not risk-adjusted or causal. Report each per-date capital and per selected seat, active date counts, year contributions, drop largest positive date and leave-year out; preserve missing outcomes.','lot':'Use already archived original D1 selection lot_sensitivity.parquet only, no new quotes. Subset by same key and score rule, verify full D1 replay from archived lot rows and exact selected keys. Report lot_net0, lot_net20, lot_net20_loss, notional deployment and entry/exit support. No matched random lot comparator, no exact original diagnose.py, no real fills. Lot proxy not comparable as a causal excess to nonlot random.','inference':'Post-result descriptive intervals 95% for each component, 10000 moving blocks 60 session indices over actual eligible calendar gaps. Ratio of resampled summed selected-slot net to resampled allocation. Timing covariance recomputed inside each bootstrap, not treated as fixed. No hypothesis promotion, no randomization validity claim, no threshold adjustment, no account PnL. Distinguish per-seat pooled and fixed-date averages.','boundaries':'Repeated development data only. Missing exit full loss is a stress bound not realized loss. If source schema/replay fails stop and report. No sealed data, CB-END unchanged.'}
+          (O/'manifest.json').write_text(json.dumps(protocol,ensure_ascii=False,indent=2))
+          cols=['code','date','k','state','m5','entry_ok','ret_known','net_zero','net100','net_loss','d1_score']
+          p=pd.read_parquet('d1/predictions.parquet',columns=cols)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
+          q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
+          q=q[q.n.ge(20)&q.mature].sort_index()
+          p=p[p.date.isin(q.index)].sort_values(['date','d1_score','code'],ascending=[True,False,True])
+          assert len(q)==1154 and len(p)==157104
+          p['rank']=p.groupby('date').cumcount()+1
+          top=p[p['rank'].le(4)].copy()
+          assert len(top)==4616
+          top['active']=top.d1_score.ge(.005)
+          assert int(top.active.sum())==449
+          pool=p.groupby('date').net_zero.mean().reindex(q.index)
+          a=pd.read_csv('a/daily.csv');a.date=pd.to_datetime(a.date)
+          a=a[a.arm.eq('CASH50')].set_index('date').reindex(q.index)
+          assert a.net_zero.notna().all()
+          selected=top[top.active]
+          cash=selected.groupby('date').net_zero.sum().reindex(q.index).fillna(0)/4
+          allocation=selected.groupby('date').size().reindex(q.index).fillna(0)/4
+          np.testing.assert_allclose(cash,a.net_zero,atol=1e-7,rtol=0)
+          np.testing.assert_allclose(allocation,a.seats/4,atol=0,rtol=0)
+          lotcols=['arm','code','date','d1_score','lot_net0','lot_net20','lot_net20_loss','buy_value','lot_entry_ok','lot_missing_exit']
+          lot=pd.read_parquet('d1/lot_sensitivity.parquet',columns=lotcols)
+          lot.date=pd.to_datetime(lot.date)
+          lot=lot[lot.arm.eq('D1')].copy()
+          assert lot.date.max()<=cut and len(lot)==4616 and not lot.duplicated(['code','date']).any()
+          z=top.merge(lot,on=['code','date'],suffixes=('','_lot'),validate='one_to_one')
+          assert len(z)==4616
+          np.testing.assert_allclose(z.d1_score,z.d1_score_lot,rtol=0,atol=1e-10)
+          metrics=['lot_net0','lot_net20','lot_net20_loss','buy_value','lot_entry_ok','lot_missing_exit']
+          assert np.isfinite(z[metrics].to_numpy(float)).all()
+          d=pd.DataFrame({'k':q.k,'pool':pool,'allocation':allocation,'net':cash})
+          d['rand']=d.allocation*d.pool;d['selection']=d.net-d.rand
+          for arm,g in [('force',z),('cash',z[z.active])]:
+              for m in metrics:
+                  d[arm+'_'+m]=g.groupby('date')[m].sum().reindex(q.index).fillna(0)/4
+          assert d.notna().all().all()
+          d.to_csv(O/'daily.csv')
+          z[['code','date','rank','active','d1_score','net_zero','net100','net_loss']+metrics].to_parquet(O/'selected_and_lot.parquet',index=False)
+          def summarize(g):
+              net=g.net.mean();exposure=g.allocation.mean()*g.pool.mean()
+              timing=g.rand.mean()-exposure;selection=g.selection.mean()
+              assert abs(net-exposure-timing-selection)<1e-12
+              f=g.allocation.mean()
+              return {'dates':len(g),'active_dates':int(g.allocation.gt(0).sum()),'seats':int(round(g.allocation.sum()*4)),'utilization':float(f),'net':float(net),'unconditional_pool_exposure':float(exposure),'allocation_timing':float(timing),'within_date_selection':float(selection),'matched_random_net':float(g.rand.mean()),'per_active_seat_net':float(net/f) if f else None,'per_active_seat_excess':float(selection/f) if f else None,'lot_cash_net0':float(g.cash_lot_net0.mean()),'lot_cash_net20':float(g.cash_lot_net20.mean()),'lot_cash_net20_loss':float(g.cash_lot_net20_loss.mean()),'lot_force_net20':float(g.force_lot_net20.mean()),'lot_cash_buy_value_per_slot':float(g.cash_buy_value.mean()),'lot_entries':int(round(g.cash_lot_entry_ok.sum()*4)),'lot_missing_exits':int(round(g.cash_lot_missing_exit.sum()*4))}
+          results=[]
+          for scope,year_min in [('ALL',2021),('META_PERIOD',2023)]:
+              g=d[d.index.year>=year_min].copy()
+              kk=g.k.to_numpy(int);N=int(kk.max()-kk.min()+1);L=60
+              rng=np.random.default_rng(20261220)
+              ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+              w=np.stack([np.bincount(i,minlength=N)[kk-kk.min()] for i in ix]).astype(float)
+              assert np.all(w.sum(axis=1)>0);w/=w.sum(axis=1)[:,None];del ix
+              names=['net','allocation','pool','rand','selection','cash_lot_net20','cash_lot_net20_loss']
+              b=w@g[names].to_numpy(float)
+              assert np.all(b[:,1]>0)
+              e=b[:,1]*b[:,2];t=b[:,3]-e
+              series={'net':b[:,0],'unconditional_pool_exposure':e,'allocation_timing':t,'within_date_selection':b[:,4],'per_active_seat_net':b[:,0]/b[:,1],'per_active_seat_excess':b[:,4]/b[:,1],'lot_cash_net20':b[:,5],'lot_cash_net20_loss':b[:,6]}
+              r=summarize(g);r['scope']=scope
+              r['intervals95']={name:[float(x) for x in np.quantile(v,[.025,.975])] for name,v in series.items()}
+              r['by_year']={str(y):summarize(t) for y,t in g.groupby(g.index.year)}
+              r['leave_year_out']={str(y):summarize(g[g.index.year!=y]) for y in sorted(set(g.index.year))}
+              for name in ['net','selection','cash_lot_net20']:
+                  idx=g[name].idxmax()
+                  r['drop_max_'+name]={'date':str(idx.date()),'contribution':float(g.loc[idx,name]),'remaining':summarize(g.drop(index=idx))}
+              results.append(r)
+          status={'status':'META_02B_COMPLETE','results':results,'source_dates':len(q),'source_rows':len(p),'alpha_validated':False,'actual_fills_validated':False,'no_refit':True,'no_new_data':True,'cutoff':str(cut.date())}
+          (O/'STATUS.json').write_text(json.dumps(status,indent=2,allow_nan=False))
+          print('META_02B_STATUS',json.dumps(status,allow_nan=False),flush=True)
+          PY
+          python -m py_compile out/audit.py
+          python -u out/audit.py
+          rm -rf out/__pycache__
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meta-02b
+          path: out/
+          retention-days: 30
