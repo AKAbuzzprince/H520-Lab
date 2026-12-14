@@ -1,0 +1,178 @@
+name: H520-LIFE05 causal timing and tail dependence audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-life05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-life04
+          run-id: 49353927033
+          github-token: ${{ github.token }}
+          path: reference
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: Historical lifecycle diagnostics
+        run: |
+          mkdir -p life05
+          cat > life05/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          from collections import Counter
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          emit('LIFE05_PROTOCOL',{'scope':'same recent CORE12 cohort, no sealed data; audit only, no model selection','primary':'replay LIFE04 with open-known eligibility proxy, check all common keys/state/outcome parity and added/lost labels; separately report signal-date-weighted early-vs-late interaction after dropping top two absolute influence dates, leave-one-calendar-year-out, common signal dates and chronological slices; no promotion','timing':'feature-prefix calculation independent of future rows; factor ex-date not later than bar; observation age and both outcome-open indices verified; entry uses prior close affordability and next open only (status and ST assumed known at open); exit open proxy uses status, ST, open, preclose and factor, not same-day close/high/low/volume/turn; retain retrospective corporate action and fixed endpoint quality screens as label validity, not execution conditions','limits':'source snapshot availability timestamps and real execution not certified; conditional endpoint selection, no opportunity-cost replay, no independent holdout'})
+          p=list(Path('input').rglob('events.csv'));assert len(p)==1
+          e=pd.read_csv(p[0]);B=e[e.pool=='B02'];F=e[e.pool=='F60'].copy()
+          assert len(B)==8865 and len(F)==1624 and B.flag.sum()==1624
+          assert set(zip(F.code,F.date))==set(zip(B.loc[B.flag==1,'code'],B.loc[B.flag==1,'date']))
+          F=F[(F.date>='2021-09-25')&(F.date<='2026-09-24')].copy().reset_index(drop=True)
+          assert not F.duplicated(['date','code']).any()
+          F['event_id']=np.arange(len(F));F['end_date']=F.block.map({'2017-18':'2018-12-31','2019-20':'2020-12-31','2021-22':'2022-12-31','2023-24':'2024-12-31','2025-26':'2026-09-24'})
+          assert F.end_date.notna().all()
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=2')
+          dates=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2021-09-25' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0]).dt.strftime('%Y-%m-%d').tolist()
+          ix={t:i for i,t in enumerate(dates)};N=len(dates)
+          c.register('wanted',F[['event_id','code','date','end_date']])
+          q=c.execute("""
+          WITH d AS (
+           SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2021-07-01' AND DATE '2026-09-24'
+          ), w AS (
+           SELECT w.event_id,w.code,d2.calendar_date trade_date,d2.k-d.k offset_day
+           FROM wanted w JOIN d ON d.calendar_date=CAST(w.date AS DATE)
+           JOIN d d2 ON d2.k BETWEEN d.k-20 AND d.k+25 AND d2.calendar_date<=CAST(w.end_date AS DATE)
+          ), raw AS (
+           SELECT w.*,b.security_id,b.open op,b.close cl,b.high hi,b.low lo,b.preclose,b.tradestatus,b.isST,b.volume,b.amount,b.turn
+           FROM w JOIN security_master s ON w.code=s.baostock_code AND w.trade_date>=s.list_date AND (s.delist_date IS NULL OR w.trade_date<=s.delist_date)
+           LEFT JOIN bars b ON b.security_id=s.security_id AND b.trade_date=w.trade_date
+          )
+          SELECT raw.*,coalesce(f.back_factor,1.0) fac,f.ex_date factor_date FROM raw ASOF LEFT JOIN adj_factors f
+          ON raw.security_id=f.security_id AND raw.trade_date>=f.ex_date
+          ORDER BY event_id,offset_day
+          """).df();c.close()
+          assert not q.duplicated(['event_id','offset_day']).any()
+          assert (pd.to_datetime(q.trade_date)<=pd.Timestamp('2026-09-24')).all()
+          assert not (pd.to_datetime(q.factor_date)>pd.to_datetime(q.trade_date)).any()
+          assert len(F)==1065
+          def fee(v,sell):return max(max(5.,v*.0003)+v*.00001+v*.0005+(v*.0005 if sell else 0.),v*.005)
+          def qty(cap):
+              if not np.isfinite(cap) or cap<=0:return 0
+              n=int(20000//(cap*100))*100
+              while n>0 and n*cap+fee(n*cap,False)>20000+1e-8:n-=100
+              return n
+          def roll(x,n):return pd.Series(x).rolling(n,min_periods=n).mean().to_numpy()
+          def zbin(z):return 'UNKNOWN' if not np.isfinite(z) else 'LT_M1' if z<-1 else 'M1_TO_0' if z<0 else '0_TO_1' if z<1 else 'GE_1'
+          qa=Counter();rows=[];parity=[];prefix_checks=0
+          for event,g0 in q.groupby('event_id'):
+              b=F.iloc[int(event)];g=g0.set_index('offset_day').reindex(range(-20,26))
+              op,cl,hi,lo,pre,fac,st,status,vol,amt,turn=[g[x].to_numpy(float) for x in ('op','cl','hi','lo','preclose','fac','isST','tradestatus','volume','amount','turn')]
+              trad=(status==1)&(op>0)&(cl>0)&(pre>0)&(hi>=np.maximum(op,cl))&(lo<=np.minimum(op,cl))&(lo>0)&(vol>0)&(amt>0)&np.isfinite(turn)&(turn>=0)&(turn<=100)&(fac>0)&np.isfinite(fac)
+              normal=trad&(st==0)
+              known=(status==1)&(st==0)&np.isfinite(op)&(op>0)&np.isfinite(pre)&(pre>0)&np.isfinite(fac)&(fac>0)
+              ao=op*fac;ac=np.where(trad,cl*fac,np.nan)
+              prev=np.r_[np.nan,ac[:-1]]
+              bridge=np.isfinite(prev)&(np.abs(pre*fac/prev-1)>.005)
+              ma=roll(ac,20);atr=roll(np.where(trad,np.maximum((hi-lo)*fac,np.maximum(abs(hi*fac-prev),abs(lo*fac-prev))),np.nan),14)
+              upper=np.floor(pre*1.10*100+.50000001)/100
+              lower=np.minimum(np.floor(pre*.90*100+.50000001)/100,pre-.01)
+              a=21;assert a+18+1+5<len(g);cap=np.floor(cl[a-1]*1.10*100+.50000001)/100;n=qty(cap)
+              if n<=0 or not known[a] or op[a]>=upper[a]-1e-8 or op[a]>cap+1e-8:
+                  qa['entry_block']+=1;continue
+              ep=ao[a];qa['entry_ok']+=1
+              if pd.notna(b.net) and np.isfinite(ac[a+4]) and not bridge[a:a+5].any():
+                  parity.append(abs(ac[a+4]/ep*.995/1.005-1-float(b.net)))
+              first=None;fb=None
+              for k in range(a,a+19):
+                  if not normal[k] or bridge[k] or not np.isfinite(prev[k]) or g.security_id.iloc[k]!=g.security_id.iloc[a]:
+                      qa['current_invalid']+=1;break
+                  if ac[k]/ep-1<=-.08:
+                      qa['stop8']+=1;break
+                  dr=ac[k]/prev[k]-1
+                  if not np.isfinite(upper[k]) or cl[k]>upper[k]+.005:
+                      qa['unknown_shock']+=1;break
+                  event_type='BOARD' if abs(cl[k]-upper[k])<=.005 else 'NEAR_BOARD' if dr>=.08 else 'NONE'
+                  if first is None and event_type!='NONE':first=(k,event_type)
+                  if fb is None and event_type=='BOARD':fb=k
+                  z=(ac[k]-ma[k])/atr[k] if np.isfinite(atr[k]) and atr[k]>0 else np.nan
+                  # Independent trailing prefix recomputation, including current completed close.
+                  m0=np.mean(ac[k-19:k+1]);t0=np.maximum((hi[k-13:k+1]-lo[k-13:k+1])*fac[k-13:k+1],np.maximum(abs(hi[k-13:k+1]*fac[k-13:k+1]-prev[k-13:k+1]),abs(lo[k-13:k+1]*fac[k-13:k+1]-prev[k-13:k+1])))
+                  a0=np.mean(np.where(trad[k-13:k+1],t0,np.nan))
+                  z0=(ac[k]-m0)/a0 if np.isfinite(a0) and a0>0 else np.nan
+                  assert np.isclose(z,z0,rtol=1e-8,atol=1e-8,equal_nan=True);prefix_checks+=1
+                  age=k-a+1;band='01_03' if age<=3 else '04_05' if age<=5 else '06_10' if age<=10 else '11_19'
+                  state=('WAIT_BELOW' if z<0 else 'WAIT_ABOVE' if np.isfinite(z) else 'WAIT_UNKNOWN') if first is None else first[1]+('_FIRST' if k==first[0] else '_POST12' if k-first[0]<=2 else '_POST3PLUS')
+                  for h in (1,3,5):
+                      qa['eligible_'+str(h)]+=1;u,v=k+1,k+1+h
+                      assert a<=k<u<v<len(g) and v-u==h
+                      if pd.notna(g.trade_date.iloc[v]):
+                          assert pd.Timestamp(g.trade_date.iloc[v])<=pd.Timestamp(b.end_date)<=pd.Timestamp('2026-09-24')
+                      if not known[u] or not known[v] or not(op[u]>lower[u]+1e-8 and op[v]>lower[v]+1e-8) or bridge[u:v+1].any() or any(g.security_id.iloc[j]!=g.security_id.iloc[a] for j in (u,v)):
+                          qa['blocked_or_missing_'+str(h)]+=1;continue
+                      vu=n*ao[u]/fac[a];vv=n*ao[v]/fac[a]
+                      nu=vu-fee(vu,True);nv=vv-fee(vv,True)
+                      if not np.isfinite(nu) or not np.isfinite(nv) or nu<=0:
+                          qa['invalid_value_'+str(h)]+=1;continue
+                      rows.append({'signal_k':ix[b.date],'date':b.date,'block':b.block,'year':int(b.date[:4]),'code':b.code,'age':age,'age_band':band,'z_bin':zbin(z),'state':state,'h':h,'r':nv/nu-1})
+                      qa['ok_'+str(h)]+=1
+          for h in (1,3,5):
+              assert qa['eligible_'+str(h)]==sum(qa[x+'_'+str(h)] for x in ('blocked_or_missing','invalid_value','ok'))
+          assert len(parity)>0 and max(parity)<1e-9
+          emit('LIFE05_PREFIX',{'checks':prefix_checks,'factor_date_check':True,'endpoint_date_check':True})
+          emit('LIFE05_QA',{'frozen_events':len(F),'query_events':int(q.event_id.nunique()),'counts':dict(qa),'endpoint_parity_n':len(parity),'max_error':max(parity)})
+          df=pd.DataFrame(rows);assert len(df)>0
+          df.to_csv('life05/panel.csv.gz',index=False,compression='gzip')
+          p=list(Path('reference').rglob('panel.csv.gz'));assert len(p)==1
+          ref=pd.read_csv(p[0]);assert len(ref)==42887
+          key=['date','code','age','h'];assert not ref.duplicated(key).any() and not df.duplicated(key).any()
+          pair=ref.merge(df,on=key,how='outer',suffixes=('_old','_new'),indicator=True)
+          common=pair[pair._merge=='both']
+          assert len(common)>0
+          assert (common.state_old==common.state_new).all() and (common.z_bin_old==common.z_bin_new).all()
+          assert np.max(np.abs(common.r_old-common.r_new))<1e-9
+          emit('LIFE05_PARITY',{'old':len(ref),'new':len(df),'common':len(common),'old_only':int((pair._merge=='left_only').sum()),'new_only':int((pair._merge=='right_only').sum()),'max_outcome_error':float(np.max(np.abs(common.r_old-common.r_new)))})
+          def analyze(d,label,window):
+              v=d[(d.h==3)&d.age_band.isin(['01_03','04_05'])&d.state.isin(['WAIT_BELOW','WAIT_ABOVE'])]
+              a=pd.concat([v[(v.age_band==age)&(v.state==state)].groupby('date').r.mean().rename(str(j)) for j,(age,state) in enumerate([('01_03','WAIT_BELOW'),('01_03','WAIT_ABOVE'),('04_05','WAIT_BELOW'),('04_05','WAIT_ABOVE')])],axis=1)
+              sign=np.array([1,-1,-1,1])
+              def effect(x):
+                  if (x.count()==0).any():return None
+                  return float(x.mean()@sign)
+              point=effect(a)
+              # Exact leave-one-date influence on the fixed estimand, no parameter selection.
+              influence={str(i):abs(point-effect(a.drop(i))) for i in a.index if effect(a.drop(i)) is not None} if point is not None else {}
+              dropped=sorted(influence,key=lambda x:(-influence[x],x))[:2]
+              # This is a stress sensitivity, not a tradable exclusion.
+              paired=a.dropna()
+              out={'window':window,'panel':label,'effect':point,'cell_dates':a.count().tolist(),'drop_two_influence':effect(a.drop(dropped)),'dropped_dates':dropped,'all_four_common_dates':len(paired),'common_date_effect':effect(paired),'leave_year_out':{y:effect(a[~a.index.str.startswith(y)]) for y in sorted(set(a.index.str[:4]))},'by_year':{y:{'effect':effect(a[a.index.str.startswith(y)]),'support':a[a.index.str.startswith(y)].count().tolist()} for y in sorted(set(a.index.str[:4]))}}
+              emit('LIFE05_SENSITIVITY',out);return out
+          results=[]
+          for window,cut in [('5Y','2021-09-25'),('3Y','2023-09-25')]:
+              for label,d in [('ORIGINAL',ref),('OPEN_KNOWN',df)]:
+                  results.append(analyze(d[d.date>=cut],label,window))
+          pd.DataFrame(results).to_json('life05/sensitivity.json',orient='records',indent=2)
+          emit('LIFE05_COMPLETE',{'rows':len(df),'status':'historical diagnostic only; no strategy promotion'})
+          PY
+          python -m py_compile life05/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u life05/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-life05
+          path: life05/
