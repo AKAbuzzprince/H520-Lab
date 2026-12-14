@@ -147,7 +147,19 @@ jobs:
               d['b'+str(h)]=np.where(d['m'+str(h)]&d['hits'+str(h)].gt(0),1.,
               np.where(d['m'+str(h)]&d['known'+str(h)].eq(h),0.,np.nan))
           d['pair10']=np.where(d.m10&d.pair_hits.gt(0),1.,np.where(d.m10&d.pair_known.eq(9),0.,np.nan))
-          d['next_open_below_upper']=np.where(d.next_k.eq(d.k+1),d.next_open_ok,np.nan)
+          # Nullable integers from DuckDB: absence of the next calendar slot
+          # is unknown, not a negative entry label. Normalize only dtypes.
+          def next_open_proxy(k,next_k,open_ok):
+              contiguous=next_k.eq(k+1).fillna(False).to_numpy(dtype=bool)
+              values=pd.to_numeric(open_ok,errors='raise').to_numpy(dtype=float,na_value=np.nan)
+              return np.where(contiguous,values,np.nan)
+          test=next_open_proxy(pd.Series([1,2,3,4,5],dtype='Int64'),
+              pd.Series([2,3,pd.NA,6,6],dtype='Int64'),
+              pd.Series([1,0,1,1,pd.NA],dtype='Int64'))
+          np.testing.assert_allclose(test,[1.,0.,np.nan,np.nan,np.nan],equal_nan=True)
+          d['next_open_below_upper']=next_open_proxy(d.k,d.next_k,d.next_open_ok)
+          assert d.next_open_below_upper.dropna().isin([0.,1.]).all()
+          print('NULLABLE_NEXT_OPEN_QA_PASS',flush=True)
           # Save narrow evidence table with original feature and label columns.
           d.to_parquet(O/'burst_panel.parquet',index=False,compression='zstd')
           rows=[];daily=[];entry=[];attr=[];recall=[]
