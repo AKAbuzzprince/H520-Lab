@@ -1,0 +1,159 @@
+name: H520 BURST02 early strength and activity
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  burst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst01
+          run-id: 49204028804
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify frozen input
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Fixed ranking and four-slot diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');CUT=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=60):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'BURST02_DEVELOPMENT_EXPLORATORY_RANK_SCREEN','cutoff':str(CUT.date()),
+          'source_run':49204028804,'source_artifact':16713683580,
+          'motivation':'BURST01 revealed lower unconditional 520 board incidence, but stronger incidence for higher turnover and weaker incidence under low prior-return ceilings. This is a data-informed hypothesis in the SAME development data, not independent confirmation.',
+          'population':'Original nonboard repair, shared causal 10-session cooldown. Preserve frozen 520 versus ordinary state. Form ranks from both states pooled on each signal date, complete contemporaneous turn20 and g5, mature 5-session calendar only. No conditioning on subsequent entry, board or return availability.',
+          'ranking':'Fixed score S=(same-day pooled percentile rank of turn20 + same-day pooled percentile rank of prior 5-session log return g5)/2. Higher score first, canonical historical code ascending breaks ties. Fixed four slots per state per date, no future replacement. Turn-only and strength-only are secondary descriptive controls, no selecting best specification.',
+          'primary':'Composite top4 versus uniform random 4 from same-state eligible pool, using exact expected equal-weight uniform mean. H520 three jointly necessary endpoints: conservative board probability lower bound minus uniform upper bound; net quote proxy absolute return and net quote excess against uniform. 75.2bp cost per assumed entry. Both economic quote endpoints must have positive point and corrected lower bounds, and board gain corrected lower bound >0; not formal trading promotion.',
+          'ordinary_counterfactual':'Apply identical score and slot count to ordinary repair; compare both absolute performance and rank lift on paired dates. Do not call a generic activity signal a 520-specific mechanism. Secondary compare score components and matched same-day pooled turn/g5 terciles; no tuning.',
+          'outcomes':'Future board within 5 exchange sessions b5, unknown retained in denominator and separate upper/lower. Net quote proxy: original entry flag false -> idle cash; entry true and r5 known -> r5 minus .00752; entry true and r5 missing -> zero gross less cost for central sensitivity, minus 100% gross less cost for stress; report missing fraction. No real fill, settlement, integer-lot or continuous account simulation.',
+          'support':'At least four eligible contemporaneous names per state per paired day, >=60 paired dates, >=90% feature coverage and board labels in each state, report skipped days and unmatched dates. Date equal weights; fixed 60-session moving block bootstrap 10000 draws seed20261214; primary three-endpoint Bonferroni intervals. Secondary descriptive; no independent verification.',
+          'gate':'RESEARCH_ONLY / ALPHA_NOT_VALIDATED; same development data, no sealed dates, no optimized thresholds or actual account backtest.'})
+          p=pd.read_parquet('prior/burst_panel.parquet',columns=['code','date','group','state','cooldown10','m5','b5','entry','r5','turn20','g5'])
+          p.date=pd.to_datetime(p.date)
+          assert len(p)==2433611 and not p.duplicated(['code','date']).any() and p.date.max()<=CUT
+          assert int(p.cooldown10.sum())==493172
+          x=p[p.cooldown10&p.m5].copy()
+          old=pd.read_csv('prior/BOARD_RATES.csv')
+          old=old[old.cohort.eq('COOLDOWN10')&old.label.eq('b5')]
+          ck=x.groupby('group').b5.agg(['size','count','sum']).reset_index().merge(old[['group','mature','known','hits']],on='group',validate='one_to_one')
+          assert ck['size'].eq(ck.mature).all() and ck['count'].eq(ck.known).all() and ck['sum'].eq(ck.hits).all()
+          report('REPLAY_PASS',ck)
+          x['feature_known']=np.isfinite(x.turn20)&np.isfinite(x.g5)
+          cov=x.groupby('group').agg(mature=('code','size'),valid=('feature_known','sum')).reset_index()
+          cov['coverage']=cov.valid/cov.mature
+          report('FEATURE_COVERAGE',cov)
+          x=x[x.feature_known].copy()
+          assert x.entry.notna().all()
+          x['turn_rank']=x.groupby('date').turn20.rank(method='average',pct=True)
+          x['strength_rank']=x.groupby('date').g5.rank(method='average',pct=True)
+          x['score']=(x.turn_rank+x.strength_rank)/2
+          x['board_lo']=x.b5.eq(1).astype(float)
+          x['board_hi']=np.where(x.b5.isna(),1.,x.board_lo)
+          x['unknown_board']=x.b5.isna().astype(float)
+          x['entry_missing_return']=(x.entry&x.r5.isna()).astype(float)
+          x['entry_ok']=x.entry.astype(float)
+          x['net_zero']=np.where(x.entry,x.r5.fillna(0)-.00752,0.)
+          x['net_stress']=np.where(x.entry,x.r5.fillna(-1)-.00752,0.)
+          x['net_down10']=x.net_stress.le(-.10).astype(float)
+          x['turn_bin']=np.minimum(2,np.floor(x.turn_rank*3)).astype(int)
+          x['strength_bin']=np.minimum(2,np.floor(x.strength_rank*3)).astype(int)
+          ys=['board_lo','board_hi','unknown_board','entry_ok','entry_missing_return','net_zero','net_stress','net_down10']
+          assert np.isfinite(x[ys]).all().all()
+          dates=pd.DatetimeIndex(sorted(p.date.unique()))
+          count=x.groupby(['date','group']).size().unstack(fill_value=0).reindex(columns=['H520','ORDINARY'],fill_value=0)
+          paired=count.index[count.ge(4).all(axis=1)]
+          emit('DATE_SUPPORT',{'calendar_signal_dates':len(dates),'paired_four_slot_dates':len(paired),'h520_four_slot_dates':int(count.H520.ge(4).sum()),'ordinary_four_slot_dates':int(count.ORDINARY.ge(4).sum())})
+          x=x[x.date.isin(paired)].copy()
+          rows=[];sels=[];matched=[]
+          for (date,group),z in x.groupby(['date','group'],sort=True):
+              base=z[ys].mean()
+              for name,col in [('COMPOSITE','score'),('TURN_ONLY','turn_rank'),('STRENGTH_ONLY','strength_rank')]:
+                  a=z.sort_values([col,'code'],ascending=[False,True],kind='stable').head(4)
+                  assert len(a)==4
+                  v=a[ys].mean()
+                  sels.append(a.assign(rank_spec=name,slot=np.arange(1,5)))
+                  rows.append({'date':date,'group':group,'spec':name,'n':len(z),**{y:float(v[y]) for y in ys},
+                  **{'pool_'+y:float(base[y]) for y in ys},'board_gain_conservative':float(v.board_lo-base.board_hi),
+                  'net_excess':float(v.net_zero-base.net_zero),'stress_excess':float(v.net_stress-base.net_stress)})
+          m=pd.DataFrame(rows);selected=pd.concat(sels,ignore_index=True)
+          assert not selected.duplicated(['date','group','rank_spec','slot']).any()
+          selected.to_parquet(O/'selected_slots.parquet',index=False)
+          report('daily',m,5)
+          cols=[*ys,*['pool_'+y for y in ys],'board_gain_conservative','net_excess','stress_excess']
+          report('SUMMARY',m.groupby(['group','spec'])[cols].mean().reset_index(),6)
+          for date,z in x.groupby('date',sort=True):
+              cells=z.groupby(['turn_bin','strength_bin','group'])[ys].mean().unstack('group')
+              nums=z.groupby(['turn_bin','strength_bin','group']).size().unstack('group',fill_value=0)
+              good=nums.reindex(columns=['H520','ORDINARY'],fill_value=0).ge(5).all(axis=1)
+              if not good.any():continue
+              idx=good.index[good];w=nums.loc[idx,'H520'].to_numpy()
+              v=cells.loc[idx]
+              matched.append({'date':date,'h520_n':int(nums.H520.sum()),'matched_h520_n':int(w.sum()),'cells':len(idx),
+              'board_difference':float(np.average(v[('board_lo','H520')]-v[('board_hi','ORDINARY')],weights=w)),
+              'net_difference':float(np.average(v[('net_zero','H520')]-v[('net_zero','ORDINARY')],weights=w)),
+              'stress_difference':float(np.average(v[('net_stress','H520')]-v[('net_stress','ORDINARY')],weights=w))})
+          mt=pd.DataFrame(matched);report('matched_daily',mt,5)
+          if len(mt):
+              emit('MATCHED_DIAGNOSTIC',{'dates':len(mt),'support_fraction':float(mt.matched_h520_n.sum()/mt.h520_n.sum()),
+              'board_difference':float(mt.board_difference.mean()),'net_difference':float(mt.net_difference.mean()),'stress_difference':float(mt.stress_difference.mean())})
+          q=m[m.spec.eq('COMPOSITE')].pivot(index='date',columns='group',values=['board_lo','net_zero','net_stress','board_gain_conservative','net_excess','stress_excess'])
+          cross=pd.DataFrame({'date':q.index,'board_difference':(q[('board_lo','H520')]-q[('board_lo','ORDINARY')]).values,
+          'net_difference':(q[('net_zero','H520')]-q[('net_zero','ORDINARY')]).values,
+          'stress_difference':(q[('net_stress','H520')]-q[('net_stress','ORDINARY')]).values,
+          'board_lift_difference':(q[('board_gain_conservative','H520')]-q[('board_gain_conservative','ORDINARY')]).values,
+          'net_lift_difference':(q[('net_excess','H520')]-q[('net_excess','ORDINARY')]).values})
+          report('CROSS_STATE',cross.mean(numeric_only=True).to_frame().T)
+          report('YEAR_SUMMARY',m.assign(year=m.date.dt.year).groupby(['group','spec','year'])[cols].mean().reset_index(),6)
+          N=len(dates);L=60;assert N>=60
+          rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[]
+          for (group,spec),z in m.groupby(['group','spec']):
+              for y in ['board_gain_conservative','net_zero','net_excess','net_stress','stress_excess']:
+                  v=z.set_index('date')[y].reindex(dates).to_numpy(float);nn=int(np.isfinite(v).sum())
+                  lo=hi=lo3=hi3=np.nan
+                  if nn>=60:
+                      a=v[ix];n=np.isfinite(a).sum(axis=1)
+                      b=np.divide(np.nansum(a,axis=1),n,out=np.full(len(n),np.nan),where=n>0)
+                      lo,hi,lo3,hi3=np.nanquantile(b,[.025,.975,.025/3,1-.025/3])
+                  stats.append({'group':group,'spec':spec,'metric':y,'dates':nn,'mean':float(np.nanmean(v)),'lower95':lo,'upper95':hi,'lower_family95':lo3,'upper_family95':hi3})
+          s=pd.DataFrame(stats);report('bootstrap',s,5)
+          primary=s[s.group.eq('H520')&s.spec.eq('COMPOSITE')&s.metric.isin(['board_gain_conservative','net_zero','net_excess'])]
+          assert len(primary)==3
+          support=bool(len(paired)>=60 and cov.coverage.ge(.90).all() and x.groupby('group').unknown_board.mean().le(.10).all()
+          and m[m.spec.eq('COMPOSITE')].groupby('group').unknown_board.mean().le(.10).all())
+          report('PRIMARY',primary.assign(support_pass=support))
+          emit('STATUS',{'status':'BURST02_DEVELOPMENT_DIAGNOSTIC_COMPLETE','paired_dates':len(paired),'support_pass':support,
+          'three_primary_lower_bounds_positive':bool(support and primary.lower_family95.gt(0).all()),'alpha_validated':False,
+          'account_backtests':0,'cutoff':str(CUT.date()),'note':'Data-informed fixed rank, no independent validation. Quote proxy and fractional slots, not actual trades. No holdout access.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst02
+          path: out/
+          retention-days: 30
