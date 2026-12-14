@@ -47,6 +47,8 @@ jobs:
           cols=['code','date','k','state','m5','entry_ok','ret_known','net_zero','net100','net_loss','d1_score']
           p=pd.read_parquet('d1/predictions.parquet',columns=cols)
           p.date=pd.to_datetime(p.date)
+          # Preserve stored row values; aggregate in float64 to avoid mixed-precision residuals.
+          p[['net_zero','net100','net_loss']]=p[['net_zero','net100','net_loss']].astype(np.float64)
           assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
           q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
           q=q[q.n.ge(20)&q.mature].sort_index()
@@ -69,6 +71,7 @@ jobs:
           lotcols=['arm','code','date','d1_score','lot_net0','lot_net20','lot_net20_loss','buy_value','lot_entry_ok','lot_missing_exit']
           lot=pd.read_parquet('d1/lot_sensitivity.parquet',columns=lotcols)
           lot.date=pd.to_datetime(lot.date)
+          lot[['lot_net0','lot_net20','lot_net20_loss','buy_value']]=lot[['lot_net0','lot_net20','lot_net20_loss','buy_value']].astype(np.float64)
           lot=lot[lot.arm.eq('D1')].copy()
           assert lot.date.max()<=cut and len(lot)==4616 and not lot.duplicated(['code','date']).any()
           z=top.merge(lot,on=['code','date'],suffixes=('','_lot'),validate='one_to_one')
@@ -87,7 +90,8 @@ jobs:
           def summarize(g):
               net=g.net.mean();exposure=g.allocation.mean()*g.pool.mean()
               timing=g.rand.mean()-exposure;selection=g.selection.mean()
-              assert abs(net-exposure-timing-selection)<1e-12
+              residual=float(net-exposure-timing-selection)
+              assert abs(residual)<1e-12, residual
               f=g.allocation.mean()
               return {'dates':len(g),'active_dates':int(g.allocation.gt(0).sum()),'seats':int(round(g.allocation.sum()*4)),'utilization':float(f),'net':float(net),'unconditional_pool_exposure':float(exposure),'allocation_timing':float(timing),'within_date_selection':float(selection),'matched_random_net':float(g.rand.mean()),'per_active_seat_net':float(net/f) if f else None,'per_active_seat_excess':float(selection/f) if f else None,'lot_cash_net0':float(g.cash_lot_net0.mean()),'lot_cash_net20':float(g.cash_lot_net20.mean()),'lot_cash_net20_loss':float(g.cash_lot_net20_loss.mean()),'lot_force_net20':float(g.force_lot_net20.mean()),'lot_cash_buy_value_per_slot':float(g.cash_buy_value.mean()),'lot_entries':int(round(g.cash_lot_entry_ok.sum()*4)),'lot_missing_exits':int(round(g.cash_lot_missing_exit.sum()*4))}
           results=[]
