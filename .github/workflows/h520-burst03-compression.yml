@@ -1,0 +1,260 @@
+name: H520 BURST03 compression and convergence
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst03-compression.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst01
+          run-id: 49204028804
+          github-token: ${{ github.token }}
+          path: burst
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst02-ranking
+          run-id: 49207307985
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in burst clean baseline; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset_input_sha256.txt
+          test "$(find prior -name events.parquet | wc -l)" = 5
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Chronological pre-board predictive diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score,brier_score_loss
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          # Confirm dependency compatibility before fitting historical data.
+          from sklearn import __version__ as sklearn_version
+          assert sklearn_version=='1.7.2'
+          smoke=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+          smoke.fit(np.array([[-2.],[-1.],[1.],[2.]]),np.array([0,0,1,1]))
+          assert smoke.predict_proba(np.array([[1.]]))[0,1]>.5
+          print('LOGISTIC_DEPENDENCY_QA_PASS',sklearn_version,flush=True)
+          features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          extra_features=['log_vol20_60','ma_convergence5']
+          enhanced=features+extra_features
+          emit('manifest',{'stage':'BURST03_FROZEN_COMPRESSION_CONVERGENCE_DEVELOPMENT',
+          'source_runs':[49204028804,49092802238,49128732303,49207307985],
+          'source_artifacts':[16713683580,16682277244,16714784930],'cutoff':'2026-09-24',
+          'hypothesis':'After intermediate volume compression and narrowing moving-average distance, repair stocks may retain burst potential with less non-board downside. Two jointly added features, no threshold or specification search. Their direction is not assumed proven.',
+          'population':'Original BURST01 H520 state7, nonboard signal day, causal cooldown10. Identical complete-feature common sample for BOTH baseline and augmented models, including training. No selection by outcome or future entry availability.',
+          'baseline_features':features,'added_features':extra_features,
+          'new_feature_definition':'log_vol20_60=ln(mean raw reported volume last20 / mean last60), both positive. ma_convergence5=abs(ln(MA5/MA20) five sessions earlier)-abs(ln(MA5/MA20) today), computed from V12 research_close. Positive is narrowing. Require 60 contiguous strict-valid active observations, same historical code and clean segment; no interpolation, backfill or post-signal data. Raw volumes may be affected by corporate actions. Price chain is not certified total return.',
+          'estimator':'Exactly BURST02 L2 logistic C=1, lbfgs, max_iter1000, standardized training features only. Fit two models independently on same rows, same 5-session board label, expanding annual train, test 2021..2026, prior label endpoint strictly before test start. No reweighting or optimization.',
+          'selection':'Equal daily capacity; original top4 concentrated selection primary; top floor(N/5), turnover and full pool secondary; >=20 common-feature candidates per date; rank first, then evaluate matured labels. Tie by historical code. All dates in reused development set.',
+          'primary':'Two necessary economic endpoints for augmented top4: mean net_zero quote proxy absolute vs cash, and paired net_zero difference vs original-model top4 on identical support. 75.2bp roundtrip illustrative cost, unavailable entry zero cash, assumed entry with unknown outcome zero gross minus cost. Both 98.75%/1.25% quantile intervals lower>0 and point estimates >0. Not a final strategy gate.',
+          'secondary':'5-day board rate, 10-day consecutive board incidence, net_loss full-loss missing-exit stress, downside, annual results, leave-one-year-out, conditional known quote returns. Positive economic result still requires independent data and real execution validation. Do not treat full-loss stress as actual loss.',
+          'support':'>=70% original test signal feature support, >=60 paired dates, >=90% board label coverage. Report support by year and baseline on original vs common universe. No holdout access.',
+          'inference':'Equal date weighting; 10000 60-session calendar blocks seed20261214. Two economic primary endpoints Bonferroni family 95%, all other intervals descriptive. No independent validation, no account backtest.'})
+          cols=['code','date','state','label','entry','turn20','g5','vr','r5','r10','m5','b5','b10','pair10','cooldown10','k','next_open_below_upper']
+          d=pd.read_parquet('burst/burst_panel.parquet',columns=cols)
+          d.date=pd.to_datetime(d.date)
+          assert len(d)==2433611 and d.date.max()<=cut and not d.duplicated(['code','date']).any()
+          p=d[d.state.eq(7)&d.cooldown10].copy()
+          assert int(p.b5.eq(1).sum())==12772 and int(p.b5.notna().sum())==267465
+          emit('REPLAY_PASS',{'nonboard_rows':len(d),'cooldown_520':len(p),'board5_hits':int(p.b5.eq(1).sum()),'board5_known':int(p.b5.notna().sum())})
+          calendar=d[['k','date']].drop_duplicates().sort_values('k')
+          assert calendar.k.is_unique and calendar.date.is_unique
+          del d
+          extra=[f for f in features if f not in p.columns]
+          fs=sorted(Path('prior').rglob('events.parquet'));assert len(fs)==5
+          q=pd.concat([pd.read_parquet(f,columns=['code','date','state']+extra) for f in fs],ignore_index=True)
+          q=q[q.state.eq(7)].drop(columns='state')
+          q.date=pd.to_datetime(q.date)
+          assert not q.duplicated(['code','date']).any()
+          p=p.merge(q,on=['code','date'],how='left',validate='one_to_one')
+          del q
+          p['baseline_feature_ok']=np.isfinite(p[features].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          p[['code','date']].to_parquet(O/'feature_keys.parquet',index=False)
+          c=duckdb.connect()
+          c.execute("SET threads=4")
+          c.execute("SET memory_limit='5GB'")
+          # Past-only windows, on one actual historical code and valid chain.
+          c.execute("""CREATE TEMP TABLE past AS
+          SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,research_close,volume
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24'""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM past GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          feat=c.execute("""WITH w AS (
+          SELECT code,trade_date,k,clean_seg,
+          lag(k,59) OVER b AS k59,
+          count(*) FILTER (WHERE strict_ok AND tradestatus=1 AND research_close>0 AND isfinite(research_close)
+          AND volume>=0 AND isfinite(volume)) OVER w60 AS valid60,
+          avg(research_close) OVER w5 AS ma5,avg(research_close) OVER w20 AS ma20,
+          avg(volume) OVER w20 AS v20,avg(volume) OVER w60 AS v60
+          FROM past
+          WINDOW b AS(PARTITION BY code,clean_seg ORDER BY k),
+          w5 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+          w20 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+          w60 AS(PARTITION BY code,clean_seg ORDER BY k ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)),
+          g AS (SELECT *,CASE WHEN ma5>0 AND ma20>0 THEN ln(ma5/ma20) END AS gap FROM w),
+          v AS (SELECT *,lag(gap,5) OVER (PARTITION BY code,clean_seg ORDER BY k) AS gap5 FROM g)
+          SELECT f.code,f.date,v.k AS source_k,
+          CASE WHEN v.k-v.k59=59 AND valid60=60 AND v20>0 AND v60>0
+          THEN ln(v20/v60) END AS log_vol20_60,
+          CASE WHEN v.k-v.k59=59 AND valid60=60 AND isfinite(gap) AND isfinite(gap5)
+          THEN abs(gap5)-abs(gap) END AS ma_convergence5,
+          CASE WHEN v.k-v.k59=59 AND valid60=60 THEN gap END AS v12_gap
+          FROM read_parquet('out/feature_keys.parquet') f
+          LEFT JOIN v ON f.code=v.code AND f.date=v.trade_date""").df()
+          feat.date=pd.to_datetime(feat.date)
+          assert len(feat)==len(p) and not feat.duplicated(['code','date']).any()
+          p=p.merge(feat,on=['code','date'],how='left',validate='one_to_one')
+          assert p.loc[p.source_k.notna(),'source_k'].eq(p.loc[p.source_k.notna(),'k']).all()
+          p['feature_ok']=np.isfinite(p[enhanced].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          emit('NEW_FEATURE_AUDIT',{'rows':len(p),'source_matched':int(p.source_k.notna().sum()),
+          'baseline_complete':int(p.baseline_feature_ok.sum()),'common_complete':int(p.feature_ok.sum()),
+          'v12_state_gap_nonnegative_among_common':int((p.feature_ok&p.v12_gap.ge(0)).sum()),
+          'note':'Gap disagreement is disclosed; original frozen state retained. No filtering based on outcome.'})
+          p['year']=p.date.dt.year
+          coverage=p.groupby('year').agg(n=('code','size'),baseline_ok=('baseline_feature_ok','sum'),feature_ok=('feature_ok','sum')).reset_index()
+          coverage['coverage']=coverage.feature_ok/coverage.n
+          report('FEATURE_COVERAGE',coverage)
+          test_base=p[p.year.ge(2021)]
+          test_coverage=float(test_base.feature_ok.mean())
+          z=p[p.feature_ok].copy()
+          assert z.entry.notna().all()
+          z['entry_ok']=z.entry.astype(bool)
+          z['ret_known']=np.isfinite(z.r5.to_numpy(dtype=float,na_value=np.nan))
+          z['net_known']=np.where(z.ret_known,z.r5-.00752,np.nan)
+          z['net_zero']=np.where(z.entry_ok,z.r5.fillna(0)-.00752,0.)
+          z['net_loss']=np.where(z.entry_ok,z.r5.fillna(-1)-.00752,0.)
+          assert not (z.ret_known&~z.entry_ok).any()
+          folds=[];coefs=[];pred=[]
+          for yr in range(2021,2027):
+              test=z[z.year.eq(yr)].copy()
+              first=calendar[calendar.date.dt.year.eq(yr)].k.min()
+              train=z[z.k.lt(first-5)&z.b5.notna()&z.m5].copy()
+              assert len(train)>1000 and train.b5.nunique()==2 and len(test)>0
+              assert train.k.max()+5<first<=test.k.min()
+              test['fold']=yr
+              for spec,ff,col in [('BASE',features,'score'),('AUG',enhanced,'aug_score')]:
+                  scaler=StandardScaler()
+                  X=scaler.fit_transform(train[ff].to_numpy(float))
+                  model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+                  model.fit(X,train.b5.to_numpy(int))
+                  if model.n_iter_.max()>=1000:raise RuntimeError('model_nonconvergence')
+                  test[col]=model.predict_proba(scaler.transform(test[ff].to_numpy(float)))[:,1]
+                  known=test[test.b5.notna()&test.m5]
+                  folds.append({'spec':spec,'year':yr,'train_n':len(train),'train_last':train.date.max(),'test_n':len(test),'test_known':len(known),
+                  'train_prevalence':float(train.b5.mean()),'test_prevalence':float(known.b5.mean()),
+                  'AP':average_precision_score(known.b5,known[col]),'AUC':roc_auc_score(known.b5,known[col]),
+                  'brier':brier_score_loss(known.b5,known[col])})
+                  for name,beta in zip(ff,model.coef_[0]):
+                      coefs.append({'spec':spec,'year':yr,'feature':name,'standardized_coef':float(beta)})
+              pred.append(test)
+          x=pd.concat(pred,ignore_index=True)
+          report('FOLDS',pd.DataFrame(folds));report('COEFFICIENTS',pd.DataFrame(coefs),144)
+          rows=[];selections=[]
+          for date,g in x.groupby('date',sort=True):
+              if len(g)<20:continue
+              n=len(g)//5
+              a=g.sort_values(['score','code'],ascending=[False,True])
+              b=g.sort_values(['turn20','code'],ascending=[False,True])
+              u=g.sort_values(['aug_score','code'],ascending=[False,True])
+              # Ranking is performed BEFORE outcome or entry filtering.
+              groups={'POOL':g,'BASE20':a.head(n),'TURN20':b.head(n),'BASE4':a.head(4),'TURN4':b.head(4),'AUG20':u.head(n),'AUG4':u.head(4)}
+              for arm,j in groups.items():
+                  mature=j[j.m5]
+                  if not len(mature):continue
+                  known=mature[mature.b5.notna()]
+                  rows.append({'date':date,'arm':arm,'n':len(j),'mature':len(mature),'known':len(known),'hits':int(known.b5.eq(1).sum()),
+                  'board5':known.b5.mean(),'board5_lower':known.b5.sum()/len(mature),
+                  'board5_upper':(known.b5.sum()+len(mature)-len(known))/len(mature),
+                  'pair10':j.pair10.mean(),'entry_rate':mature.entry_ok.mean(),'quote_known':int(mature.ret_known.sum()),
+                  'net_known':mature.net_known.mean(),'net_zero':mature.net_zero.mean(),'net_loss':mature.net_loss.mean(),
+                  'board_entry_hits':int((known.b5.eq(1)&known.entry_ok).sum()),
+                  'down10_loss':mature.net_loss.le(-.10).mean(),'any_board':float(known.b5.eq(1).any())})
+                  if arm!='POOL':
+                      selections.append(j[['code','date','score','aug_score','log_vol20_60','ma_convergence5','turn20','b5','m5','entry_ok','r5','net_zero','net_loss']].assign(arm=arm))
+          m=pd.DataFrame(rows);assert len(m)>0
+          pd.concat(selections,ignore_index=True).to_parquet(O/'selection_panel.parquet',index=False,compression='zstd')
+          report('daily',m,5)
+          sm=m.groupby('arm').agg(dates=('date','nunique'),signals=('n','sum'),mature=('mature','sum'),known=('known','sum'),hits=('hits','sum'),
+          board5=('board5','mean'),board5_lower=('board5_lower','mean'),board5_upper=('board5_upper','mean'),pair10=('pair10','mean'),
+          entry_rate=('entry_rate','mean'),quote_known=('quote_known','sum'),net_known=('net_known','mean'),net_zero=('net_zero','mean'),
+          net_loss=('net_loss','mean'),down10_loss=('down10_loss','mean'),any_board=('any_board','mean'),board_entry_hits=('board_entry_hits','sum')).reset_index()
+          sm['label_coverage']=sm.known/sm.mature
+          report('ARM_SUMMARY',sm)
+          orig=pd.read_csv('baseline/ARM_SUMMARY.csv')
+          assert len(orig)==5 and int(orig.loc[orig.arm.eq('MODEL4'),'dates'].iloc[0])==1154
+          report('ORIGINAL_BASELINE_REFERENCE',orig[['arm','dates','board5','net_zero','net_loss']])
+          report('YEAR_SUMMARY',m.assign(year=m.date.dt.year).groupby(['arm','year'])[['board5','net_known','net_zero','net_loss','entry_rate']].mean().reset_index(),40)
+          dates=pd.DatetimeIndex(calendar.loc[calendar.date.dt.year.ge(2021),'date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[];loo=[]
+          for metric in ['board5','net_zero','net_loss']:
+              w=m.pivot(index='date',columns='arm',values=metric)
+              for left,right in [('AUG20','BASE20'),('AUG4','BASE4'),('AUG4','POOL'),('AUG4','TURN4'),('BASE4','TURN4'),('AUG4','CASH')]:
+                  vv=w[left] if right=='CASH' else w[left]-w[right]
+                  v=vv.reindex(dates).to_numpy(float)
+                  nn=int(np.isfinite(v).sum())
+                  lo=hi=lo2=hi2=np.nan
+                  if nn>=60:
+                      zz=v[ix];cnt=np.isfinite(zz).sum(axis=1)
+                      aa=np.divide(np.nansum(zz,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                      lo,hi,lo2,hi2=np.nanquantile(aa,[.025,.975,.0125,.9875])
+                  stats.append({'metric':metric,'left':left,'right':right,'paired_dates':nn,'difference':float(np.nanmean(v)),'lower95':lo,'upper95':hi,'lower_family95':lo2,'upper_family95':hi2})
+                  for yr in range(2021,2027):
+                      vv=v[dates.year!=yr]
+                      loo.append({'metric':metric,'left':left,'right':right,'excluded_year':yr,'difference':float(np.nanmean(vv))})
+          s=pd.DataFrame(stats);report('CONTRASTS',s);report('leave_one_year_out',pd.DataFrame(loo),6)
+          pri=s[s.metric.eq('net_zero')&s.left.eq('AUG4')&s.right.isin(['BASE4','CASH'])]
+          assert len(pri)==2
+          cov=sm[sm.arm.isin(['AUG4','BASE4'])]
+          support=bool(pri.paired_dates.ge(60).all() and cov.label_coverage.ge(.90).all() and len(cov)==2 and test_coverage>=.70)
+          report('PRIMARY',pri.assign(support_pass=support,test_feature_coverage=test_coverage))
+          emit('STATUS',{'status':'BURST03_DEVELOPMENT_AUGMENTATION_COMPLETE','test_feature_coverage':test_coverage,
+          'primary_support_pass':support,'both_economic_intervals_positive':bool(support and pri.lower_family95.gt(0).all()),
+          'alpha_validated':False,'account_backtests':0,'cutoff':str(cut.date()),
+          'note':'Same support annual walk-forward; reused development data, indicative costs and quote proxies. No independent validation or actual fills.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst03-compression
+          path: out/
+          retention-days: 30
