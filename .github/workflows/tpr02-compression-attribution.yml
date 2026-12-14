@@ -1,0 +1,180 @@
+name: TPR02 decomposition of volume compression
+on:
+  push:
+    paths:
+      - '.github/workflows/tpr02-compression-attribution.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tpr01-trend-pullback
+          run-id: 49216379811
+          github-token: ${{ github.token }}
+          path: tpr01
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in tpr01 clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb
+          python -m pip freeze > out/environment.txt
+      - name: Frozen decomposition
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'TPR02_COMPRESSION_ATTRIBUTION_ONLY','source_runs':[49216379811,49128732303],
+          'source_artifacts':[16718229887,16682277244],'cutoff':str(cut.date()),
+          'question':'Does the TPR01 SHRINK relative return difference come from positive payoff mass, negative payoff mass, entry or unavailable exits? Is relative volume compression also low turnover relative to a pre-impulse reference or merely an unusually active impulse?',
+          'population':'Exact TPR01 mature20 parent and original fixed SHRINK comparison. No new selection, no fitting or threshold search. Reproduce 994 dates, 5264 treated total, 3713 supported, original net20 values and all-loss treatment before attribution.',
+          'decomposition':'Same original prior20 and sigma20 date-tertile strata and overlap; each supported cell weighted by its treated count within date, dates equal. Net zero=positive gross contribution+negative gross contribution-0.00752*entry rate; entry failed and missing exit zero gross; all loss additionally subtract missing exit rate. Show known return coverage, conditional gain/loss and missing mass. Float64 arithmetic with bounded rounding residual. Relative differences bootstrap 60 sessions, 10000 draws, seed20261214; all descriptive, not independent validation.',
+          'volume_reference':'Prior turnover daily mean t-60..t-21 vs impulse t-20..t-6 and pullback t-5..t-1. Reconstruct original raw volume and turnover ratios; check full history using valid active non-ST records and calendar counts. Fixed 2x2 descriptive categories pullback turnover < earlier mean / impulse turnover > earlier mean. Report agreement between raw-volume shrink and turnover shrink; no new cutoff or trade rule. Turnover not proof of trader identity.',
+          'status':'RESEARCH_ONLY, original TPR01 economic rejection unchanged, no account, no holdout, CA-01 and BURST strategy closure unchanged.'})
+          p=pd.read_parquet('tpr01/event_panel.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert len(p)==177125 and int(p.m20.sum())==175561 and p.date.max()<=cut
+          assert not p.duplicated(['code','date']).any()
+          z=p[p.m20].copy()
+          z['rank20']=z.groupby('date').prior20.rank(method='average',pct=True)
+          z['rankvol']=z.groupby('date').sigma20.rank(method='average',pct=True)
+          z['stratum']=np.minimum((z.rank20*3).astype(int),2)*3+np.minimum((z.rankvol*3).astype(int),2)
+          q=z[z.trend&z.pullback&z.impulse_positive].copy()
+          assert int(q.shrink.sum())==5264 and int((~q.shrink).sum())==12140
+          assert q.shrink.eq(q.volume_ratio.lt(1)).all()
+          q[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,turn,volume
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24'
+          AND regexp_matches(code,'^(sh[.](600|601|603|605)|sz[.](000|001|002|003))[0-9]{3}$')""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.k.is_unique and cal.trade_date.is_unique and cal.trade_date.max()<=cut
+          f=c.execute("""WITH a AS (SELECT *,
+          CASE WHEN strict_ok AND tradestatus=1 AND isST=0 AND turn BETWEEN 0 AND 100 AND isfinite(turn)
+          AND volume>=0 AND isfinite(volume) THEN turn END AS tr,
+          CASE WHEN strict_ok AND tradestatus=1 AND isST=0 AND turn BETWEEN 0 AND 100 AND isfinite(turn)
+          AND volume>=0 AND isfinite(volume) THEN volume END AS vo FROM raw),
+          w AS (SELECT code,trade_date,k,
+          count(tr) OVER earlier AS known40,count(tr) OVER impulse AS known15,count(tr) OVER pb AS known5,
+          avg(tr) OVER earlier AS turn40_ref,avg(tr) OVER impulse AS turn15_imp,avg(tr) OVER pb AS turn5_pb,
+          avg(vo) OVER impulse AS vol15_imp,avg(vo) OVER pb AS vol5_pb
+          FROM a WINDOW
+          earlier AS(PARTITION BY code ORDER BY k RANGE BETWEEN 60 PRECEDING AND 21 PRECEDING),
+          impulse AS(PARTITION BY code ORDER BY k RANGE BETWEEN 20 PRECEDING AND 6 PRECEDING),
+          pb AS(PARTITION BY code ORDER BY k RANGE BETWEEN 5 PRECEDING AND 1 PRECEDING))
+          SELECT f.code,f.date,w.k AS ref_k,w.* EXCLUDE(code,trade_date,k)
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN w ON f.code=w.code AND f.date=w.trade_date""").df()
+          f.date=pd.to_datetime(f.date)
+          assert len(f)==len(q) and set(q.columns).intersection(f.columns)=={'code','date'}
+          q=q.merge(f,on=['code','date'],validate='one_to_one')
+          assert q.ref_k.eq(q.k).all() and q.known40.eq(40).all() and q.known15.eq(15).all() and q.known5.eq(5).all()
+          np.testing.assert_allclose(q.vol5_pb/q.vol15_imp,q.volume_ratio,rtol=1e-10,atol=1e-10)
+          np.testing.assert_allclose(q.turn5_pb/q.turn15_imp,q.turnover_ratio,rtol=1e-10,atol=1e-10,equal_nan=True)
+          q['reference_valid']=q.turn40_ref.gt(0)&q.turn15_imp.gt(0)
+          q['pb_to_ref']=q.turn5_pb/q.turn40_ref.where(q.reference_valid)
+          q['impulse_to_ref']=q.turn15_imp/q.turn40_ref.where(q.reference_valid)
+          q['turn_shrink']=q.turn5_pb.lt(q.turn15_imp)
+          q['reference_type']=np.select([~q.reference_valid,q.pb_to_ref.lt(1)&q.impulse_to_ref.gt(1),q.pb_to_ref.lt(1),q.impulse_to_ref.gt(1)],['UNKNOWN','LOW_PB_HIGH_IMP','LOW_PB_ONLY','HIGH_IMP_ONLY'],default='NEITHER')
+          g=q.r20.fillna(0).to_numpy(float)
+          e=q.entry_ok.to_numpy(bool)
+          known=q.r20.notna().to_numpy(bool)
+          assert not (known&~e).any()
+          q['positive_mass']=np.maximum(g,0.)
+          q['negative_mass']=np.minimum(g,0.)
+          q['fee_mass']=-.00752*e
+          q['missing_mass']=(e&~known).astype(float)
+          q['known_mass']=known.astype(float)
+          q['positive_frequency']=(known&(g>0)).astype(float)
+          q['negative_frequency']=(known&(g<0)).astype(float)
+          q['entry_mass']=e.astype(float)
+          np.testing.assert_allclose(q.positive_mass+q.negative_mass+q.fee_mass,q.net20,atol=1e-8,rtol=1e-7)
+          np.testing.assert_allclose(q.net20-q.missing_mass,q.loss20,atol=1e-8,rtol=1e-7)
+          q.to_parquet(O/'event_panel.parquet',index=False,compression='zstd')
+          metrics=['net20','loss20','positive_mass','negative_mass','fee_mass','missing_mass','known_mass','positive_frequency','negative_frequency','entry_mass']
+          rows=[];cells=[]
+          for date,h in q.groupby('date',sort=True):
+              a=[]
+              for st,v in h.groupby('stratum',sort=True):
+                  t=v[v.shrink];u=v[~v.shrink]
+                  if not len(t) or not len(u):continue
+                  row={'date':date,'stratum':st,'n_t':len(t),'n_c':len(u)}
+                  for col in metrics:row['t_'+col]=float(t[col].mean());row['c_'+col]=float(u[col].mean())
+                  a.append(row);cells.append(row)
+              if not a:continue
+              d=pd.DataFrame(a);row={'date':date,'n_t':int(d.n_t.sum()),'n_c':int(d.n_c.sum())}
+              for col in metrics:
+                  for prefix in ['t_','c_']:
+                      row[prefix+col]=float(np.average(d[prefix+col],weights=d.n_t))
+              rows.append(row)
+          d=pd.DataFrame(rows).set_index('date').sort_index()
+          assert len(d)==994 and d.n_t.sum()==3713
+          np.testing.assert_allclose([d.t_net20.mean(),d.c_net20.mean()],[-.0026818384,-.0083170883],atol=5e-10,rtol=0)
+          emit('BASELINE_REPLAY_PASS',{'dates':len(d),'treated_total':5264,'supported_treated':int(d.n_t.sum()),
+          'treated_net20':float(d.t_net20.mean()),'control_net20':float(d.c_net20.mean())})
+          report('daily',d.reset_index(),4);report('cells',pd.DataFrame(cells),4)
+          dates=pd.DatetimeIndex(cal.loc[cal.trade_date.dt.year.ge(2017),'trade_date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          result=[]
+          for col in metrics:
+              v=d['t_'+col]-d['c_'+col];a=v.reindex(dates).to_numpy(float);boot=[]
+              for start in range(0,len(ix),500):
+                  zz=a[ix[start:start+500]];n=np.isfinite(zz).sum(axis=1)
+                  boot.extend(np.divide(np.nansum(zz,axis=1),n,out=np.full(len(n),np.nan),where=n>0))
+              lo,hi=np.nanquantile(boot,[.025,.975])
+              result.append({'metric':col,'treated':d['t_'+col].mean(),'control':d['c_'+col].mean(),
+              'difference':v.mean(),'lower95_descriptive':lo,'upper95_descriptive':hi})
+          report('PAYOFF_DECOMPOSITION',pd.DataFrame(result))
+          for pref in ['t_','c_']:
+              np.testing.assert_allclose(d[pref+'positive_mass']+d[pref+'negative_mass']+d[pref+'fee_mass'],d[pref+'net20'],atol=1e-8,rtol=1e-7)
+          emit('CLOSURE_PASS',{'difference':float((d.t_net20-d.c_net20).mean()),
+          'positive_contribution':float((d.t_positive_mass-d.c_positive_mass).mean()),
+          'negative_contribution':float((d.t_negative_mass-d.c_negative_mass).mean()),
+          'fee_contribution':float((d.t_fee_mass-d.c_fee_mass).mean()),
+          'missing_exit_difference':float((d.t_missing_mass-d.c_missing_mass).mean())})
+          report('VOLUME_TURN_AGREEMENT',q.groupby(['shrink','turn_shrink']).agg(n=('code','size'),dates=('date','nunique'),
+          net20=('net20','mean'),loss20=('loss20','mean'),reference_valid=('reference_valid','sum')).reset_index())
+          daily=q.groupby(['date','shrink','reference_type']).agg(n=('code','size'),net20=('net20','mean'),loss20=('loss20','mean'),
+          positive_mass=('positive_mass','mean'),negative_mass=('negative_mass','mean'),missing_mass=('missing_mass','mean'),
+          pb_to_ref=('pb_to_ref','mean'),impulse_to_ref=('impulse_to_ref','mean')).reset_index()
+          report('REFERENCE_TYPES',daily.groupby(['shrink','reference_type']).agg(n=('n','sum'),dates=('date','size'),
+          net20=('net20','mean'),loss20=('loss20','mean'),positive_mass=('positive_mass','mean'),negative_mass=('negative_mass','mean'),
+          missing_mass=('missing_mass','mean'),pb_to_ref=('pb_to_ref','mean'),impulse_to_ref=('impulse_to_ref','mean')).reset_index())
+          report('daily_reference_types',daily,4)
+          emit('STATUS',{'status':'TPR02_ATTRIBUTION_COMPLETE','baseline_replayed':True,'alpha_validated':False,
+          'economic_gate':'TPR01_NOT_PASSED_UNCHANGED','causal_mechanism_identified':False,'cutoff':str(cut.date()),
+          'note':'Descriptive attribution and turnover reference groups; not an executable new strategy or observed order flow.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tpr02-compression-attribution
+          path: out/
+          retention-days: 30
