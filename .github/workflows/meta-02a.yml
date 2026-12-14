@@ -1,0 +1,117 @@
+name: META-02A archived prediction decision audit
+on:
+  push:
+    paths: ['.github/workflows/meta-02a.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-d1
+          run-id: 49212500858
+          github-token: ${{ github.token }}
+          path: d1
+      - uses: actions/download-artifact@v4
+        with:
+          name: meta-01c
+          run-id: 49267142168
+          github-token: ${{ github.token }}
+          path: c
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fixed archived score decision audit
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in d1 c; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/audit.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prior=json.loads(Path('c/STATUS.json').read_text())
+          assert prior['status']=='META_01C_COMPLETE' and not prior['alpha_validated']
+          manifest={'stage':'META_02A','source_runs':[49212500858,49267142168],'cutoff':str(cut.date()),'purpose':'Post-result audit of archived D1 score: does forced selection obscure existing absolute-return information? No refitting, no synthetic injection, no new data, no independent validation.','population':'Same state7 feature-complete mature dates >=20 candidates as original D1. Entire 1154 dates retained, 2023-26 subset separately fixed to META-01 dates; date eligibility from frozen original cohort; no selection on entry or return availability.','decision':'Original archived D1 predicted net_zero scores. FORCE4 original descending top4, ties code. CASH0 top4 but active only score>0, secondary. CASH50 top4 but active only score>=.005, primary threshold equals original absolute economic hurdle, no optimization. Each date four slots, inactive zero. Comparator RAND_MATCH uses same active slot count times same-day whole eligible pool average (exact expectation of uniform random seats); no random sampling noise, not risk-adjusted matching.','diagnostic':'Fixed score bins <0, [0,.005), >=.005; report date-equal conditional means and calibration, absolute net, same-date pool excess, support, active dates and active seats. Prespecified top5% score vs remainder is descriptive only.','inference':'Two primary contrasts CASH50 absolute and CASH50 minus RAND_MATCH, 97.5% two-sided percentile intervals from 10000 fixed 60-session moving blocks, all actual calendar-index dates including gaps. Require point estimates >=.005 and >=.0025 respectively, both lower bounds >0. Secondary rules and bin comparisons descriptive. Original net_zero/100bp/full-loss proxies retained. Economic diagnostic does not reproduce full D1 gates or validate fills; overlapping five-day returns not account returns. Prior research decisions remain frozen, no use of sealed period.','limitations':'Already repeatedly studied development data. Archived D1 only represents one linear scoring model, cannot rule out hidden nonlinear opportunities. Proxy scores may be miscalibrated. Block inference not certified for market factors by synthetic calibration.'}
+          (O/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2))
+          cols=['code','date','k','state','m5','entry_ok','ret_known','net_zero','net100','net_loss','d1_score']
+          p=pd.read_parquet('d1/predictions.parquet',columns=cols)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
+          q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
+          q=q[q.n.ge(20)&q.mature].sort_index()
+          p=p[p.date.isin(q.index)].sort_values(['date','d1_score','code'],ascending=[True,False,True]).reset_index(drop=True)
+          assert len(q)==1154 and len(p)==157104
+          assert np.isfinite(p[['net_zero','net100','net_loss','d1_score']].to_numpy()).all()
+          p['rank']=p.groupby('date').cumcount()+1
+          p['n']=p.groupby('date').code.transform('size')
+          pool=p.groupby('date')[['net_zero','net100','net_loss']].mean().reindex(q.index)
+          old=pd.read_csv('d1/daily.csv');old.date=pd.to_datetime(old.date)
+          force=p[p['rank'].le(4)].groupby('date').net_zero.mean().reindex(q.index)
+          orig=old[old.arm.eq('D1')].set_index('date').net_zero.reindex(q.index)
+          err=float(np.max(np.abs(force-orig)));assert err<1e-6
+          assert np.max(np.abs(pool.net_zero-old[old.arm.eq('POOL')].set_index('date').net_zero.reindex(q.index)))<1e-6
+          daily=[]
+          for arm,sel in [('FORCE4',p['rank'].le(4)),('CASH0',p['rank'].le(4)&p.d1_score.gt(0)),('CASH50',p['rank'].le(4)&p.d1_score.ge(.005))]:
+              z=p[sel]
+              a=z.groupby('date')[['net_zero','net100','net_loss']].sum().reindex(q.index).fillna(0)/4
+              n=z.groupby('date').size().reindex(q.index).fillna(0).astype(int)
+              e=z.groupby('date').entry_ok.sum().reindex(q.index).fillna(0)
+              kn=z.groupby('date').ret_known.sum().reindex(q.index).fillna(0)
+              a['arm']=arm;a['seats']=n;a['entry']=e;a['known']=kn
+              a['rand_match']=pool.net_zero*n/4
+              a['excess']=a.net_zero-a.rand_match
+              a['force_diff']=a.net_zero-force
+              a['k']=q.k
+              daily.append(a.reset_index())
+          d=pd.concat(daily,ignore_index=True);d.to_csv(O/'daily.csv',index=False)
+          results=[];bins=[]
+          for scope,year_min in [('ALL',2021),('META_PERIOD',2023)]:
+              a=d[d.date.dt.year.ge(year_min)]
+              kk=q[q.index.year>=year_min].k.to_numpy(int)
+              N=int(kk.max()-kk.min()+1);L=60
+              rng=np.random.default_rng(20261220)
+              ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+              w=np.stack([np.bincount(i,minlength=N)[kk-kk.min()] for i in ix]).astype(float)
+              assert np.all(w.sum(axis=1)>0);w/=w.sum(axis=1)[:,None];del ix
+              for arm,g in a.groupby('arm'):
+                  g=g.sort_values('date');assert np.array_equal(g.k,kk)
+                  v=g[['net_zero','excess']].to_numpy(float);boot=w@v
+                  lo,hi=np.quantile(boot,[.0125,.9875],axis=0)
+                  m=v.mean(axis=0);active=g.seats.gt(0)
+                  res={'scope':scope,'arm':arm,'dates':len(g),'active_dates':int(active.sum()),'seats':int(g.seats.sum()),'utilization':float(g.seats.mean()/4),'conditional_active_seat_net':float(4*g.net_zero.sum()/g.seats.sum()) if g.seats.sum() else None,'net':float(m[0]),'excess_matched_random':float(m[1]),'net_lower':float(lo[0]),'net_upper':float(hi[0]),'excess_lower':float(lo[1]),'excess_upper':float(hi[1]),'force_diff':float(g.force_diff.mean()),'net100':float(g.net100.mean()),'net_loss':float(g.net_loss.mean()),'entry_count':int(g.entry.sum()),'known_exit_count':int(g.known.sum()),'diagnostic_gate':bool(m[0]>=.005 and m[1]>=.0025 and (lo>0).all()),'by_year':{str(y):float(t.net_zero.mean()) for y,t in g.groupby(g.date.dt.year)}}
+                  results.append(res)
+              z=p[p.date.dt.year.ge(year_min)]
+              for label,condition in [('NEG',z.d1_score.lt(0)),('ZERO_TO_50',z.d1_score.ge(0)&z.d1_score.lt(.005)),('AT_LEAST_50',z.d1_score.ge(.005)),('TOP5PCT',z['rank'].le(np.ceil(.05*z.n))),('REST95PCT',z['rank'].gt(np.ceil(.05*z.n)))]:
+                  g=z[condition]
+                  v=g.groupby('date')[['net_zero','d1_score']].mean()
+                  bins.append({'scope':scope,'bin':label,'rows':len(g),'dates':len(v),'score_mean':float(v.d1_score.mean()) if len(v) else None,'net_mean':float(v.net_zero.mean()) if len(v) else None,'pool_excess':float((v.net_zero-pool.net_zero.reindex(v.index)).mean()) if len(v) else None})
+          pd.DataFrame(results).to_csv(O/'decision_summary.csv',index=False)
+          pd.DataFrame(bins).to_csv(O/'calibration_bins.csv',index=False)
+          status={'status':'META_02A_COMPLETE','source_replay_max_error':err,'dates':len(q),'rows':len(p),'results':results,'bins':bins,'alpha_validated':False,'no_refit':True,'no_new_data':True,'cutoff':str(cut.date())}
+          (O/'STATUS.json').write_text(json.dumps(status,indent=2,allow_nan=False))
+          print('META_02A_STATUS',json.dumps(status,allow_nan=False),flush=True)
+          PY
+          python -m py_compile out/audit.py
+          python -u out/audit.py
+          rm -rf out/__pycache__
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meta-02a
+          path: out/
+          retention-days: 30
