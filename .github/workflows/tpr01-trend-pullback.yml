@@ -1,0 +1,293 @@
+name: TPR01 trend pullback and asymmetric price-volume mechanism
+on:
+  push:
+    paths:
+      - '.github/workflows/tpr01-trend-pullback.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Frozen input verification
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check duckdb pandas numpy pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Fixed trend pullback diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');CUT=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'TPR01_FIXED_MECHANISM_TEST','source_runs':[49128732303,49134639260],
+          'source_artifacts':[16682277244,16684462723],'cutoff':str(CUT.date()),
+          'source_scope':'User paraphrase of video, not original transcript. This is a frozen researcher-defined operationalization; no claim to replicate the speaker. Strong/weak operator identities, T-trader liquidation, weekly/monthly readings not directly observed and not tested here.',
+          'universe':'Historical code prefixes Shanghai 600/601/603/605; Shenzhen 000/001/002/003. Dates 2017..2026-09-24. Signal-day raw close <=15, >=20m mean amount20, non-ST, active, not upper/lower close; 81 contiguous active valid non-ST past daily rows same clean segment. Common causal 20-session cooldown on parent state before subgroup selection. Code identities not certified; no account simulation.',
+          'parent':'Signal day positive linked close return, previous five sessions t-6..t-1 net return <=0. All indicators use information through signal close only. No future selection. Parent is a repair risk set, not all listed stocks.',
+          'trend':'MA5 strictly above MA10,MA20,MA30,MA60 and MA20>prior MA20. Recent alignment transition during previous 20 including t descriptive, not additional primary filter.',
+          'pullback':'Within trend parent, for MA10 or MA20: low between .97 and 1.01 times current MA, close >= current MA, previous close >= previous MA, and parent positive confirmation day. Thresholds fixed proxies, no optimization, overlap counted once. Compare against trend parent not touching either under this definition.',
+          'shrink':'Within trend pullback with positive preceding impulse (t-21..t-6), mean raw volume t-5..t-1 / mean t-20..t-6 <1. Turnover ratio recorded separately. No use of signal-day volume to define prior shrink.',
+          'asym':'Within shrunk positive-impulse pullback, use t-20..t-1 up/down daily log returns. E_up=sum positive returns/sum turnover on up days; E_down=sum abs negative returns/sum turnover on down days. E_up>E_down, both denominators positive. This is a price/turnover response proxy, not observed directional order flow. All cutoffs prechosen, no search.',
+          'primary':'Four fixed 20-session net quote contrasts TREND vs other parent; PULLBACK vs other trend; SHRINK vs unshrunk positive-impulse pullback; ASYM vs other shrunk positive-impulse pullback. Same-day strata from parent tertiles of prior20 log return and sigma20, restrict to overlap cells, weight by treated counts within date, dates equal. Report unadjusted and matched coverage, balance, no causal claim. Need >=250 common dates, >=1000 supported treated events, >=70% all treated coverage, each arm >=95% entry-status and entered return coverage. Primary economic gate requires both absolute treated mean>=.005 and contrast>=.0025, four absolute and four incremental two-sided Bonferroni family95 lower bounds >0, and absolute/relative 100bp and missing-exit all-loss positive. 10000 moving-block calendar bootstrap 60 sessions seed20261214. No promotion without independent validation.',
+          'execution':'T+1 raw open below provider upper limit, non-ST active, open<=110% signal raw close; maturity by bounded calendar. T+h close valid and above provider down limit, same continuous valid clean segment path. r=research_close_h/research_open_1-1, not total return or certified fills. Entry failed/unknown zero cash, distinguish; entry assumed but missing quote return zero gross minus .00752, stress full loss. 5/10/20 horizons fixed, 20 primary. No overlap-aware account or real commission assertion.',
+          'status':'RESEARCH_ONLY; no independent holdout; no sealed samples; no change to H520-BURST or CA-01.'})
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.clean_seg,v.strict_ok,v.tradestatus,v.isST,v.raw_close,v.raw_open,
+          v.research_close,v.research_open,v.research_low,v.volume,v.amount,v.turn,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,raw_close,raw_open,
+          research_close,research_open,research_low,volume,amount,turn
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24'
+          AND regexp_matches(code,'^(sh[.](600|601|603|605)|sz[.](000|001|002|003))[0-9]{3}$')) v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2016-01-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          assert len(cal)>2000 and cal.k.is_unique and cal.trade_date.is_unique
+          assert np.array_equal(np.diff(cal.k.to_numpy(int)),np.ones(len(cal)-1,dtype=int))
+          assert pd.to_datetime(cal.trade_date).max()<=CUT
+          maxk=int(cal.k.max())
+          emit('RAW_SUPPORT',{'rows':int(c.execute('SELECT count(*) FROM raw').fetchone()[0]),'codes':int(c.execute('SELECT count(DISTINCT code) FROM raw').fetchone()[0]),'calendar_days':len(cal),'last_k':maxk})
+          c.execute("""CREATE TEMP TABLE daily AS
+          WITH a AS (SELECT *,
+          coalesce(strict_ok AND tradestatus=1 AND research_close>0 AND research_open>0 AND research_low>0
+          AND isfinite(research_close) AND isfinite(research_open) AND isfinite(research_low),false) AS valid,
+          coalesce(tradestatus=1 AND isST=0 AND volume>=0 AND amount>0 AND turn>=0 AND turn<=100
+          AND isfinite(volume) AND isfinite(amount) AND isfinite(turn),false) AS pre_valid,
+          coalesce(up_limit>down_limit AND down_limit>0 AND isfinite(up_limit) AND isfinite(down_limit),false) AS limit_known
+          FROM raw),
+          b AS (SELECT *,lag(k) OVER w AS prev_k,lag(research_close) OVER w AS prev_close,
+          lag(clean_seg) OVER w AS prev_seg FROM a WINDOW w AS(PARTITION BY code ORDER BY k))
+          SELECT *,CASE WHEN valid AND prev_close>0 AND k-prev_k=1 AND clean_seg=prev_seg THEN ln(research_close/prev_close) END AS r0
+          FROM b""")
+          # Window calculations never cross missing days or clean segment boundaries for eligible observations.
+          fut=[];wins=[]
+          for h in [5,10,20]:
+              fut += [f"lead(k,{h}) OVER w AS k{h}",f"lead(research_close,{h}) OVER w AS c{h}",
+              f"lead(clean_seg,{h}) OVER w AS seg{h}",f"lead(raw_close,{h}) OVER w AS rawc{h}",
+              f"lead(down_limit,{h}) OVER w AS dl{h}",f"lead(limit_known,{h}) OVER w AS lk{h}",
+              f"count(*) FILTER(WHERE valid) OVER f{h} AS valid_f{h}"]
+              wins.append(f"f{h} AS(PARTITION BY code ORDER BY k ROWS BETWEEN 1 FOLLOWING AND {h} FOLLOWING)")
+          c.execute("""CREATE TEMP TABLE features0 AS SELECT *,
+          lag(k,80) OVER w AS k80,lag(clean_seg,80) OVER w AS seg80,
+          count(*) FILTER(WHERE valid AND pre_valid) OVER w81 AS valid81,
+          avg(research_close) OVER w5 AS ma5,avg(research_close) OVER w10 AS ma10,
+          avg(research_close) OVER w20 AS ma20,avg(research_close) OVER w30 AS ma30,avg(research_close) OVER w60 AS ma60,
+          avg(amount) OVER w20 AS amt20,
+          lag(research_close,1) OVER w AS c_1,lag(research_close,6) OVER w AS c_6,lag(research_close,21) OVER w AS c_21,
+          stddev_pop(r0) OVER hp20 AS sigma20,
+          avg(volume) OVER hp5 AS vol5_pre,avg(volume) OVER hp15 AS vol15_pre,
+          avg(turn) OVER hp5 AS turn5_pre,avg(turn) OVER hp15 AS turn15_pre,
+          sum(r0) FILTER(WHERE r0>0) OVER hp20 AS pos_r,
+          sum(-r0) FILTER(WHERE r0<0) OVER hp20 AS neg_r,
+          sum(turn) FILTER(WHERE r0>0) OVER hp20 AS pos_turn,
+          sum(turn) FILTER(WHERE r0<0) OVER hp20 AS neg_turn,
+          lead(k) OVER w AS k_next,lead(clean_seg) OVER w AS seg_next,
+          lead(research_open) OVER w AS open_next,lead(raw_open) OVER w AS raw_open_next,
+          lead(valid) OVER w AS valid_next,lead(tradestatus) OVER w AS status_next,
+          lead(isST) OVER w AS st_next,lead(limit_known) OVER w AS lk_next,
+          lead(up_limit) OVER w AS ul_next,lead(down_limit) OVER w AS dl_next,
+          """+','.join(fut)+""" FROM daily
+          WINDOW w AS(PARTITION BY code ORDER BY k),
+          w81 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 80 PRECEDING AND CURRENT ROW),
+          w5 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW),
+          w10 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 9 PRECEDING AND CURRENT ROW),
+          w20 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+          w30 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 29 PRECEDING AND CURRENT ROW),
+          w60 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 59 PRECEDING AND CURRENT ROW),
+          hp5 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING),
+          hp15 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 20 PRECEDING AND 6 PRECEDING),
+          hp20 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING),
+          """+','.join(wins))
+          c.execute("""CREATE TEMP TABLE features1 AS SELECT *,
+          (ma5>ma10 AND ma5>ma20 AND ma5>ma30 AND ma5>ma60) AS aligned,
+          lag(ma10) OVER w AS ma10_prev,lag(ma20) OVER w AS ma20_prev
+          FROM features0 WINDOW w AS(PARTITION BY code ORDER BY k)""")
+          c.execute("""CREATE TEMP TABLE features2 AS SELECT *,
+          CASE WHEN prev_k=k-1 AND aligned AND NOT lag(aligned) OVER w THEN 1 ELSE 0 END AS cross_event
+          FROM features1 WINDOW w AS(PARTITION BY code ORDER BY k)""")
+          ret=[]
+          for h in [5,10,20]:
+              ret.append(f"""CASE WHEN entry_ok AND k{h}=k+{h} AND seg{h}=clean_seg AND valid_f{h}={h}
+              AND lk{h} AND rawc{h}>dl{h}+.005001 AND c{h}>0 THEN c{h}/open_next-1 END AS r{h}""")
+          p=c.execute("""WITH z AS (
+          SELECT *,sum(cross_event) OVER (PARTITION BY code ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW) AS crosses20,
+          aligned AND ma20>ma20_prev AS trend,
+          research_low BETWEEN .97*ma10 AND 1.01*ma10 AND research_close>=ma10 AND c_1>=ma10_prev AS pb10,
+          research_low BETWEEN .97*ma20 AND 1.01*ma20 AND research_close>=ma20 AND c_1>=ma20_prev AS pb20,
+          ln(c_1/c_6) AS prior5,ln(c_6/c_21) AS impulse15,ln(c_1/c_21) AS prior20,
+          vol5_pre/nullif(vol15_pre,0) AS volume_ratio,turn5_pre/nullif(turn15_pre,0) AS turnover_ratio,
+          pos_r/nullif(pos_turn,0) AS e_up,neg_r/nullif(neg_turn,0) AS e_down,
+          coalesce(k_next=k+1 AND (status_next=0 OR (status_next=1 AND st_next IN (0,1) AND
+          (st_next=1 OR (valid_next AND lk_next AND raw_open_next>0 AND isfinite(raw_open_next)
+          AND raw_open_next BETWEEN dl_next-.005 AND ul_next+.005)))),false) AS entry_known,
+          coalesce(k_next=k+1 AND status_next=1 AND st_next=0 AND valid_next AND lk_next AND seg_next=clean_seg
+          AND raw_open_next BETWEEN dl_next-.005 AND ul_next-.005001 AND raw_open_next<=1.10*raw_close, false) AS entry_ok
+          FROM features2),
+          y AS (SELECT code,trade_date AS date,k,raw_close,amt20,trend,pb10,pb20,crosses20>0 AS recent_cross,
+          prior5,impulse15,prior20,sigma20,volume_ratio,turnover_ratio,e_up,e_down,entry_known,entry_ok,
+          raw_open_next,ul_next,open_next,
+          """+','.join(ret)+""" FROM z WHERE trade_date>=DATE '2017-01-01'
+          AND valid AND pre_valid AND valid81=81 AND k-k80=80 AND clean_seg=seg80
+          AND raw_close>0 AND raw_close<=15 AND amt20>=20000000 AND limit_known
+          AND raw_close BETWEEN down_limit+.005001 AND up_limit-.005001
+          AND r0>0 AND prior5<=0 AND isfinite(prior20) AND isfinite(sigma20)
+          AND volume_ratio IS NOT NULL AND isfinite(volume_ratio) AND e_up IS NOT NULL AND e_down IS NOT NULL
+          AND isfinite(e_up) AND isfinite(e_down))
+          SELECT * FROM y ORDER BY code,k""").df()
+          p.date=pd.to_datetime(p.date);assert p.date.max()<=CUT
+          assert len(p)>10000 and not p.duplicated(['code','date']).any()
+          assert p[['trend','pb10','pb20','recent_cross','entry_known','entry_ok']].notna().all().all()
+          # Apply common cooldown independent of specific rule or future outcomes.
+          take=np.zeros(len(p),bool);last_code=None;last_k=-1000000
+          for i,(code,k) in enumerate(zip(p.code,p.k)):
+              if code!=last_code:last_code=code;last_k=-1000000
+              if k-last_k>=20:take[i]=True;last_k=k
+          n0=len(p);p=p[take].copy()
+          p['pullback']=p.pb10|p.pb20
+          p['shrink']=p.volume_ratio.lt(1)
+          p['asym']=p.e_up.gt(p.e_down)
+          p['impulse_positive']=p.impulse15.gt(0)
+          for h in [5,10,20]:
+              p['m'+str(h)]=p.k+h<=maxk
+              p['r'+str(h)]=p['r'+str(h)].where(p['m'+str(h)])
+              assert not (p['r'+str(h)].notna()&~p.entry_ok).any()
+              gross=p['r'+str(h)].fillna(0).to_numpy(float)
+              e=p.entry_ok.to_numpy(bool)
+              p['net'+str(h)]=np.where(p['m'+str(h)],np.where(e,gross-.00752,0.),np.nan)
+              p['net100_'+str(h)]=np.where(p['m'+str(h)],np.where(e,gross-.01,0.),np.nan)
+              p['loss'+str(h)]=np.where(p['m'+str(h)],np.where(e,p['r'+str(h)].fillna(-1).to_numpy(float)-.00752,0.),np.nan)
+          p.to_parquet(O/'event_panel.parquet',index=False,compression='zstd')
+          emit('PARENT_SUPPORT',{'before_cooldown':n0,'after_cooldown':len(p),'dates':int(p.date.nunique()),'mature20':int(p.m20.sum()),
+          'trend':int(p.trend.sum()),'trend_pullback':int((p.trend&p.pullback).sum()),
+          'trend_pullback_shrink_positive_impulse':int((p.trend&p.pullback&p.impulse_positive&p.shrink).sum())})
+          z=p[p.m20].copy()
+          # Same original parent ranks for every comparison, never use forward fields.
+          z['rank20']=z.groupby('date').prior20.rank(method='average',pct=True)
+          z['rankvol']=z.groupby('date').sigma20.rank(method='average',pct=True)
+          z['stratum']=(np.minimum((z.rank20*3).astype(int),2)*3+np.minimum((z.rankvol*3).astype(int),2))
+          specs={
+          'TREND':(pd.Series(True,index=z.index),z.trend),
+          'PULLBACK':(z.trend,z.pullback),
+          'SHRINK':(z.trend&z.pullback&z.impulse_positive,z.shrink),
+          'ASYM':(z.trend&z.pullback&z.impulse_positive&z.shrink,z.asym)}
+          metric=['net5','net10','net20','net100_20','loss20']
+          controls=['prior5','prior20','sigma20','raw_close','amt20','volume_ratio','turnover_ratio']
+          rows=[];denoms=[];raw_rows=[];balance=[]
+          def agg(g):
+              r=g.r20
+              d={m:float(g[m].mean()) for m in metric}
+              d.update({'entry_rate':float(g.entry_ok.mean()),'entry_known':float(g.entry_known.mean()),
+              'known_return_mass':float(r.notna().mean()),'down10':float(g.net20.le(-.10).mean()),
+              'up10':float(g.net20.ge(.10).mean())})
+              for k in controls:d[k]=float(g[k].mean())
+              return d
+          for name,(base,flag) in specs.items():
+              g=z[base].copy();g['treated']=flag.loc[g.index].astype(bool)
+              for date,v in g.groupby('date'):
+                  t=v[v.treated];u=v[~v.treated]
+                  denoms.append({'test':name,'date':date,'treated':len(t),'control':len(u)})
+                  for label,j in [('T',t),('C',u)]:
+                      if len(j):raw_rows.append({'test':name,'date':date,'arm':label,'n':len(j),**agg(j)})
+                  if not len(t) or not len(u):continue
+                  part=[]
+                  for _,w in v.groupby('stratum'):
+                      a=w[w.treated];b=w[~w.treated]
+                      if not len(a) or not len(b):continue
+                      ar=agg(a);br=agg(b)
+                      part.append({'weight':len(a),'control_n':len(b),
+                      **{'t_'+k:x for k,x in ar.items()},**{'c_'+k:x for k,x in br.items()}})
+                  if not part:continue
+                  j=pd.DataFrame(part);r={'test':name,'date':date,'supported_treated':int(j.weight.sum()),'supported_control':int(j.control_n.sum())}
+                  for k in j.columns:
+                      if k.startswith(('t_','c_')):r[k]=float(np.average(j[k],weights=j.weight))
+                  rows.append(r)
+          d=pd.DataFrame(rows);dn=pd.DataFrame(denoms);un=pd.DataFrame(raw_rows)
+          assert set(d.test)==set(specs)
+          report('daily_adjusted',d,4);report('daily_support',dn,4);report('daily_unadjusted',un,4)
+          report('UNADJUSTED',un.groupby(['test','arm']).agg(dates=('date','size'),events=('n','sum'),net5=('net5','mean'),net10=('net10','mean'),net20=('net20','mean'),loss20=('loss20','mean')).reset_index())
+          # Specific line touch and recent-cross comparisons are descriptive only.
+          q=z[z.trend].copy()
+          q['touch_type']=np.select([q.pb10&q.pb20,q.pb10,q.pb20],['BOTH','MA10_ONLY','MA20_ONLY'],default='NONE')
+          report('TOUCH_TYPE',q.groupby(['touch_type','recent_cross']).agg(n=('code','size'),dates=('date','nunique'),record_net20=('net20','mean'),record_loss20=('loss20','mean')).reset_index())
+          dates=pd.DatetimeIndex(pd.to_datetime(cal.loc[pd.to_datetime(cal.trade_date).dt.year.ge(2017),'trade_date']))
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def ci(series):
+              v=series.reindex(dates).to_numpy(float)
+              if np.isfinite(v).sum()<60:return np.nan,np.nan
+              # Chunk the bootstrap to bound peak memory.
+              means=[]
+              for start in range(0,len(ix),500):
+                  a=v[ix[start:start+500]];n=np.isfinite(a).sum(axis=1)
+                  means.extend(np.divide(np.nansum(a,axis=1),n,out=np.full(len(n),np.nan),where=n>0))
+              return np.nanquantile(means,[.025/8,1-.025/8])
+          results=[];annual=[]
+          for name in specs:
+              j=d[d.test.eq(name)].set_index('date').sort_index()
+              a=dn[dn.test.eq(name)]
+              total=int(a.treated.sum());supported=int(j.supported_treated.sum())
+              er=[]
+              for arm in ['t','c']:
+                  er.append(float(j[arm+'_entry_known'].mean()))
+                  er.append(float(j[arm+'_known_return_mass'].sum()/j[arm+'_entry_rate'].sum()))
+              support=bool(len(j)>=250 and supported>=1000 and supported/total>=.70 and min(er)>=.95)
+              v=j.t_net20-j.c_net20;lo,hi=ci(v);alo,ahi=ci(j.t_net20)
+              rec={'test':name,'dates':len(j),'treated_total':total,'supported_treated':supported,
+              'support_rate':supported/total,'treated_entry_known':er[0],'treated_return_coverage':er[1],
+              'control_entry_known':er[2],'control_return_coverage':er[3],'support_pass':support,
+              'treated_net20':j.t_net20.mean(),'control_net20':j.c_net20.mean(),'difference':v.mean(),
+              'absolute_lower_family95':alo,'absolute_upper_family95':ahi,'difference_lower_family95':lo,'difference_upper_family95':hi,
+              'treated_net100':j.t_net100_20.mean(),'relative_net100':(j.t_net100_20-j.c_net100_20).mean(),
+              'treated_loss20':j.t_loss20.mean(),'relative_loss20':(j.t_loss20-j.c_loss20).mean(),
+              'treated_down10':j.t_down10.mean(),'control_down10':j.c_down10.mean()}
+              rec['economic_pass']=bool(support and rec['treated_net20']>=.005 and v.mean()>=.0025 and alo>0 and lo>0
+              and min(rec['treated_net100'],rec['relative_net100'],rec['treated_loss20'],rec['relative_loss20'])>0)
+              results.append(rec)
+              for k in controls:
+                  balance.append({'test':name,'feature':k,'treated_mean':j['t_'+k].mean(),'control_mean':j['c_'+k].mean(),'mean_difference':(j['t_'+k]-j['c_'+k]).mean()})
+              for yr in range(2017,2027):
+                  y=j[j.index.year==yr]
+                  annual.append({'test':name,'year':yr,'days':len(y),'treated_net20':y.t_net20.mean(),'relative_net20':(y.t_net20-y.c_net20).mean()})
+          r=pd.DataFrame(results)
+          report('PRIMARY',r);report('BALANCE',pd.DataFrame(balance));report('YEAR_SUMMARY',pd.DataFrame(annual),40)
+          emit('STATUS',{'status':'TPR01_DEVELOPMENT_DIAGNOSTIC_COMPLETE','supported_tests':int(r.support_pass.sum()),
+          'economic_pass_tests':r.loc[r.economic_pass,'test'].tolist(),'alpha_validated':False,'account_backtests':0,
+          'cutoff':str(CUT.date()),'note':'Researcher proxies, conditional observational comparisons only. Historical identity, actual fills and total-return chain not certified. Strong/weak operator and T-trader behavior unobserved.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tpr01-trend-pullback
+          path: out/
+          retention-days: 30
