@@ -1,0 +1,150 @@
+name: META-01C inference calibration
+on:
+  push:
+    paths: ['.github/workflows/meta-01c.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      OPENBLAS_NUM_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-d1
+          run-id: 49212500858
+          github-token: ${{ github.token }}
+          path: d1
+      - uses: actions/download-artifact@v4
+        with:
+          name: meta-01b
+          run-id: 49264641107
+          github-token: ${{ github.token }}
+          path: b
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Frozen inference calibration
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in d1 b; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/calibrate.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prior=json.loads(Path('b/STATUS.json').read_text())
+          assert prior['status']=='META_01B_CALIBRATION_COMPLETE' and not prior['alpha_validated']
+          protocol={'stage':'META_01C','source_runs':[49212500858,49264641107],'cutoff':str(cut.date()),'purpose':'Calibrate inference under known synthetic signal assignment; not new market research, no new data.','design':'Same 739 dates, 104030 rows, IID and issuer x fixed 20-session block law from B. Reference 999 independent assignments, test 300 independent trials, rho .5,.75,1; amplitudes 0,.005,.01,.02,.04. Common random draws within each family; report dependence. Each latent high Z>normal 95th percentile, observed high at same threshold after noisy proxy. Add gross synthetic effect only to known entered rows.','statistic':'Active-date equal mean net difference observed high minus not-high. Each new reference assignment uses own active dates; minimum 250. For each simulated outcome vector including injected component, reference assignments independent of target latent and proxy. Monte Carlo p=(1+count(reference statistic>=observed))/(999+1), one-sided 0.025. Valid calibration under specified sharp assignment null, not an applicable p-value for arbitrary endogenous market factors. Float32 matrix storage, float64 accumulation check on observed statistic.','comparison':'Original B percentile lower 2.5% from 10000 60-session moving-block draws, and same raw statistic randomization test. No parameter selection. Report null FPR and Wilson intervals, power by cell, absolute effect and active support. Null is no injected predictive information, not no market return. Randomization power only conditional on artificial assignment. No claim of robust inference for natural factors.','seeds':{'reference':20261218,'test':20261219,'bootstrap':20261217},'stop':'After calibration retain existing strategy conclusions; no automatic revival, no holdout, CB-END paused.'}
+          (O/'manifest.json').write_text(json.dumps(protocol,indent=2))
+          p=pd.read_parquet('d1/predictions.parquet',columns=['code','date','k','state','m5','entry_ok','ret_known','net_zero'])
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
+          q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
+          q=q[q.n.ge(20)&q.mature&(q.index.year>=2023)].sort_index()
+          p=p[p.date.isin(q.index)].sort_values(['date','code']).reset_index(drop=True)
+          T=len(q);R=len(p);counts=q.n.to_numpy(int);k=q.k.to_numpy(int)
+          assert T==prior['test_dates']==739 and R==prior['test_rows']==104030
+          day=np.repeat(np.arange(T),counts);assert len(day)==R
+          groups=pd.factorize(pd.MultiIndex.from_arrays([p.code,p.k.astype(int)//20]),sort=True)[0];G=int(groups.max()+1)
+          y=p.net_zero.to_numpy(float);known=(p.entry_ok&p.ret_known).to_numpy(bool)
+          assert np.isfinite(y).all()
+          old=pd.read_csv('d1/daily.csv');old.date=pd.to_datetime(old.date)
+          pool=old[old.arm.eq('POOL')].set_index('date').reindex(q.index).net_zero.to_numpy()
+          replay=float(np.max(np.abs(np.bincount(day,weights=y,minlength=T)/counts-pool)));assert replay<1e-6
+          threshold=1.6448536269514722
+          def draw(rng,family):
+              z=rng.standard_normal(R)
+              if family=='BLOCK20':z=(z+rng.standard_normal(G)[groups])/np.sqrt(2)
+              return z
+          def weight(high):
+              nh=np.bincount(day,weights=high,minlength=T);nl=counts-nh
+              active=(nh>0)&(nl>0);A=int(active.sum())
+              assert A>=250
+              h=np.divide(1.,nh,out=np.zeros(T),where=active)
+              l=np.divide(1.,nl,out=np.zeros(T),where=active)
+              w=np.where(high,h[day],-l[day])/A
+              assert abs(w.sum())<1e-10
+              return w,active,nh,nl
+          def daily(v,high,active,nh,nl):
+              a=np.bincount(day,weights=v*high,minlength=T)
+              b=np.bincount(day,weights=v*~high,minlength=T)
+              return np.divide(a,nh,out=np.zeros(T),where=active)-np.divide(b,nl,out=np.zeros(T),where=active)
+          N=int(k.max()-k.min()+1);L=60
+          rng=np.random.default_rng(20261217)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          bw=np.stack([np.bincount(i,minlength=N)[k-k.min()] for i in ix]).astype(float)
+          bw/=bw.sum(axis=1)[:,None];del ix
+          refs=np.random.default_rng(20261218);tests=np.random.default_rng(20261219)
+          records=[]
+          for family in ['IID','BLOCK20']:
+              W=np.empty((999,R),dtype=np.float32)
+              for j in range(len(W)):
+                  W[j]=weight(draw(refs,family)>threshold)[0]
+              ref_base=W@y.astype(np.float32)
+              assert np.max(np.abs(ref_base[:3]-W[:3].astype(float)@y))<1e-7
+              # Batch independent synthetic test outcomes. Reference assignments
+              # are held fixed across amplitudes, but evaluated on each outcome.
+              for start in range(0,300,15):
+                  zs=[];es=[];units=[]
+                  for rep in range(start,start+15):
+                      z=draw(tests,family);e=draw(tests,family)
+                      zs.append(z);es.append(e);units.append((z>threshold)&known)
+                  U=np.asarray(units,dtype=np.float32).T.copy()
+                  ref_unit=W@U
+                  for j,(z,e,unit) in enumerate(zip(zs,es,units)):
+                      for rho in [.5,.75,1.]:
+                          high=rho*z+np.sqrt(1-rho*rho)*e>threshold
+                          w,active,nh,nl=weight(high)
+                          d0=daily(y,high,active,nh,nl)
+                          d1=daily(unit.astype(float),high,active,nh,nl)
+                          a=float(d0[active].mean());b=float(d1[active].mean())
+                          assert abs(a-w@y)<1e-12 and abs(b-w@unit)<1e-12
+                          denom=bw@active.astype(float);assert np.all(denom>0)
+                          bt0=(bw@d0)/denom;bt1=(bw@d1)/denom
+                          for amp in [0.,.005,.01,.02,.04]:
+                              stat=a+amp*b
+                              ref=ref_base+amp*ref_unit[:,j]
+                              pv=(1+int(np.count_nonzero(ref>=stat)))/1000
+                              lo=float(np.quantile(bt0+amp*bt1,.025))
+                              records.append({'family':family,'rep':start+j,'rho':rho,'amplitude':amp,'active_dates':int(active.sum()),'effect':stat,'bootstrap_lower':lo,'bootstrap_detect':lo>0,'randomization_p':pv,'randomization_detect':pv<=.025})
+                  print('META_01C_PROGRESS',family,start+15,flush=True)
+              del W
+          r=pd.DataFrame(records);keys=['family','rho','amplitude']
+          assert len(r)==9000 and not r.duplicated(['rep']+keys).any()
+          r.to_csv(O/'trials.csv',index=False)
+          s=r.groupby(keys,as_index=False).agg(trials=('rep','size'),mean_effect=('effect','mean'),mean_active_dates=('active_dates','mean'),bootstrap_rate=('bootstrap_detect','mean'),randomization_rate=('randomization_detect','mean'))
+          assert s.trials.eq(300).all()
+          for method in ['bootstrap','randomization']:
+              p0=s[method+'_rate'];n=s.trials;z=1.95996398454
+              center=(p0+z*z/(2*n))/(1+z*z/n)
+              half=z*np.sqrt(p0*(1-p0)/n+z*z/(4*n*n))/(1+z*z/n)
+              s[method+'_wilson_lo']=np.maximum(0,center-half)
+              s[method+'_wilson_hi']=np.minimum(1,center+half)
+          s.to_csv(O/'summary.csv',index=False)
+          result={'status':'META_01C_COMPLETE','test_dates':T,'test_rows':R,'trials_per_cell':300,'reference_assignments':999,'source_replay_max_error':replay,'alpha_validated':False,'market_inference_validated':False,'no_new_data':True,'cutoff':str(cut.date())}
+          (O/'STATUS.json').write_text(json.dumps({**result,'summary':s.to_dict('records')},indent=2,allow_nan=False))
+          print('META_01C_STATUS',json.dumps(result),flush=True)
+          print('META_01C_SUMMARY',s.to_json(orient='records',double_precision=8),flush=True)
+          PY
+          python -m py_compile out/calibrate.py
+          python -u out/calibrate.py
+          rm -rf out/__pycache__
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meta-01c
+          path: out/
+          retention-days: 30
