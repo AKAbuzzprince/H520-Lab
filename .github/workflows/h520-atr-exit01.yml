@@ -1,0 +1,113 @@
+name: H520-ATR-EXIT01 frozen F60 dynamic exit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-atr-exit01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exit_replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p atr_exit01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('atr_exit01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('atr_exit01/results.jsonl','w')")
+          extra=r'''
+          # No strategy selection: compare frozen exits only.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          frozen={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(bool(v) for v in frozen.values())==311
+          assert sum(map(len,frozen.values()))==573
+          def trail(pos,k,ac,ma5,si):
+              atr=holding_atr[si][k]*ac[k]
+              if np.isfinite(atr) and atr>0:
+                  pos['atr_stop']=max(pos.get('atr_stop',-np.inf),pos['peak_close']-3.*atr)
+              if np.isfinite(ac[k]) and ac[k]<=pos.get('atr_stop',-np.inf):
+                  return 'atr_trail'
+              return None
+          # Synthetic monotonic stop and gap-independent close trigger.
+          si0=-1
+          holding_atr[si0]=np.array([.02,.02,.04,.04])
+          p0={'peak_close':100.}
+          assert trail(p0,0,np.array([100.,110.,105.,102.]),None,si0) is None
+          p0['peak_close']=110.
+          assert trail(p0,1,np.array([100.,110.,105.,102.]),None,si0) is None
+          s0=p0['atr_stop']
+          assert trail(p0,2,np.array([100.,110.,105.,102.]),None,si0)=='atr_trail'
+          assert p0['atr_stop']==s0
+          del holding_atr[si0]
+          arms={'BASE5':(5,False),'TIME20_STOP8':(20,False),'ATR3_H5':(5,True),'ATR3_H20':(20,True)}
+          emit('ATR_EXIT_PROTOCOL',{'scope':'2025-01-02..2026-09-24 reused development only','arms':arms,'primary':'ATR3_H20 vs BASE5; TIME20_STOP8 distinguishes extension effect; ATR3_H5 isolates trail at five-day cap','execution':'same frozen F60 candidate pool; fixed notional 20000; 1 slot; next open; STOP8 remains; daily close peak and ATR14 on adjusted scale; ratchet never decreases; close trigger next feasible open; time cap takes original priority; 50bps side primary 20bps sensitivity; no tuning','limits':'daily execution proxies; no independent holdout; endogenous trade paths; not Kelly yet'})
+          def replay_exit(arm,beg,end,bps):
+              global initial,cost_floor,budget_policy
+              h,enabled=arms[arm]
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap
+              if enabled:extra_exit_rules['STOP8']=trail
+              try:return run('520',q,'ATR_EXIT01',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,h,False,False)
+              finally:
+                  extra_exit_rules.pop('STOP8',None)
+                  initial=20000.;cost_floor=0.;budget_policy=None
+          rows=[]
+          for period,beg,end in periods:
+              for bps in (50,20):
+                  base=None
+                  for arm in arms:
+                      z=replay_exit(arm,beg,end,bps)
+                      if arm=='BASE5':
+                          base=z
+                          if period=='FULL' and bps==50:
+                              assert abs(z['return']-1.5232678550344922)<1e-8
+                              assert z['sells']==76
+                      ret=np.array([t['ret'] for t in z['trades']],float)
+                      pnl=np.array([t['pnl'] for t in z['trades']],float)
+                      d={k:z[k] for k in ('return','mdd','cagr252','buys','sells','avg_hold','avg_exposure','trade_win','trade_payoff','fees','ledger_hash','open_positions','stress_return','without_top_two_pnl_return','counters')}
+                      d.update(period=period,bps=bps,arm=arm,delta_return=z['return']-base['return'],delta_mdd=z['mdd']-base['mdd'],log_growth=float(np.log1p(z['return'])),mean_trade=float(ret.mean()) if len(ret) else None,tail10=int((ret>=.1).sum()),loss8=int((ret<=-.08).sum()),tail_pnl=float(pnl[ret>=.1].sum()),exit_reasons=dict(Counter(t['reason'] for t in z['trades'])))
+                      emit('ATR_EXIT_RESULT',d);rows.append(d)
+                      if period=='FULL':
+                          tr=pd.DataFrame(z['trades'])
+                          if len(tr):
+                              tr['entry_date']=dates[tr.entry.to_numpy(int)].strftime('%Y-%m-%d')
+                              tr['exit_date']=dates[tr.exit.to_numpy(int)].strftime('%Y-%m-%d')
+                          tr.to_csv(f'atr_exit01/{arm}_{bps}_trades.csv',index=False)
+                          pd.DataFrame({'date':dates[beg:end+1],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'atr_exit01/{arm}_{bps}_nav.csv',index=False)
+          pd.DataFrame(rows).to_csv('atr_exit01/summary.csv',index=False)
+          emit('ATR_EXIT_COMPLETE',{'runs':len(rows),'status':'development only; no parameter selection','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'atr_exit01','exec')
+          Path('atr_exit01/experiment.py').write_text(final)
+          print('ATR_EXIT_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run ATR exit replay
+        run: python -u atr_exit01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-atr-exit01
+          path: atr_exit01/
