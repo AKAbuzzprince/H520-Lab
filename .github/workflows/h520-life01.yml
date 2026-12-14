@@ -1,0 +1,194 @@
+name: H520-LIFE01 post-entry lifecycle audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-life01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exit_replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p life01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('life01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('life01/results.jsonl','w')")
+          extra=r'''
+          # F60 post-entry lifecycle audit; no BURST score or trading-policy optimization.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          frozen={k:sorted(conditional_pool(ids,F),key=lambda e:sort_key(e,conditional[F][2])) for k,ids in origin.items()}
+          assert sum(bool(v) for v in frozen.values())==311 and sum(map(len,frozen.values()))==573
+          def replay_base():
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=.005;budget_policy=lambda k,eq,cap:cap
+              try:return run('520',q,'LIFE01',gg,1,'STOP8',F,5.,True,True,first,last,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          base=replay_base()
+          assert abs(base['return']-1.5232678550344922)<1e-8 and base['sells']==76
+          cost_floor=.005
+          codeidx={c:i for i,c in enumerate(codes)}
+          actual=[(int(k)-1,codeidx[code],int(qty)) for k,phase,side,code,qty,*_ in base['ledger'] if side=='BUY']
+          assert len(actual)==base['buys']==77
+          top=[];allfills=[];ordersqa=Counter()
+          for i,ee in frozen.items():
+              affordable=[]
+              for e in ee:
+                  si=int(S[e]);cap=math.floor(paths[si][3][i]*1.10*100+.50000001)/100
+                  qty=quantity(20000.,cap,5.)
+                  if qty<=0:continue
+                  affordable.append((si,qty,cap))
+              for j,(si,qty,cap) in enumerate(affordable):
+                  ordersqa['all_orders']+=1
+                  if j==0:ordersqa['top_orders']+=1
+                  if open_gate[si][0][i+1] and paths[si][2][i+1]<=cap+1e-8:
+                      allfills.append((i,si,qty))
+                      if j==0:top.append((i,si,qty))
+                  else:
+                      ordersqa['all_blocked']+=1
+                      if j==0:ordersqa['top_blocked']+=1
+          assert len(top)==310
+          def zbin(z):
+              return 'UNKNOWN' if not np.isfinite(z) else 'LT_M1' if z<-1 else 'M1_TO_0' if z<0 else '0_TO_1' if z<1 else 'GE_1'
+          def shock(close,upper,ret):
+              if not np.isfinite(upper) or upper<=0 or not np.isfinite(ret):return 'UNKNOWN'
+              if abs(close-upper)<=.005:return 'BOARD'
+              if close>upper+.005:return 'UNKNOWN'
+              return 'NEAR_BOARD' if ret>=.08 else 'NONE'
+          assert shock(11.,11.,.10)=='BOARD' and shock(10.9,11.,.09)=='NEAR_BOARD' and shock(10.7,11.,.07)=='NONE'
+          emit('LIFE01_PROTOCOL',{'scope':'same development ending 2026-09-24; F60 post-entry descriptive audit, not reopening BURST prediction or optimizing exits','cohorts':'independent top affordable each signal date primary, all affordable F60 candidates and actual BASE5 fills sensitivity; blocked top never replaced; hypothetical path beyond base exit, not actual positions','shock':'first close at original mainboard upper limit proxy since entry vs first non-board >=8% adjusted close-to-prior-close gain; first extreme type fixed; entry-day return may contain pre-entry gap; unknown or over-limit close ends observation','states':'no extreme yet, first BOARD/NEAR_BOARD, post first extreme 1-2 or >=3 sessions; track first actual board separately; Z bins inherited REPAIR01; ages 1-3,4-5,6-10,11-19; stop observing at STOP8 or invalid current state; never use future board to define a current state','primary':'h=3 additional sessions vs next-open sale, first extreme BOARD minus NEAR_BOARD; common age band x Z bin x year strata, standardize to smaller group count per stratum after signal-date means; at least 30 distinct signal dates per side in common strata, 20-day circular signal-date block bootstrap 2000 replicates, 95% interval; descriptive common-support association, not causal. No relaxation if support fails. h=1,5 and all/actual cohorts secondary.','outcome':'same shares, fee floor 50bps per side; net later open proceeds / next open proceeds -1; both open endpoints must be feasible; fixed endpoints ignore intervening stops, cash recycling and opportunities; no independent holdout, no new features, no account strategy replay beyond baseline parity'})
+          rows=[];qa=Counter();trans=Counter();entrysummary=[]
+          for cohort,entries in [('TOP',top),('ALL',allfills),('ACTUAL',actual)]:
+              for i,si,qty in entries:
+                  a=i+1;ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+                  sell,slow,st,status,mark,dead,reused,ids=risk[si]
+                  entry_px=open_gate[si][2][a]
+                  first_shock=None;first_board=None;last_state=None
+                  for k in range(a,min(a+19,last+1)):
+                      if dead[k] or (reused and pd.notna(ids[k]) and ids[k]!=ids[a]) or not normal[k] or bridge[k] or not np.isfinite(ac[k]) or not np.isfinite(ac[k-1]) or ac[k-1]<=0:
+                          qa[cohort,'current_invalid']+=1;break
+                      if ac[k]/entry_px-1<=-.08:
+                          qa[cohort,'stop8']+=1
+                          if last_state is not None:trans[cohort,last_state,'STOP8']+=1
+                          break
+                      dr=ac[k]/ac[k-1]-1
+                      event=shock(cl[k],upper[k],dr)
+                      if event=='UNKNOWN':
+                          qa[cohort,'unknown_shock']+=1;break
+                      if event=='BOARD' and first_board is None:first_board=k
+                      if first_shock is None and event!='NONE':first_shock=(k,event)
+                      age=k-a+1;band='01_03' if age<=3 else '04_05' if age<=5 else '06_10' if age<=10 else '11_19'
+                      atr=holding_atr[si][k]*ac[k];m=holding_ma20[si][k]
+                      z=(ac[k]-m)/atr if np.isfinite(atr) and atr>0 and np.isfinite(m) else np.nan
+                      if first_shock is None:state='WAIT_BELOW' if np.isfinite(z) and z<0 else 'WAIT_ABOVE' if np.isfinite(z) else 'WAIT_UNKNOWN'
+                      else:
+                          gap=k-first_shock[0]
+                          state=first_shock[1]+('_FIRST' if gap==0 else '_POST12' if gap<=2 else '_POST3PLUS')
+                      # Actual board timing tracked even after an earlier near-board shock.
+                      board_state='NO_BOARD' if first_board is None else 'FIRST_BOARD' if k==first_board else 'POST_BOARD12' if k-first_board<=2 else 'POST_BOARD3PLUS'
+                      if last_state is not None:trans[cohort,last_state,state]+=1
+                      last_state=state
+                      for h in (1,3,5):
+                          qa[cohort,'eligible_'+str(h)]+=1
+                          u,v=k+1,k+1+h
+                          if v>last:
+                              qa[cohort,'boundary_'+str(h)]+=1;continue
+                          if dead[u:v+1].any() or bridge[u:v+1].any() or (reused and any(pd.notna(x) and x!=ids[a] for x in ids[u:v+1])):
+                              qa[cohort,'future_invalid_'+str(h)]+=1;continue
+                          if not open_gate[si][1][u] or not open_gate[si][1][v]:
+                              qa[cohort,'blocked_'+str(h)]+=1;continue
+                          vu=qty*open_gate[si][2][u]/fac[a];vv=qty*open_gate[si][2][v]/fac[a]
+                          netu=vu-fee(vu,'sell');netv=vv-fee(vv,'sell')
+                          if not np.isfinite(netu) or not np.isfinite(netv) or netu<=0:
+                              qa[cohort,'invalid_value_'+str(h)]+=1;continue
+                          rows.append({'cohort':cohort,'signal_k':i,'signal_date':str(dates[i].date()),'state_date':str(dates[k].date()),'year':int(dates[k].year),'code':codes[si],'age':age,'age_band':band,'h':h,'z':z,'z_bin':zbin(z),'state':state,'board_state':board_state,'daily_return':dr,'entry_return':ac[k]/entry_px-1,'hold_increment':netv/netu-1})
+                          qa[cohort,'ok_'+str(h)]+=1
+                  entrysummary.append({'cohort':cohort,'signal_k':i,'code':codes[si],'first_shock_age':None if first_shock is None else first_shock[0]-a+1,'first_shock_type':None if first_shock is None else first_shock[1],'first_board_age':None if first_board is None else first_board-a+1})
+          cost_floor=0.
+          for cohort in ('TOP','ALL','ACTUAL'):
+              for h in (1,3,5):
+                  assert qa[cohort,'eligible_'+str(h)]==sum(qa[cohort,x+'_'+str(h)] for x in ('boundary','future_invalid','blocked','invalid_value','ok'))
+          emit('LIFE01_QA',{'top':len(top),'all':len(allfills),'actual':len(actual),'orders':dict(ordersqa),'attrition':{c:{k:v for (cc,k),v in qa.items() if cc==c} for c in ('TOP','ALL','ACTUAL')}})
+          df=pd.DataFrame(rows);assert len(df)>0
+          df.to_csv('life01/panel.csv.gz',index=False,compression='gzip')
+          en=pd.DataFrame(entrysummary);en.to_csv('life01/entries.csv',index=False)
+          pd.DataFrame([{'cohort':c,'from':a,'to':b,'count':n} for (c,a,b),n in trans.items()]).to_csv('life01/transitions.csv',index=False)
+          summ=[]
+          for axis in ('state','board_state'):
+              for keys,g in df.groupby(['cohort','age_band','h',axis]):
+                  daily=g.groupby('signal_k').hold_increment.mean()
+                  d={'cohort':keys[0],'age':keys[1],'h':int(keys[2]),'axis':axis,'state':keys[3],'dates':len(daily),'rows':len(g),'mean':float(daily.mean()),'median':float(daily.median()),'loss_rate':float((daily<0).mean())}
+                  summ.append(d)
+                  if keys[0]=='TOP' and int(keys[2])==3:emit('LIFE01_STATE',d)
+          pd.DataFrame(summ).to_csv('life01/summary.csv',index=False)
+          def contrast(frame,h,cohort):
+              v=frame[(frame.h==h)&frame.state.isin(['BOARD_FIRST','NEAR_BOARD_FIRST'])&(frame.z_bin!='UNKNOWN')].copy()
+              strata=['year','age_band','z_bin']
+              g=v.groupby(strata+['state','signal_k']).hold_increment.mean().reset_index()
+              keys=[];counts=[]
+              for key,t in g.groupby(strata):
+                  b=t[t.state=='BOARD_FIRST'];n=t[t.state=='NEAR_BOARD_FIRST']
+                  if len(b) and len(n):
+                      keys.append(tuple(key));counts.append((len(b),len(n)))
+              N=last-first+1
+              arr=np.zeros((len(keys),2,N,2),float)
+              lookup={k:i for i,k in enumerate(keys)}
+              for t in g.itertuples(index=False):
+                  key=(t.year,t.age_band,t.z_bin)
+                  if key not in lookup:continue
+                  j=lookup[key];s=0 if t.state=='BOARD_FIRST' else 1;idx=int(t.signal_k)-first
+                  arr[j,s,idx,0]=t.hold_increment;arr[j,s,idx,1]=1
+              def calc(w):
+                  tot=np.einsum('jsnk,n->jsk',arr,w)
+                  ok=(tot[:,:,1]>0).all(axis=1)
+                  if not ok.any():return None
+                  means=tot[ok,:,0]/tot[ok,:,1];weights=tot[ok,:,1].min(axis=1)
+                  return float(np.average(means[:,0]-means[:,1],weights=weights))
+              support=(arr[:,:,:,1].sum(axis=0)>0).sum(axis=1).tolist()
+              point=calc(np.ones(N))
+              rng=np.random.default_rng(52091);draw=[]
+              for _ in range(2000):
+                  ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                  val=calc(np.bincount(ii,minlength=N))
+                  if val is not None:draw.append(val)
+              d={'cohort':cohort,'h':h,'common_strata':len(keys),'stratum_counts':[{'year':k[0],'age':k[1],'z':k[2],'board':c[0],'near':c[1]} for k,c in zip(keys,counts)],'support_dates':support,'support_pass':min(support)>=30,'difference':point,'ci95':np.quantile(draw,[.025,.975]).tolist() if len(draw)>=1900 and min(support)>=30 else None,'bootstrap_valid':len(draw)}
+              emit('LIFE01_CONTRAST',d);return d
+          contrasts=[contrast(df[df.cohort==c],h,c) for c in ('TOP','ALL','ACTUAL') for h in (1,3,5)]
+          pd.DataFrame(contrasts).to_csv('life01/contrasts.csv',index=False)
+          emit('LIFE01_COMPLETE',{'panel_rows':len(df),'cohort_events':en.groupby('cohort').size().to_dict(),'status':'diagnostic only; no strategy promotion','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'life01','exec')
+          Path('life01/experiment.py').write_text(final)
+          print('LIFE01_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run lifecycle diagnostic
+        run: python -u life01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-life01
+          path: life01/
