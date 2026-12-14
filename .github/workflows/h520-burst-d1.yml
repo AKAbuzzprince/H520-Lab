@@ -210,7 +210,20 @@ jobs:
               cc=m[m.arm.eq(arm)].merge(old[old.arm.eq(arm)],on='date',suffixes=('_new','_old'),validate='one_to_one')
               assert len(cc)==1154
               for col in ['net_zero','net_loss','board5']:
-                  np.testing.assert_allclose(cc[col+'_new'],cc[col+'_old'],atol=1e-8,rtol=0)
+                  new=cc[col+'_new'].to_numpy()
+                  oldval=cc[col+'_old'].to_numpy(dtype=np.float64)
+                  assert np.isfinite(new).all() and np.isfinite(oldval).all()
+                  if new.dtype==np.dtype('float32'):
+                      # BURST02 wrote the shortest round-trip decimal for float32.
+                      # pandas CSV parsing defaults to float64. Restore original
+                      # storage precision and require exact equality, not a looser
+                      # numerical tolerance on the financial result.
+                      restored=oldval.astype(np.float32)
+                      assert np.all(np.abs(oldval-restored.astype(np.float64))<=np.abs(np.spacing(restored)).astype(np.float64)*.500001+1e-15)
+                      np.testing.assert_array_equal(new,restored,err_msg=f'{arm}/{col}: float32 CSV round-trip mismatch')
+                  else:
+                      np.testing.assert_allclose(new,oldval,atol=1e-8,rtol=0,err_msg=f'{arm}/{col}: replay mismatch')
+                  emit('REPLAY_COLUMN_PASS',{'arm':arm,'column':col,'dtype':str(new.dtype),'days':len(new),'max_csv_decimal_error':float(np.max(np.abs(new.astype(np.float64)-oldval)))})
           original=pd.read_parquet('baseline/selection_panel.parquet')
           original.date=pd.to_datetime(original.date)
           original=original[original.arm.eq('MODEL4')&original.m5].sort_values(['date','code']).reset_index(drop=True)
