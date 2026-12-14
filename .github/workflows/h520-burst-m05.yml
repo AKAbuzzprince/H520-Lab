@@ -1,0 +1,177 @@
+name: H520 BURST-M05 direction versus intensity
+on:
+  push:
+    paths: ['.github/workflows/h520-burst-m05.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m04
+          run-id: 49217520221
+          github-token: ${{ github.token }}
+          path: m04
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Freeze inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m04 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check pandas numpy pyarrow duckdb 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Direction versus intensity diagnostic
+        run: |
+          set -euo pipefail
+          export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          intensity=['total21_60','total61_120']
+          signed=['imbalance21_60','imbalance61_120']
+          specs={'BASE':base,'INTENSITY':base+intensity,'SIGNED':base+intensity+signed}
+          emit('manifest',{'stage':'BURST_M05_DIRECTION_VS_INTENSITY','source_runs':[49217520221,49128732303,49134639260],
+          'cutoff':str(cut.date()),'question':'Do old extreme moves describe persistent two-sided price elasticity, or does the sign of that history improve prediction of the direction of a future extreme event?',
+          'population':'M04 complete history features, fresh20, original state7 and state3, unchanged universe and date maturity; separate states; train 2021 onward, test 2023..2026 with k+5 strictly before first session. No threshold search, no account or strategy reopening.',
+          'features':'For each of M04 old windows total=up+down near-limit shock counts, imbalance=up-down. BASE original 11; INTENSITY adds two totals; SIGNED adds two imbalances. Same L2 logistic C=1 and train-only standardization, common label support.',
+          'labels':'Future 5 sessions any close upper or lower vendor limit; same original BURST upper label convention (suspension/ST=0); known positive even if some other slots unknown, negative only if all five slots known. Require both known for proper scoring. Upper label replay required. Direction model conditional on future exactly one side hit, trained/tested on this retrospective subset ONLY, never a trading score; ANY model predicts at least one side on all known events.',
+          'primary':'State7 signed minus intensity log-loss improvement on direction conditional on exclusive upper/lower event; date equal, >=250 days, >=1000 exclusive test observations, both-label coverage>=95%. 60-session moving blocks 10000 draws seed20261214, 95% interval; state3, ANY, UPPER and LOWER endpoints descriptive. Date eligibility >=20 pre-outcome M04 feature-complete candidates; no date eligibility based on outcome except exclusive direction requires a case for scoring.',
+          'limits':'No causal inference, no actual flow identity, no new holdout, prior STOP_BRANCH unchanged, CA-01 unchanged.'})
+          p=pd.read_parquet('m04/history_features.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
+          assert p.history.eq('FRESH').all() and p.b5.notna().all()
+          for w in ['21_60','61_120']:
+              p['total'+w]=p['up'+w]+p['dn'+w]
+              p['imbalance'+w]=p['up'+w]-p['dn'+w]
+          assert np.isfinite(p[specs['SIGNED']].to_numpy(float)).all()
+          p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.tradestatus,v.isST,v.raw_close,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,tradestatus,isST,raw_close FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2020-12-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2020-12-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.k.is_unique and cal.trade_date.is_unique and cal.trade_date.max()<=cut
+          f=c.execute("""WITH b AS (
+          SELECT *,CASE WHEN tradestatus=0 OR (tradestatus=1 AND isST=1) THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005 THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS u,
+          CASE WHEN tradestatus=0 OR (tradestatus=1 AND isST=1) THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005 THEN CAST(abs(raw_close-down_limit)<.005001 AS INTEGER) END AS d
+          FROM raw), w AS (
+          SELECT code,trade_date,k,count(u) OVER f5 AS knownu5,count(d) OVER f5 AS knownd5,
+          coalesce(sum(u) OVER f5,0) AS hitsu5,coalesce(sum(d) OVER f5,0) AS hitsd5
+          FROM b WINDOW f5 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING))
+          SELECT f.code,f.date,w.k AS m05_k,w.* EXCLUDE(code,trade_date,k)
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN w ON f.code=w.code AND f.date=w.trade_date""").df()
+          f.date=pd.to_datetime(f.date)
+          assert len(f)==len(p) and set(p.columns).intersection(f.columns)=={'code','date'}
+          p=p.merge(f,on=['code','date'],validate='one_to_one')
+          assert p.m05_k.eq(p.k).all()
+          p['upper']=np.where(p.hitsu5.gt(0),1.,np.where(p.knownu5.eq(5),0.,np.nan))
+          p['lower']=np.where(p.hitsd5.gt(0),1.,np.where(p.knownd5.eq(5),0.,np.nan))
+          np.testing.assert_array_equal(p.upper.to_numpy(float),p.b5.to_numpy(float))
+          p['both_known']=p.upper.notna()&p.lower.notna()
+          p['any_event']=np.where(p.both_known,(p.upper.eq(1)|p.lower.eq(1)).astype(float),np.nan)
+          p['exclusive']=p.both_known&p.upper.ne(p.lower)
+          p['direction']=p.upper.where(p.exclusive)
+          p['year']=p.date.dt.year
+          report('LABEL_COVERAGE',p.groupby(['state','year']).agg(n=('code','size'),known=('both_known','sum'),upper=('upper','sum'),lower=('lower','sum'),exclusive=('exclusive','sum')).reset_index())
+          p.to_parquet(O/'labels.parquet',index=False,compression='zstd')
+          rows=[];folds=[]
+          for state in [7,3]:
+              a=p[p.state.eq(state)].copy()
+              for yr in range(2023,2027):
+                  first=int(cal.loc[cal.trade_date.dt.year.eq(yr),'k'].min())
+                  tr=a[a.k.lt(first-5)&a.both_known].copy()
+                  te=a[a.year.eq(yr)].copy()
+                  assert len(tr)>1000 and len(te)>100 and tr.k.max()+5<first<=te.k.min()
+                  te['eligible_date']=te.groupby('date').code.transform('size').ge(20)
+                  for endpoint in ['upper','lower','any_event','direction']:
+                      train=tr[tr[endpoint].notna()]
+                      assert len(train)>100 and train[endpoint].nunique()==2
+                      for name,fields in specs.items():
+                          scaler=StandardScaler()
+                          model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+                          model.fit(scaler.fit_transform(train[fields].to_numpy(float)),train[endpoint].to_numpy(int))
+                          assert model.n_iter_.max()<1000
+                          pr=np.clip(model.predict_proba(scaler.transform(te[fields].to_numpy(float)))[:,1],1e-12,1-1e-12)
+                          y=te[endpoint].to_numpy(float)
+                          valid=te.eligible_date.to_numpy(bool)&te.both_known.to_numpy(bool)&np.isfinite(y)
+                          loss=-(y*np.log(pr)+(1-y)*np.log1p(-pr))
+                          d=pd.DataFrame({'date':te.date,'loss':loss,'valid':valid})
+                          d=d[d.valid].groupby('date').agg(n=('loss','size'),logloss=('loss','mean')).reset_index()
+                          d['state']=state;d['endpoint']=endpoint;d['model']=name;rows.append(d)
+                          folds.append({'state':state,'year':yr,'endpoint':endpoint,'model':name,'train_n':len(train),'test_scored':int(valid.sum()),
+                          'coefficients':json.dumps(dict(zip(fields,map(float,model.coef_[0]))))})
+          d=pd.concat(rows,ignore_index=True)
+          report('FOLDS',pd.DataFrame(folds),8);report('daily',d,4)
+          report('MODEL_SUMMARY',d.groupby(['state','endpoint','model']).agg(dates=('date','size'),events=('n','sum'),logloss=('logloss','mean')).reset_index())
+          dates=pd.DatetimeIndex(cal.loc[cal.trade_date.dt.year.ge(2023),'trade_date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          results=[]
+          for (state,endpoint),j in d.groupby(['state','endpoint']):
+              w=j.pivot(index='date',columns='model',values='logloss')
+              assert w.notna().all().all()
+              n=int(j[j.model.eq('BASE')].n.sum())
+              coverage=float(p.loc[p.state.eq(state)&p.year.ge(2023),'both_known'].mean())
+              for left,right in [('BASE','INTENSITY'),('INTENSITY','SIGNED')]:
+                  v=(w[left]-w[right]).reindex(dates).to_numpy(float)
+                  a=v[ix];cnt=np.isfinite(a).sum(axis=1)
+                  boot=np.divide(np.nansum(a,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+                  lo,hi=np.nanquantile(boot,[.025,.975])
+                  support=bool(len(w)>=250 and n>=1000 and coverage>=.95)
+                  results.append({'state':state,'endpoint':endpoint,'left':left,'right':right,'dates':len(w),'events':n,'label_coverage':coverage,
+                  'improvement':float(np.nanmean(v)),'lower95':lo,'upper95':hi,'support_pass':support,'positive_interval':bool(support and lo>0)})
+          r=pd.DataFrame(results);report('PRIMARY_AND_CONTROLS',r)
+          q=r[r.state.eq(7)&r.endpoint.eq('direction')&r.left.eq('INTENSITY')].iloc[0]
+          emit('STATUS',{'status':'BURST_M05_DIRECTION_DIAGNOSTIC_COMPLETE','primary_support_pass':bool(q.support_pass),
+          'signed_history_direction_increment_supported':bool(q.positive_interval),'causal_mechanism_identified':False,
+          'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED','cutoff':str(cut.date()),
+          'note':'Direction model is conditional on realized exclusive limit events and is not an executable signal. All reused development data.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m05
+          path: out/
+          retention-days: 30
