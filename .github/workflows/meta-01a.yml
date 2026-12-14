@@ -1,0 +1,249 @@
+name: META-01A research sensitivity calibration
+on:
+  push:
+    paths: ['.github/workflows/meta-01a.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  calibration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      OPENBLAS_NUM_THREADS: '4'
+      OMP_NUM_THREADS: '4'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-d1
+          run-id: 49212500858
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Frozen calibration on archived outcomes
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/source_verification.txt
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          cat > out/calibrate.py <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          manifest={
+              'stage':'META_01A','source_run':49212500858,'source_artifact':16717167384,'source_commit':'6ba71422f41033bc7adee43a90f207c0634a23d3','cutoff':str(cut.date()),
+              'purpose':'Sensitivity and false-positive calibration, not a market alpha experiment. Preserve original observed return noise, candidate counts, time dependence, entry and missing-exit status; add synthetic return component only on a separate array, never edit source. No new data, no holdout.',
+              'source':'D1 archived state7 cooldown feature-complete predictions, original date eligibility >=20 and mature horizon. Replay original POOL, MODEL4, VOL4, D1 on 1154 dates. Because source artifact has time-out scores from 2021 onward, calibration initial training 2021-22, fixed expanding folds test 2023-26; this is not full original 2017-onward D1 model replay.',
+              'replicates':100,'seed':20261214,'amplitudes':[0,.005,.01,.02,.04],
+              'signal':'Independent U(0,1) draws on eligible stock-date keys before reading any simulated result, shared across strengths and dense/sparse families. Dense latent gross increment a*(2u-1); sparse a*I(u>=.95). Null a=0 in each family. Realized increment only when archived entry and five-day return known; no improvement imputed for missing exit or no entry. Not coherent OHLC path, B5 labels unchanged, no claims of actual fills.',
+              'models':'Archived D1 score as baseline covariate, date weighted OLS expanding folds with five-session embargo; BASE, RAW adds continuous u, SPEC for sparse adds known exposure indicator (no feature search). Both baseline and augmented models trained on synthetic outcomes. Oracle ranks known u not future noise, top4 always; sparse ORACLE_CASH leaves unused slots cash when u<.95; not original forced ranking.',
+              'global_metric':'Date equal MSE BASE minus augmented, one 95% two-sided block bootstrap lower bound >0. This is diagnostic, not the original P05 protocol.',
+              'economic_metrics':'Same four primary point thresholds and simultaneous lower bounds as D1 on known gross injection net_zero proxy: absolute >=.005, relative to fixed original MODEL4,VOL4,POOL >=.0025, each 99% approximate? exact original two-sided Bonferroni family95 lower quantile .025/4. Same synthetic outcomes for comparator arms, no new trades. Also support, leave-year-out, 100bp and missing-exit loss, down10/worst5 and nonB descriptive gate. Original exact lot/real fill gates unavailable for synthetic outcomes and cannot be certified. ORACLE_CASH is economic sensitivity only, not exact D1 gate stack.',
+              'bootstrap':'10000 moving blocks of 60 actual session indices, shared across trials for variance reduction, fixed seed 20261215, equal test dates, full calendar k span with empty-date gaps. Monte Carlo pass rates descriptive; 100 draws give limited precision; not universal FPR or power. Observed outcomes not randomized, null only for injected covariate, conditional on archived sample.',
+              'freeze':'No threshold choice after results. No reading any data after cutoff. Not certified actual alpha. CB-END paused.'
+          }
+          manifest['economic_metrics']=manifest['economic_metrics'].replace('each 99% approximate? exact original','each exact original')
+          (O/'manifest.json').write_text(json.dumps(manifest,indent=2,ensure_ascii=False))
+          cols=['code','date','k','state','m5','entry_ok','ret_known','b5','r5','net_zero','net_loss','net100','score','d1_score','sigma20']
+          p=pd.read_parquet('prior/predictions.parquet',columns=cols)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and p.state.eq(7).all() and not p.duplicated(['code','date']).any()
+          q=p.groupby('date').agg(n=('code','size'),mature=('m5','all'),k=('k','first'))
+          q=q[q.n.ge(20)&q.mature]
+          p=p[p.date.isin(q.index)].sort_values(['date','code']).reset_index(drop=True)
+          dates=pd.DatetimeIndex(q.index).sort_values()
+          q=q.reindex(dates)
+          assert len(dates)==1154 and dates.year.min()==2021 and dates.year.max()==2026
+          counts=q.n.to_numpy(int);D=len(dates);M=int(counts.max())
+          mask=np.arange(M)[None,:]<counts[:,None]
+          assert mask.sum()==len(p)
+          row=np.repeat(np.arange(D),counts)
+          k=q.k.to_numpy(int)
+          assert np.all(np.diff(k)>0)
+          def pad(col,fill=0,dtype=float):
+              a=np.full((D,M),fill,dtype=dtype)
+              a[mask]=p[col].to_numpy(dtype=dtype)
+              return a
+          y=pad('net_zero');yloss=pad('net_loss');y100=pad('net100')
+          entered=pad('entry_ok',False,bool);known=pad('ret_known',False,bool)
+          bk=pad('b5',np.nan);base_score=pad('d1_score');score=pad('score');vol=pad('sigma20')
+          assert np.isfinite(y[mask]).all() and np.isfinite(yloss[mask]).all() and np.isfinite(y100[mask]).all()
+          assert np.isfinite(base_score[mask]).all() and np.isfinite(score[mask]).all() and np.isfinite(vol[mask]).all()
+          assert not (known&~entered).any()
+          def top(s,m=mask):
+              return np.argsort(-np.where(m,s,-np.inf),axis=1,kind='stable')[:,:4]
+          def take(a,i):return np.take_along_axis(a,i,axis=1)
+          def avg(a):return np.sum(np.where(mask,a,0.),axis=1)/counts
+          seats={'MODEL4':top(score),'VOL4':top(vol),'D1':top(base_score)}
+          old=pd.read_csv('prior/daily.csv');old.date=pd.to_datetime(old.date)
+          maxerr=0.
+          for arm in ['POOL','MODEL4','VOL4','D1']:
+              g=old[old.arm.eq(arm)].set_index('date').reindex(dates)
+              assert g.net_zero.notna().all() and len(g)==1154
+              calc=avg(y) if arm=='POOL' else take(y,seats[arm]).mean(axis=1)
+              err=float(np.max(np.abs(calc-g.net_zero.to_numpy())))
+              maxerr=max(err,maxerr);assert err<1e-6,(arm,err)
+          testmask=np.asarray(dates.year>=2023)
+          ti=np.flatnonzero(testmask);T=len(ti);tk=k[ti];ty=np.asarray(dates.year)[ti]
+          assert T>=250 and set(ty)=={2023,2024,2025,2026}
+          # Full session index span, including dates without eligible candidates.
+          N=int(tk.max()-tk.min()+1);L=60
+          brng=np.random.default_rng(20261215)
+          ix=(brng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          bw=np.empty((10000,T),dtype=np.float64)
+          offsets=tk-tk.min()
+          for i,ind in enumerate(ix):
+              bw[i]=np.bincount(ind,minlength=N)[offsets]
+          assert np.all(bw.sum(axis=1)>0)
+          bw/=bw.sum(axis=1)[:,None]
+          del ix
+          # Fixed fold structure; use original session keys rather than row order.
+          folds=[]
+          for yr in range(2023,2027):
+              te=np.asarray(dates.year==yr);first=int(k[te].min())
+              tr=k<first-5
+              assert tr.sum()>100 and te.any() and k[tr].max()+5<first
+              folds.append((tr,te))
+          def predict_components(extra,unit):
+              # Linearity of OLS: solve original outcome and unit injected effect
+              # together, then combine for each frozen amplitude.
+              out0=np.zeros((D,M));out1=np.zeros((D,M))
+              for tr,te in folds:
+                  train=mask&tr[:,None];test=mask&te[:,None]
+                  w=np.broadcast_to((1/counts)[:,None],mask.shape)[train]
+                  A=np.column_stack([base_score[train]]+([] if extra is None else [extra[train]]))
+                  B=np.column_stack([base_score[test]]+([] if extra is None else [extra[test]]))
+                  mu=np.average(A,axis=0,weights=w);sd=np.sqrt(np.average((A-mu)**2,axis=0,weights=w))
+                  assert np.all(sd>0)
+                  A=np.column_stack([np.ones(len(A)),(A-mu)/sd])
+                  B=np.column_stack([np.ones(len(B)),(B-mu)/sd])
+                  targets=np.column_stack([y[train],unit[train]])
+                  sw=np.sqrt(w)
+                  coef,_,rank,_=np.linalg.lstsq(A*sw[:,None],targets*sw[:,None],rcond=None)
+                  assert rank==A.shape[1]
+                  pred=B@coef
+                  out0[test]=pred[:,0];out1[test]=pred[:,1]
+              return out0,out1
+          def coverage(ind,active):
+              e=take(entered,ind)&active;kn=take(known,ind)&active
+              total=int(active.sum())
+              return (float((np.isfinite(take(bk,ind))&active).sum()/total) if total else 0.,float(kn.sum()/e.sum()) if e.sum() else 0.)
+          rng=np.random.default_rng(20261214)
+          rec=[];vectors=[];global_rec=[];global_v=[]
+          def metric_row(rep,family,amp,method,ind,active,yn,ys,yl,injection,reference,ref100,refloss):
+              ind=ind[ti];active=active[ti]
+              net=take(yn[ti],ind)*active
+              ns=take(ys[ti],ind)*active
+              nl=take(yl[ti],ind)*active
+              means=net.mean(axis=1);s=ns.mean(axis=1);l=nl.mean(axis=1)
+              model=reference['MODEL4']
+              arr=np.stack([means,means-model,means-reference['VOL4'],means-reference['POOL']],axis=1)
+              support_b,support_r=coverage(ind_full,active_full)
+              # Above call uses full training/test mask only for shape; support
+              # re-evaluated explicitly on the test seats below.
+              e=take(entered[ti],ind)&active;kn=take(known[ti],ind)&active
+              total=int(active.sum())
+              support_b=float((np.isfinite(take(bk[ti],ind))&active).sum()/max(total,1))
+              support_r=float(kn.sum()/max(int(e.sum()),1))
+              cov_ok=T>=250 and support_b>=.9 and support_r>=.95
+              # Include unchanged fixed comparison arm support as in D1.
+              cov_ok=cov_ok and comparison_support
+              loo=all(np.mean(means[ty!=yr])>0 and np.mean((means-model)[ty!=yr])>0 for yr in np.unique(ty))
+              stress=bool(s.mean()>0 and (s-ref100).mean()>0 and l.mean()>0 and (l-refloss).mean()>0)
+              modelnet=take(yn[ti],seats['MODEL4'][ti])
+              n_tail=int(np.ceil(.05*net.size))
+              tail=float(np.sort(net.ravel())[:n_tail].mean())
+              modeltail=float(np.sort(modelnet.ravel())[:n_tail].mean())
+              down=bool(np.mean(net<=-.1)<=np.mean(modelnet<=-.1))
+              tailok=bool(tail>=modeltail)
+              # Frozen board labels deliberately unchanged: diagnostic only.
+              nb=float(np.mean(take(np.where(known[ti]& (bk[ti]==0),yn[ti]+.00752*entered[ti],0),ind)*active))
+              nb_model=float(np.mean(take(np.where(known[ti]&(bk[ti]==0),yn[ti]+.00752*entered[ti],0),seats['MODEL4'][ti])))
+              result={'rep':rep,'family':family,'amplitude':amp,'method':method,'support':bool(cov_ok),'B_coverage':support_b,'return_coverage':support_r,'active_fraction':float(active.mean()),'realized_injected_seat_mean':float(np.mean(take(injection[ti],ind)*active)),'net_mean':float(means.mean()),'excess_model4':float(arr[:,1].mean()),'excess_vol4':float(arr[:,2].mean()),'excess_pool':float(arr[:,3].mean()),'mean_gate':bool(np.all(arr.mean(axis=0)>=np.array([.005,.0025,.0025,.0025]))),'loo':bool(loo),'stress':stress,'down10_not_worse':down,'worst5_not_worse':tailok,'nonB_diagnostic':bool(nb>nb_model)}
+              rec.append(result);vectors.append(arr)
+          def cov_group(i):
+              e=take(entered[ti],i);kn=take(known[ti],i)
+              return np.isfinite(take(bk[ti],i)).mean()>=.9 and kn.sum()/max(e.sum(),1)>=.95
+          comparison_support=bool(cov_group(seats['MODEL4'][ti]) and cov_group(seats['VOL4'][ti]) and np.isfinite(bk[ti][mask[ti]]).mean()>=.9 and known[ti].sum()/max(entered[ti].sum(),1)>=.95)
+          print('META_01A_INPUT',json.dumps({'source_dates':D,'source_rows':len(p),'test_dates':T,'test_rows':int(mask[ti].sum()),'replay_max_error':maxerr,'comparison_support':comparison_support,'calendar_span':N}),flush=True)
+          for rep in range(100):
+              u=np.zeros((D,M));u[mask]=rng.random(int(mask.sum()))
+              rare=(u>=.95)&mask
+              oracle=top(u)
+              for family in ['DENSE','SPARSE']:
+                  exposure=(2*u-1) if family=='DENSE' else rare.astype(float)
+                  unit=exposure*entered*known*mask
+                  bp=predict_components(None,unit);raw=predict_components(u,unit)
+                  modes={'RAW':raw}
+                  if family=='SPARSE':modes['SPEC']=predict_components(rare.astype(float),unit)
+                  for amp in [0.,.005,.01,.02,.04]:
+                      inj=amp*unit
+                      yn=y+inj;ys=y100+inj;yl=yloss+inj
+                      ref={a:take(yn[ti],seats[a][ti]).mean(axis=1) for a in ['MODEL4','VOL4']}
+                      ref['POOL']=avg(yn)[ti]
+                      r100=take(ys[ti],seats['MODEL4'][ti]).mean(axis=1)
+                      rloss=take(yl[ti],seats['MODEL4'][ti]).mean(axis=1)
+                      pred0=bp[0]+amp*bp[1]
+                      mse0=avg((yn-pred0)**2)[ti]
+                      methods={'ORACLE':(oracle,np.ones((D,4),bool))}
+                      if family=='SPARSE':methods['ORACLE_CASH']=(oracle,take(rare,oracle))
+                      for name,(a,b) in modes.items():
+                          pred=a+amp*b
+                          mse=mse0-avg((yn-pred)**2)[ti]
+                          global_rec.append({'rep':rep,'family':family,'amplitude':amp,'method':name,'mean_mse_gain':float(mse.mean()),'base_mse':float(mse0.mean())})
+                          global_v.append(mse)
+                          methods[name]=(top(pred),np.ones((D,4),bool))
+                      for name,(ind_full,active_full) in methods.items():
+                          metric_row(rep,family,amp,name,ind_full,active_full,yn,ys,yl,inj,ref,r100,rloss)
+              if (rep+1)%10==0:print('META_01A_PROGRESS',rep+1,flush=True)
+          # Matrix multiply in bounded batches; original 10k draws, all four
+          # contrasts and their frozen family lower bounds.
+          for i in range(0,len(rec),32):
+              v=np.stack(vectors[i:i+32],axis=1)
+              b=(bw@v.reshape(T,-1)).reshape(len(bw),v.shape[1],4)
+              low=np.quantile(b,.025/4,axis=0)
+              for j,lo in enumerate(low):
+                  r=rec[i+j]
+                  r['family_lower_min']=float(lo.min())
+                  r['ci_gate']=bool((lo>0).all())
+                  r['primary']=bool(r['support'] and r['mean_gate'] and r['ci_gate'])
+                  r['proxy_stack']=bool(r['primary'] and r['loo'] and r['stress'] and r['down10_not_worse'] and r['worst5_not_worse'])
+                  r['proxy_stack_with_nonB']=bool(r['proxy_stack'] and r['nonB_diagnostic'])
+          for i in range(0,len(global_rec),64):
+              b=bw@np.column_stack(global_v[i:i+64])
+              low=np.quantile(b,.025,axis=0)
+              for j,lo in enumerate(low):
+                  global_rec[i+j]['lower95']=float(lo);global_rec[i+j]['detect']=bool(lo>0)
+          econ=pd.DataFrame(rec);glob=pd.DataFrame(global_rec)
+          assert not econ.duplicated(['rep','family','amplitude','method']).any()
+          assert not glob.duplicated(['rep','family','amplitude','method']).any()
+          econ.to_csv(O/'economic_trials.csv',index=False);glob.to_csv(O/'prediction_trials.csv',index=False)
+          keys=['family','amplitude','method']
+          e=econ.groupby(keys,as_index=False).agg(trials=('rep','size'),mean_injected=('realized_injected_seat_mean','mean'),net_mean=('net_mean','mean'),excess_model4=('excess_model4','mean'),support_rate=('support','mean'),mean_gate_rate=('mean_gate','mean'),ci_gate_rate=('ci_gate','mean'),primary_rate=('primary','mean'),loo_rate=('loo','mean'),stress_rate=('stress','mean'),down10_rate=('down10_not_worse','mean'),tail_rate=('worst5_not_worse','mean'),proxy_stack_rate=('proxy_stack','mean'),proxy_stack_nonB_rate=('proxy_stack_with_nonB','mean'),active_fraction=('active_fraction','mean'))
+          g=glob.groupby(keys,as_index=False).agg(trials=('rep','size'),mean_mse_gain=('mean_mse_gain','mean'),base_mse=('base_mse','mean'),detect_rate=('detect','mean'))
+          assert e.trials.eq(100).all() and g.trials.eq(100).all()
+          e.to_csv(O/'economic_summary.csv',index=False);g.to_csv(O/'prediction_summary.csv',index=False)
+          result={'status':'META_01A_CALIBRATION_COMPLETE','source_dates':D,'test_dates':T,'source_rows':len(p),'test_rows':int(mask[ti].sum()),'baseline_replay_max_error':maxerr,'comparison_support':comparison_support,'trials_per_cell':100,'economic':e.to_dict('records'),'prediction':g.to_dict('records'),'alpha_validated':False,'actual_fills_validated':False,'exact_full_D1_gate_reproduced':False,'no_new_data':True,'cutoff':str(cut.date())}
+          (O/'STATUS.json').write_text(json.dumps(result,indent=2,allow_nan=False))
+          print('META_01A_STATUS',json.dumps({k:v for k,v in result.items() if k not in ['economic','prediction']}),flush=True)
+          print('META_01A_ECONOMIC',e.to_json(orient='records',double_precision=8),flush=True)
+          print('META_01A_PREDICTION',g.to_json(orient='records',double_precision=8),flush=True)
+          PY
+          python -m py_compile out/calibrate.py
+          python -u out/calibrate.py
+          rm -rf out/__pycache__
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: meta-01a
+          path: out/
+          retention-days: 30
