@@ -1,0 +1,240 @@
+name: H520 BURST-M09 realized event timing attribution
+on:
+  push:
+    paths: ['.github/workflows/h520-burst-m09.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m08
+          run-id: 49221894334
+          github-token: ${{ github.token }}
+          path: m08
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Frozen source verification
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m08 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check pandas numpy pyarrow duckdb
+          python -m pip freeze > out/environment.txt
+      - name: Realized event timing diagnostic
+        run: |
+          set -euo pipefail
+          export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'BURST_M09_REALIZED_EVENT_TIMING','source_runs':[49221894334,49128732303,49134639260],
+          'source_artifacts':[16721493463,16682277244,16684462723],'cutoff':str(cut.date()),
+          'question':'When a first closing-limit event actually occurs, is there signed local peer movement on that day or the preceding day, beyond random-peer movement and a comparable at-risk group? This is retrospective event attribution, NOT a prospective trade or prediction test.',
+          'population':'Exact M08 out-of-fold 2023..cut predictions on eligible signal dates, states7 and3 separately, original fresh20/common support. Freeze peer and random memberships as recorded for the signal month, including across the next-month boundary. No new membership optimization.',
+          'labels':'M05 exact vendor upper/lower closing-limit definition, inactive or ST=0, unknown otherwise, reconstruct B5 labels. At each offset j=1..5 from signal date, at risk if all preceding slots known and neither upper nor lower closing event has occurred. Current slot must be known. Cases first upper (+1) or lower (-1), controls at risk with neither on current day, not required to remain non-event afterward. Unknown prior paths not classified as first event. No post-cut reads.',
+          'peer_data':'V12 active non-ST strictly valid same-segment contiguous daily log returns. Peer and random mean at j-1 and j, at least 15/20 in each group each day. Compare signal-day reconstruction with M08 frozen peer shocks. Case coverage denominator includes every identifiable first event before requiring peer availability. Require both days common support. Report own and market movements for context, not causal or independent evidence.',
+          'comparison':'Same state, original signal date, offset, quintile of frozen out-of-fold BASE probability of any event (1-p0), rank across eligible candidates on signal date. Each direction separately within cell, difference in peer minus random means of cases versus contemporaneous at-risk controls, multiply by case sign. Weight cells by case count within event date and weight event dates equally; controls may be reused across directions. Report upper and lower separately descriptively. No future information in membership or baseline ranks; event-day variables are realized outcomes.',
+          'primary':'State7 pooled signed local-minus-random case-control differences on preceding day and first-event day, two fixed contrasts, Bonferroni family95 (97.5% individual intervals), 60-session calendar moving blocks 10000 seed20261214. Require >=250 common event dates, >=1000 supported cases, >=70% all identifiable first cases matched. Synchronous positive association is not evidence of causality or lead-lag timing within the day. Secondary state3, directional split, peer/raw random components and market/own contextual summaries descriptive.',
+          'status':'Final planned retrospective diagnostic of BURST price-path mechanism branch; no alpha validation or account simulations, independent holdout untouched, CA-01 unchanged.'})
+          p=pd.read_parquet('m08/predictions.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
+          assert p.both_known.all() and p.upper.eq(p.b5).all() and p.m08_complete.all()
+          assert p.state.isin([3,7]).all()
+          p=p[p.eligible_date].copy().reset_index(drop=True)
+          assert int(p.state.eq(7).sum())==87420
+          assert p.date.dt.year.ge(2023).all()
+          p['risk']=1-p.BASE_p0
+          assert p.risk.between(0,1).all()
+          p['risk_bin']=np.minimum((p.groupby(['state','date']).risk.rank(method='average',pct=True)*5).astype(int),4)
+          p['month']=p.date.dt.strftime('%Y%m')
+          m=pd.read_parquet('m08/peer_membership.parquet')
+          assert not m.duplicated(['month','target_code']).any()
+          m=m.rename(columns={'target_code':'code'})
+          p=p.merge(m[['month','code','formation_k','window_first_k','peer_codes','random_codes']],on=['month','code'],how='left',validate='many_to_one')
+          assert p.formation_k.notna().all() and p.formation_k.lt(p.k).all()
+          assert (p.formation_k-p.window_first_k).eq(59).all()
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.clean_seg,v.strict_ok,v.tradestatus,v.isST,v.raw_close,v.research_open,v.research_close,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,raw_close,research_open,research_close
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2022-12-01' AND DATE '2026-09-24'
+          AND regexp_matches(code,'^(sh[.](600|601|603|605)|sz[.](000|001|002|003))[0-9]{3}$')) v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2022-12-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.k.is_unique and cal.trade_date.is_unique and cal.trade_date.max()<=cut
+          ks=cal.k.to_numpy(int);assert np.all(np.diff(ks)==1)
+          r=c.execute("""WITH a AS (SELECT *,coalesce(strict_ok AND tradestatus=1 AND isST=0 AND research_open>0 AND research_close>0
+          AND isfinite(research_open) AND isfinite(research_close),false) AS ok,
+          CASE WHEN tradestatus=0 OR (tradestatus=1 AND isST=1) THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005 THEN
+          CASE WHEN abs(raw_close-up_limit)<.005001 THEN 1 WHEN abs(raw_close-down_limit)<.005001 THEN -1 ELSE 0 END END AS hit
+          FROM raw), w AS (SELECT *,lag(k) OVER s AS prev_k,lag(clean_seg) OVER s AS prev_seg,
+          lag(research_close) OVER s AS prev_close,lag(ok) OVER s AS prev_ok
+          FROM a WINDOW s AS(PARTITION BY code ORDER BY k))
+          SELECT code,k,hit,CASE WHEN ok AND prev_ok AND k-prev_k=1 AND clean_seg=prev_seg
+          THEN ln(research_close/prev_close) END AS ret FROM w""").df()
+          wide=r.pivot(index='k',columns='code',values='ret').reindex(ks).sort_index(axis=1)
+          codes=wide.columns.to_numpy(str);mat=wide.to_numpy(float)
+          hits=r.pivot(index='k',columns='code',values='hit').reindex(index=ks,columns=codes).to_numpy(float)
+          del r
+          lookup={code:i for i,code in enumerate(codes)}
+          assert set(p.code).issubset(lookup)
+          dayloc=p.k.to_numpy(int)-ks[0]
+          assert dayloc.min()>=0 and dayloc.max()+5<len(ks)
+          own=np.array([lookup[x] for x in p.code],dtype=int)
+          future=hits[dayloc[:,None]+np.arange(1,6),own[:,None]]
+          assert np.isin(future[np.isfinite(future)],[-1,0,1]).all()
+          ku=np.isfinite(future).sum(axis=1)
+          uu=np.where((future==1).any(axis=1),1.,np.where(ku==5,0.,np.nan))
+          dd=np.where((future==-1).any(axis=1),1.,np.where(ku==5,0.,np.nan))
+          np.testing.assert_array_equal(uu,p.upper.to_numpy(float))
+          np.testing.assert_array_equal(dd,p.lower.to_numpy(float))
+          emit('LABEL_REPLAY_PASS',{'rows':len(p),'upper':int(uu.sum()),'lower':int(dd.sum()),'complete_slots':int((ku==5).sum())})
+          pi=np.array([[lookup[x] for x in json.loads(v)] for v in p.peer_codes],dtype=int)
+          ri=np.array([[lookup[x] for x in json.loads(v)] for v in p.random_codes],dtype=int)
+          assert pi.shape==ri.shape==(len(p),20)
+          assert (pi!=own[:,None]).all() and (ri!=own[:,None]).all()
+          assert all(len(set(a))==len(set(b))==20 and not set(a)&set(b) for a,b in zip(pi,ri))
+          total=np.nansum(mat,axis=1);count=np.isfinite(mat).sum(axis=1)
+          paths=[]
+          for offset in range(6):
+              day=dayloc+offset
+              own_r=mat[day,own];n=count[day]-np.isfinite(own_r).astype(int)
+              market=(total[day]-np.nan_to_num(own_r,nan=0))/n
+              assert (n>=500).all()
+              a=mat[day[:,None],pi];b=mat[day[:,None],ri]
+              an=np.isfinite(a).sum(axis=1);bn=np.isfinite(b).sum(axis=1)
+              peer=np.divide(np.nansum(a,axis=1),an,out=np.full(len(p),np.nan),where=an>=15)
+              rand=np.divide(np.nansum(b,axis=1),bn,out=np.full(len(p),np.nan),where=bn>=15)
+              paths.append({'peer':peer-market,'random':rand-market,'local':peer-rand,'market':market,'own':own_r-market,'pn':an,'rn':bn})
+          np.testing.assert_allclose(paths[0]['market'],p.market_ret_ex,rtol=0,atol=1e-12)
+          np.testing.assert_allclose(paths[0]['peer'],p.peer_shock,rtol=0,atol=1e-12)
+          np.testing.assert_allclose(paths[0]['random'],p.random_shock,rtol=0,atol=1e-12)
+          emit('SIGNAL_SHOCK_REPLAY_PASS',{'rows':len(p),'max_peer_error':float(np.abs(paths[0]['peer']-p.peer_shock).max()),
+          'max_random_error':float(np.abs(paths[0]['random']-p.random_shock).max())})
+          eligible=np.ones(len(p),bool);risks=[]
+          for j in range(1,6):
+              h=future[:,j-1];observed=eligible&np.isfinite(h)
+              q=p.loc[observed,['code','date','state','k','risk_bin']].copy()
+              q['offset']=j;q['event_k']=q.k+j
+              q['event_date']=cal.trade_date.to_numpy()[dayloc[observed]+j]
+              q['hit']=h[observed].astype(int)
+              for name,offset in [('prev',j-1),('same',j)]:
+                  for metric in ['peer','random','local','market','own','pn','rn']:
+                      q[name+'_'+metric]=paths[offset][metric][observed]
+              q['common']=np.isfinite(q[['prev_local','same_local']].to_numpy(float)).all(axis=1)
+              risks.append(q)
+              eligible &= np.isfinite(h)&(h==0)
+          risk=pd.concat(risks,ignore_index=True)
+          assert risk.event_date.max()<=cut
+          cases=risk[risk.hit.ne(0)].copy()
+          assert not cases.duplicated(['code','date']).any()
+          risk.to_parquet(O/'risk_set.parquet',index=False,compression='zstd')
+          report('FIRST_EVENT_SUPPORT',cases.groupby(['state','hit','offset']).agg(cases=('code','size'),common=('common','sum'),dates=('event_date','nunique')).reset_index())
+          fields=['prev_peer','prev_random','prev_local','same_peer','same_random','same_local','prev_market','same_market']
+          cells=[]
+          for (state,date,offset,rb),g in risk[risk.common].groupby(['state','date','offset','risk_bin'],sort=False):
+              ctrl=g[g.hit.eq(0)]
+              if not len(ctrl):continue
+              for sign in [1,-1]:
+                  a=g[g.hit.eq(sign)]
+                  if not len(a):continue
+                  row={'state':state,'signal_date':date,'event_date':a.event_date.iloc[0],'offset':offset,'risk_bin':rb,'sign':sign,
+                  'cases':len(a),'controls':len(ctrl)}
+                  for col in fields:
+                      row[col]=float(sign*(a[col].mean()-ctrl[col].mean()))
+                  # Own event-day return is selected by outcome and is contextual only.
+                  row['case_own_same']=float(sign*a.same_own.mean())
+                  row['control_own_same']=float(sign*ctrl.same_own.mean())
+                  cells.append(row)
+          c0=pd.DataFrame(cells)
+          assert len(c0)>0
+          report('matched_cells',c0,4)
+          dates=pd.DatetimeIndex(cal.loc[cal.trade_date.dt.year.ge(2023),'trade_date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def ci(v,alpha):
+              a=v.reindex(dates).to_numpy(float)
+              if np.isfinite(a).sum()<60:return np.nan,np.nan
+              z=a[ix];n=np.isfinite(z).sum(axis=1)
+              boot=np.divide(np.nansum(z,axis=1),n,out=np.full(len(n),np.nan),where=n>0)
+              return np.nanquantile(boot,[alpha/2,1-alpha/2])
+          rows=[];daily=[];support_rows=[]
+          for state in [7,3]:
+              for sign in [0,1,-1]:
+                  a=c0[c0.state.eq(state)&((c0.sign.eq(sign)) if sign else True)]
+                  b=cases[cases.state.eq(state)&((cases.hit.eq(sign)) if sign else True)]
+                  total_cases=len(b);supported=int(a.cases.sum())
+                  if not len(a) or not total_cases:
+                      support_rows.append({'state':state,'sign':sign,'total_cases':total_cases,'supported':supported,'dates':0,'support_pass':False})
+                      continue
+                  dr=[]
+                  for date,g in a.groupby('event_date'):
+                      row={'event_date':date,'cases':int(g.cases.sum())}
+                      for f in fields+['case_own_same','control_own_same']:
+                          ok=g[f].notna()
+                          row[f]=float(np.average(g.loc[ok,f],weights=g.loc[ok,'cases'])) if ok.any() else np.nan
+                      dr.append(row)
+                  d=pd.DataFrame(dr).set_index('event_date').sort_index()
+                  assert d.cases.sum()==supported
+                  support=bool(len(d)>=250 and supported>=1000 and supported/total_cases>=.70)
+                  support_rows.append({'state':state,'sign':sign,'total_cases':total_cases,'supported':supported,'dates':len(d),
+                  'coverage':supported/total_cases,'support_pass':support})
+                  d['timing_difference']=d.same_local-d.prev_local
+                  for col in fields+['timing_difference','case_own_same','control_own_same']:
+                      alpha=.025 if state==7 and sign==0 and col in ['prev_local','same_local'] else .05
+                      lo,hi=ci(d[col],alpha)
+                      rows.append({'state':state,'sign':sign,'metric':col,'dates':len(d),'cases':supported,
+                      'mean_difference':d[col].mean(),'lower':lo,'upper':hi,'interval_level':1-alpha,
+                      'support_pass':support,'positive_interval':bool(support and lo>0)})
+                  d['state']=state;d['sign']=sign;daily.append(d.reset_index())
+          r=pd.DataFrame(rows);report('SUPPORT',pd.DataFrame(support_rows));report('PRIMARY_AND_CONTROLS',r)
+          report('daily',pd.concat(daily,ignore_index=True),4)
+          q=r[r.state.eq(7)&r.sign.eq(0)].set_index('metric')
+          assert len(q)>0
+          emit('STATUS',{'status':'BURST_M09_REALIZED_EVENT_TIMING_COMPLETE','primary_support_pass':bool(q.loc['same_local','support_pass']),
+          'contemporaneous_signed_association_supported':bool(q.loc['same_local','positive_interval']),
+          'preceding_day_signed_association_supported':bool(q.loc['prev_local','positive_interval']),
+          'causal_mechanism_identified':False,'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED',
+          'cutoff':str(cut.date()),'note':'Retrospective association; cannot distinguish common cause, simultaneous movement, spillover or reverse causation. No new trade model or holdout.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m09
+          path: out/
+          retention-days: 30
