@@ -1,0 +1,244 @@
+name: H520 BURST-M02 pre-board trajectory and recent-board memory
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-m02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m01
+          run-id: 49213644059
+          github-token: ${{ github.token }}
+          path: m01
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m01 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb
+          python -m pip freeze > out/environment.txt
+      - name: Frozen trajectory diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'BURST_M02_PREBOARD_TRAJECTORY','source_runs':[49213644059,49128732303,49134639260],
+          'source_artifacts':[16717692829,16682277244,16684462723],'cutoff':str(cut.date()),
+          'question':'Is M01 price-path information associated with genuinely fresh closing-limit episodes rather than recent-board recurrence? Where in prior price history is the difference observable?',
+          'population':'M01 test predictions, states 7 and 3, original complete features, >=20 candidates on original mature fully B-known dates. Preserve fixed scores; no model training, selection optimization or economic strategy reopening.',
+          'history':'20 exchange sessions t-20..t-1: require 20 observed valid active non-ST closes and known vendor-limit board status; recent=at least one closing limit-up; fresh=zero; otherwise unknown. Fresh means 20-session washout, not first ever board. No ST/suspended days counted as eligible history. Current signal date nonboard, future 5-day b5 unchanged and independently rebuilt using original BURST01 convention.',
+          'path':'Same code and clean segment, 61 contiguous valid active V12 price observations ending t. Fixed nonoverlapping log-return blocks t-60..t-20, t-20..t-10, t-10..t-5, t-5..t-1, t-1..t; distance from 60-session prior closing high (excluding t); volume ratio from frozen vr. No future information. Raw volume affected by corporate actions; no inference of actual holdings or order flow.',
+          'main':'In fresh state7, isolate model price-path logit increment p15-p11 (p11 size/liquidity+risk+volume); in each date/p11 quintile, compare top vs bottom equal halves of this increment. Date group >=20, both arms all known by common date gate. Primary 60-session block 95% interval for B5 probability difference; minimum 250 supported fresh dates and seat support>=70%. Record recent and state3 comparisons and no-washout as descriptive. Report individual standardized differences for baseline features; not exact causal matching.',
+          'trajectory':'Retrospective hit vs non-hit comparison in fresh and recent cohorts, conditioned by date and p11 quintile. In each stratum with both outcomes, mean pre-signal features among future hits minus nonhits, weighted by hits within date then equal-date means; report matched-case coverage and 60-session intervals for each block (descriptive). Future labels only for attribution, not ranking.',
+          'negative_control':'Report terminal +/-10% quote tails with explicit known-return denominators, and first observed board offset 1..5. Distinguish any future upper event from strict history washout, no claims of tradable Alpha. All results reused development, no causal mechanism identified; STOP_BRANCH unchanged and CA-01 unchanged.'})
+          cols=['code','date','k','state','m5','b5','b1','b3','r5','vr','logcap','logamt20','turn20','sigma20','down20','p03','p11','p15']
+          p=pd.read_parquet('m01/predictions.parquet',columns=cols)
+          p.date=pd.to_datetime(p.date)
+          assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
+          assert p.state.isin([3,7]).all()
+          # Reproduce M01 exact eligible date support before subdividing.
+          ca=p[['date','k']].drop_duplicates().sort_values('k')
+          assert ca.date.is_unique and ca.k.is_unique
+          sizes=p.groupby(['state','date']).code.transform('size')
+          p=p[sizes.ge(20)&p.m5].copy()
+          good=p.groupby(['state','date']).b5.transform('count').eq(p.groupby(['state','date']).code.transform('size'))
+          p=p[good].copy()
+          expected={3:(1263,138173),7:(1154,157104)}
+          for st,(nd,n) in expected.items():
+              j=p[p.state.eq(st)];assert j.date.nunique()==nd and len(j)==n
+          p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          emit('BASE_SUPPORT_PASS',{'state3_rows':138173,'state7_rows':157104,'state3_dates':1263,'state7_dates':1154})
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS
+          SELECT v.code,v.trade_date,v.k,v.clean_seg,v.strict_ok,v.tradestatus,v.isST,v.raw_close,v.research_close,q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,raw_close,research_close
+          FROM read_parquet('clean/clean_candidate_v12.parquet') WHERE trade_date BETWEEN DATE '2020-09-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2020-09-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          calendar=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          assert calendar.k.is_unique and calendar.trade_date.is_unique
+          assert pd.to_datetime(calendar.trade_date).max()<=cut
+          c.execute("""CREATE TEMP TABLE b AS SELECT *,
+          CASE WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005
+          THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS active_board,
+          CASE WHEN tradestatus=0 OR (tradestatus=1 AND isST=1) THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005
+          THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS board
+          FROM raw""")
+          feat=c.execute("""WITH w AS (
+          SELECT code,trade_date,k,clean_seg,board,research_close,
+          count(active_board) OVER h20 AS history_known20,
+          coalesce(sum(active_board) OVER h20,0) AS history_hits20,
+          count(board) OVER f5 AS future_known5,coalesce(sum(board) OVER f5,0) AS future_hits5,
+          min(CASE WHEN board=1 THEN k END) OVER f5-k AS first5,
+          lag(k,60) OVER w0 AS k60,lag(clean_seg,60) OVER w0 AS seg60,
+          count(*) FILTER (WHERE strict_ok AND tradestatus=1 AND research_close>0 AND isfinite(research_close)) OVER w61 AS valid61,
+          lag(research_close,1) OVER w0 AS c1,lag(research_close,5) OVER w0 AS c5,
+          lag(research_close,10) OVER w0 AS c10,lag(research_close,20) OVER w0 AS c20,lag(research_close,60) OVER w0 AS c60,
+          max(research_close) OVER hp60 AS prior_high60
+          FROM b
+          WINDOW w0 AS(PARTITION BY code ORDER BY k),
+          h20 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 20 PRECEDING AND 1 PRECEDING),
+          f5 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 1 FOLLOWING AND 5 FOLLOWING),
+          w61 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 60 PRECEDING AND CURRENT ROW),
+          hp60 AS(PARTITION BY code ORDER BY k RANGE BETWEEN 60 PRECEDING AND 1 PRECEDING)),
+          v AS (SELECT *,k-k60=60 AND clean_seg=seg60 AND valid61=61 AS path_ok FROM w)
+          SELECT f.code,f.date,v.k AS source_k,board,history_known20,history_hits20,future_known5,future_hits5,first5,path_ok,
+          CASE WHEN path_ok THEN ln(c20/c60) END AS r60_20,
+          CASE WHEN path_ok THEN ln(c10/c20) END AS r20_10,
+          CASE WHEN path_ok THEN ln(c5/c10) END AS r10_5,
+          CASE WHEN path_ok THEN ln(c1/c5) END AS r5_1,
+          CASE WHEN path_ok THEN ln(research_close/c1) END AS r1_0,
+          CASE WHEN path_ok THEN ln(research_close/prior_high60) END AS distance_high60
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN v ON f.code=v.code AND f.date=v.trade_date""").df()
+          feat.date=pd.to_datetime(feat.date)
+          assert len(feat)==len(p) and not feat.duplicated(['code','date']).any()
+          p=p.merge(feat,on=['code','date'],validate='one_to_one')
+          assert p.source_k.notna().all() and p.source_k.eq(p.k).all() and p.board.eq(0).all()
+          rebuilt=np.where(p.future_hits5.gt(0),1.,np.where(p.future_known5.eq(5),0.,np.nan))
+          np.testing.assert_array_equal(rebuilt,p.b5.to_numpy(float))
+          p['history']=np.where(p.history_known20.eq(20),np.where(p.history_hits20.gt(0),'RECENT','FRESH'),'UNKNOWN')
+          path=['r60_20','r20_10','r10_5','r5_1','r1_0','distance_high60','vr']
+          p['path_complete']=np.isfinite(p[path].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          p['increment']=np.log(np.clip(p.p15,1e-12,1-1e-12)/np.clip(1-p.p15,1e-12,1-1e-12))-np.log(np.clip(p.p11,1e-12,1-1e-12)/np.clip(1-p.p11,1e-12,1-1e-12))
+          assert np.isfinite(p.increment).all()
+          p.to_parquet(O/'event_panel.parquet',index=False,compression='zstd')
+          report('HISTORY_COVERAGE',p.groupby(['state','history']).agg(n=('code','size'),dates=('date','nunique'),hits=('b5','sum'),record_rate=('b5','mean'),path_complete=('path_complete','sum')).reset_index())
+          cohorts=[];rates=[];profiles=[];conditional=[];offsets=[]
+          controls=['logcap','logamt20','turn20','sigma20','down20','vr','p11']
+          def tail(j):
+              r=j.r5.dropna()
+              return float(r.ge(.10).mean()),float(r.le(-.10).mean()),len(r)
+          for (state,date),g in p.groupby(['state','date'],sort=True):
+              for hist,j in list(g.groupby('history'))+[('ALL',g)]:
+                  hit=j[j.b5.eq(1)]
+                  rates.append({'state':state,'date':date,'history':hist,'n':len(j),'hits':len(hit),'rate':j.b5.mean()})
+                  for offset in range(1,6):
+                      offsets.append({'state':state,'date':date,'history':hist,'offset':offset,'count':int(hit.first5.eq(offset).sum()),'hits':len(hit)})
+                  if hist=='UNKNOWN' or len(j)<20:continue
+                  h=j.sort_values(['p11','code']).copy()
+                  h['stratum']=np.arange(len(h))*5//len(h)
+                  high=[];low=[];pc=[]
+                  for _,v in h.groupby('stratum'):
+                      nn=len(v)//2
+                      vv=v.sort_values(['increment','code'],ascending=[False,True])
+                      high.append(vv.head(nn));low.append(vv.tail(nn))
+                      if hist!='ALL':
+                          u=v[v.path_complete]
+                          a=u[u.b5.eq(1)];b=u[u.b5.eq(0)]
+                          if len(a) and len(b):
+                              rec={'case_n':len(a),'control_n':len(b)}
+                              for col in path:
+                                  rec[col+'_hit']=float(a[col].mean());rec[col+'_nonhit']=float(b[col].mean())
+                                  rec[col+'_difference']=rec[col+'_hit']-rec[col+'_nonhit']
+                              pc.append(rec)
+                  hi=pd.concat(high);lo=pd.concat(low);assert len(hi)==len(lo) and not set(hi.code)&set(lo.code)
+                  hu,hd,hk=tail(hi);lu,ld,lk=tail(lo)
+                  row={'state':state,'date':date,'history':hist,'n':len(h),'n_each':len(hi),
+                  'high_rate':hi.b5.mean(),'low_rate':lo.b5.mean(),'difference':hi.b5.mean()-lo.b5.mean(),
+                  'high_upper10':hu,'low_upper10':lu,'high_lower10':hd,'low_lower10':ld,
+                  'high_known_return':hk,'low_known_return':lk}
+                  for col in controls:
+                      sd=float(h[col].std(ddof=0));row['smd_'+col]=float((hi[col].mean()-lo[col].mean())/sd) if sd>0 else 0.
+                  conditional.append(row)
+                  if pc:
+                      v=pd.DataFrame(pc);r={'state':state,'date':date,'history':hist,'cases':int(v.case_n.sum()),'controls':int(v.control_n.sum()),
+                      'all_path_cases':int((h.path_complete&h.b5.eq(1)).sum()),'all_cases':int(h.b5.eq(1).sum())}
+                      for col in path:
+                          for suffix in ['_hit','_nonhit','_difference']:
+                              r[col+suffix]=np.average(v[col+suffix],weights=v.case_n)
+                      profiles.append(r)
+          rr=pd.DataFrame(rates);cc=pd.DataFrame(conditional);pp=pd.DataFrame(profiles);oo=pd.DataFrame(offsets)
+          report('daily_history',rr,4);report('daily_conditional',cc,4);report('daily_profiles',pp,4)
+          report('HISTORY_RATE',rr.groupby(['state','history']).agg(dates=('date','size'),n=('n','sum'),hits=('hits','sum'),equal_date_rate=('rate','mean')).reset_index())
+          same=[]
+          for state in [7,3]:
+              t=rr[rr.state.eq(state)].pivot(index='date',columns='history',values='rate').dropna(subset=['FRESH','RECENT'])
+              same.append({'state':state,'dates':len(t),'fresh_rate':t.FRESH.mean(),'recent_rate':t.RECENT.mean(),'difference':(t.RECENT-t.FRESH).mean()})
+          report('HISTORY_COMMON_DATES',pd.DataFrame(same))
+          so=oo.groupby(['state','history','offset'])[['count','hits']].sum().reset_index()
+          so['share_of_hits']=so['count']/so.hits.replace(0,np.nan)
+          report('FIRST_OFFSET',so,40)
+          dates=pd.DatetimeIndex(pd.to_datetime(calendar.loc[pd.to_datetime(calendar.trade_date).dt.year.ge(2021),'trade_date']))
+          rng=np.random.default_rng(20261214);N=len(dates);L=60
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def ci(v):
+              arr=v.reindex(dates).to_numpy(float)
+              if np.isfinite(arr).sum()<60:return np.nan,np.nan
+              zz=arr[ix];cnt=np.isfinite(zz).sum(axis=1)
+              avg=np.divide(np.nansum(zz,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              return np.nanquantile(avg,[.025,.975])
+          result=[]
+          for (state,hist),j in cc.groupby(['state','history']):
+              j=j.set_index('date');lo,hi=ci(j.difference)
+              rec={'state':state,'history':hist,'dates':len(j),'seat_support':float(2*j.n_each.sum()/j.n.sum()),
+              'high_rate':j.high_rate.mean(),'low_rate':j.low_rate.mean(),'difference':j.difference.mean(),'lower95':lo,'upper95':hi,
+              'high_upper10':j.high_upper10.mean(),'low_upper10':j.low_upper10.mean(),
+              'high_lower10':j.high_lower10.mean(),'low_lower10':j.low_lower10.mean(),
+              'high_return_coverage':float(j.high_known_return.sum()/j.n_each.sum()),'low_return_coverage':float(j.low_known_return.sum()/j.n_each.sum())}
+              for col in controls:
+                  rec['mean_smd_'+col]=j['smd_'+col].mean();rec['mean_abs_smd_'+col]=j['smd_'+col].abs().mean()
+              result.append(rec)
+          res=pd.DataFrame(result);report('CONDITIONAL_PRICE_PATH',res)
+          pr=[]
+          for (state,hist),j in pp.groupby(['state','history']):
+              j=j.set_index('date')
+              for col in path:
+                  lo,hi=ci(j[col+'_difference'])
+                  pr.append({'state':state,'history':hist,'feature':col,'dates':len(j),'cases':int(j.cases.sum()),
+                  'within_profile_dates_case_coverage':float(j.cases.sum()/j.all_cases.sum()),
+                  'hit_mean':j[col+'_hit'].mean(),'nonhit_mean':j[col+'_nonhit'].mean(),
+                  'difference':j[col+'_difference'].mean(),'lower95':lo,'upper95':hi})
+          report('TRAJECTORY_PROFILE',pd.DataFrame(pr),28)
+          pri=res[res.state.eq(7)&res.history.eq('FRESH')]
+          assert len(pri)==1
+          support=bool(pri.dates.iloc[0]>=250 and pri.seat_support.iloc[0]>=.70)
+          report('PRIMARY',pri.assign(support_pass=support,positive_interval=bool(support and pri.lower95.iloc[0]>0)))
+          emit('STATUS',{'status':'BURST_M02_TRAJECTORY_COMPLETE','primary_support_pass':support,
+          'fresh_price_path_positive_interval':bool(support and pri.lower95.iloc[0]>0),'causal_mechanism_identified':False,
+          'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED','account_backtests':0,'cutoff':str(cut.date()),
+          'note':'Fresh means 20 prior active known non-board sessions. Retrospective profiles and score-strata comparisons are not causal, no independent validation.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m02
+          path: out/
+          retention-days: 30
