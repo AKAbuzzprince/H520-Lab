@@ -45,11 +45,11 @@ jobs:
           si0=-1
           holding_atr[si0]=np.array([.02,.02,.04,.04])
           p0={'peak_close':100.}
-          assert trail(p0,0,np.array([100.,110.,105.,102.]),None,si0) is None
+          assert trail(p0,0,np.array([100.,110.,102.,101.]),None,si0) is None
           p0['peak_close']=110.
-          assert trail(p0,1,np.array([100.,110.,105.,102.]),None,si0) is None
+          assert trail(p0,1,np.array([100.,110.,102.,101.]),None,si0) is None
           s0=p0['atr_stop']
-          assert trail(p0,2,np.array([100.,110.,105.,102.]),None,si0)=='atr_trail'
+          assert trail(p0,2,np.array([100.,110.,102.,101.]),None,si0)=='atr_trail'
           assert p0['atr_stop']==s0
           del holding_atr[si0]
           arms={'BASE5':(5,False),'TIME20_STOP8':(20,False),'ATR3_H5':(5,True),'ATR3_H20':(20,True)}
