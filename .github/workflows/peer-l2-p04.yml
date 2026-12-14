@@ -1,0 +1,114 @@
+name: PEER-L2-P04 frozen chronological exploratory prediction
+on:
+  workflow_run:
+    workflows: ['PEER-L2-P03 cross-year batch and frozen lead-lag statistics']
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: 'P03 completed run ID'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_sha == 'ec4d2f386ca9ec870b44e761ffbb3218911cf143'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: peer-l2-p03-*
+          run-id: ${{ env.SOURCE_RUN }}
+          github-token: ${{ github.token }}
+          path: batch
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify source and evaluate fixed chronological contrasts
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6
+          mkdir -p out
+          python -u - <<'PY'
+          import json,os,subprocess
+          from pathlib import Path
+          import numpy as np
+          months=['202303','202306','202403','202406','202503','202506','202603','202606']
+          cols=['intercept','own_vwap_return_bp','own_flow','peer_vwap_return_bp','random_vwap_return_bp','random_flow','peer_flow']
+          models={'BASE':[0,1,2,3,4],'RANDOM':[0,1,2,3,4,5],'PEER':[0,1,2,3,4,6],'BOTH':[0,1,2,3,4,5,6]}
+          manifest={'source_run':int(os.environ['SOURCE_RUN']),'source_commit':'ec4d2f386ca9ec870b44e761ffbb3218911cf143','cutoff':'2026-09-24','months':months,'models':models,'columns':cols,'protocol':'Frozen P03 aggregate moments only. Train 2023-24, test 2025-26; fixed expanding chronological fit for each test date, at least four earlier accepted training dates from at least two calendar years, no future dates. Common support for all models; equal date weight in training and evaluation. OLS using normalized XTX,XTy, full rank required, no tuning. Primary exploratory contrasts MSE(BASE)-MSE(PEER), MSE(RANDOM)-MSE(PEER), MSE(RANDOM)-MSE(BOTH); positive is lower prediction error. Report each date and equal-date mean; no significance, no causal or trading claim. Require 8/8 artifact integrity and all 4 original train dates plus all 4 original test dates, each with >=80% planned outcomes, for complete exploratory coverage. Missing data never silently replaced. Formal event/population/economic gate remains false regardless of result. Outcome is log VWAP of fifth future minute divided by first future minute; not fill-to-fill return.'}
+          Path('out/manifest.json').write_text(json.dumps(manifest,indent=2))
+          support=[];data=[]
+          for month in months:
+              p=Path('batch','peer-l2-p03-'+month)
+              row={'month':month,'accepted':False}
+              if not p.is_dir():
+                  row['reason']='MISSING_ARTIFACT';support.append(row);continue
+              check=subprocess.run(['sha256sum','-c','SHA256SUMS.txt'],cwd=p,capture_output=True,text=True)
+              if check.returncode!=0:
+                  row['reason']='HASH_FAILURE';support.append(row);continue
+              s=json.loads((p/'STATUS.json').read_text());plan=json.loads((p/'plan.json').read_text());mom=json.loads((p/'moments.json').read_text())
+              assert s['month']==month and plan['month']==month and s['cutoff']=='2026-09-24' and plan['cutoff']=='2026-09-24'
+              assert plan['stage']=='PEER_L2_P03_BATCH' and s['no_model_fit'] and s['no_raw_upload'] and not s['alpha_validated']
+              row.update({'date':plan['plan'][0]['date'],'status':s['status'],'vwap_gate':s['vwap_clock_gate_pass'],'core_pass':s['network'].get('core_pass_stock_days',0),'common_bins':s['network'].get('common_vwap_flow_bins',0)})
+              assert row['date']<='20260924'
+              if not s['vwap_clock_gate_pass'] or s['status']!='BATCH_DATE_COMPLETE' or len(mom)!=1:
+                  row['reason']='DATA_GATE_FAILED';support.append(row);continue
+              m=mom[0];assert m['date']==row['date'] and m['columns']==cols and m['no_model_fit'] and m['exploratory_only']
+              n=int(m['n']);planned=int(m['planned_decisions']);known=int(m['known_predictors'])
+              assert 0<=n<=known<=planned and m['missing_future_endpoint']==known-n
+              row.update({'planned_decisions':planned,'known_predictors':known,'known_outcomes':n})
+              if planned<=0 or n<0.8*planned:
+                  row['reason']='OUTCOME_SUPPORT_FAILED';support.append(row);continue
+              X=np.array(m['xtx'],float);b=np.array(m['xty'],float);c=float(m['yty'])
+              assert X.shape==(7,7) and b.shape==(7,) and np.isfinite(X).all() and np.isfinite(b).all() and np.isfinite(c) and c>=0
+              assert abs(X[0,0]-n)<1e-8 and np.allclose(X,X.T,rtol=1e-12,atol=1e-8)
+              joint=np.block([[X,b[:,None]],[b[None,:],np.array([[c]])]])
+              assert np.linalg.eigvalsh(joint).min()>=-1e-8*max(1,np.linalg.norm(joint,2))
+              row['accepted']=True;support.append(row)
+              data.append({'date':m['date'],'month':month,'X':X/n,'b':b/n,'c':c/n,'n':n})
+          data.sort(key=lambda x:x['date'])
+          assert len({d['date'] for d in data})==len(data)
+          reports=[]
+          for t in [d for d in data if d['date']>='20250101']:
+              train=[d for d in data if d['date']<t['date']]
+              if len(train)<4 or len({d['date'][:4] for d in train})<2:continue
+              # Require all original pre-test months, not substitute later dates for missing train months.
+              if not set(months[:4]).issubset({d['month'] for d in train}):continue
+              A=np.mean([d['X'] for d in train],axis=0);B=np.mean([d['b'] for d in train],axis=0)
+              scores={}
+              for model,ix in models.items():
+                  a=A[np.ix_(ix,ix)];b=B[ix];scale=np.sqrt(np.diag(a))
+                  if np.any(scale<=0):break
+                  z=a/np.outer(scale,scale)
+                  if np.linalg.matrix_rank(z,tol=1e-10)!=len(ix):break
+                  beta=np.linalg.solve(z,b/scale)/scale
+                  mse=float(t['c']-2*beta@t['b'][ix]+beta@t['X'][np.ix_(ix,ix)]@beta)
+                  if mse< -1e-7:raise ValueError('NEGATIVE_MSE')
+                  scores[model]={'mse_bp2':max(0.,mse),'coefficients':beta.tolist(),'condition':float(np.linalg.cond(z))}
+              if len(scores)!=4:continue
+              losses={k:v['mse_bp2'] for k,v in scores.items()}
+              r={'date':t['date'],'month':t['month'],'train_dates':[d['date'] for d in train],'n':t['n'],'models':scores,'base_minus_peer':losses['BASE']-losses['PEER'],'random_minus_peer':losses['RANDOM']-losses['PEER'],'random_minus_both':losses['RANDOM']-losses['BOTH']}
+              reports.append(r)
+          keys=['base_minus_peer','random_minus_peer','random_minus_both']
+          complete=len(data)==8 and len(reports)==4
+          result={'status':'EXPLORATORY_COMPARISON_COMPLETE' if complete else 'EXPLORATORY_SUPPORT_INSUFFICIENT','source_run':manifest['source_run'],'planned_dates':8,'accepted_dates':len(data),'evaluated_dates':len(reports),'evaluated_observations':sum(r['n'] for r in reports),'equal_date_mse_contrasts_bp2':{k:float(np.mean([r[k] for r in reports])) if reports else None for k in keys},'formal_network_gate_pass':False,'alpha_validated':False,'causal_mechanism_identified':False,'account_backtests':0,'no_new_l2_read':True}
+          for name,obj in [('support.json',support),('daily.json',reports),('STATUS.json',result)]:
+              Path('out',name).write_text(json.dumps(obj,indent=2,allow_nan=False))
+          print('PEER_L2_P04_STATUS',json.dumps(result,allow_nan=False))
+          PY
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: peer-l2-p04
+          path: out/
+          retention-days: 30
