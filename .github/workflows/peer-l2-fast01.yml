@@ -1,0 +1,463 @@
+name: PEER-L2-FAST01 coalesced range reader benchmark
+on:
+  push:
+    paths: ['.github/workflows/peer-l2-fast01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PILOT_MONTH: '202403'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-l2-p03-202403
+          run-id: 49241850361
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact original high-request sample and install reader
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd prior && sha256sum -c SHA256SUMS.txt) > out/prior_verification.txt
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6 pandas==2.2.3
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          p=json.loads(Path('prior/plan.json').read_text())
+          r=json.loads(Path('prior/STATUS.json').read_text())
+          assert p['month']=='202403' and p['cutoff']=='2026-09-24'
+          assert r['status']=='BATCH_DATE_COMPLETE' and r['vwap_clock_gate_pass']
+          assert r['requests']==4836 and r['bytes_read']==245146839
+          assert len(p['plan'])==1 and p['plan'][0]['date']=='20240313' and len(p['plan'][0]['read_symbols'])==41
+          assert r['no_raw_upload'] and r['no_model_fit'] and not r['alpha_validated']
+          p['engineering_benchmark']={'stage':'FAST01','source_run':49241850361,'method':'Single row-group bounded cache, merge only adjacent or overlapping selected Parquet column chunks, exact range response checks unchanged, no redirect credential reuse, no parallel requests. Same 41 members, exact QA and moments replay; require at least 25% fewer HTTP attempts and no more than 5% extra downloaded bytes to promote. 512 MiB hard cap and 7000 attempts, no raw exports.'}
+          Path('out/plan.json').write_text(json.dumps(p,ensure_ascii=False,indent=2))
+          PY
+      - name: Bounded coalesced row-group reads and exact QA replay
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os,io,json,time,re
+          from urllib.parse import quote,urlparse,urljoin
+          import requests,pyarrow.parquet as pq,pyarrow.compute as pc
+          from datetime import datetime
+          REPO='venvoo/china-a-share-l2-level2-limit-order-book-tick-data'
+          REV='b7038bf903882e086f214ee3210af9a685d16e77'
+          DAY=None  # assigned only from the fixed historical eligibility calendar
+          token=os.environ.get('HF_TOKEN','')
+          def emit(tag,d):print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+          if not token:
+              emit('L2_AUTH_COMPLETE',{'status':'MISSING_SECRET','market_rows_read':0})
+              raise SystemExit(1)
+          # No secret, raw payload, redirect URLs, request exception strings or market values in logs.
+          # Explicit allowlist for sending token: original Hugging Face domain only, no token to redirect hosts.
+          # Stream and reject ignored/mismatched ranges before reading a body.
+          begun=time.monotonic()
+          budget={'bytes':0,'requests':0,'cache_hits':0,'cache_hit_bytes':0,'prefetch_ranges':0,'prefetch_bytes':0}
+          def merge_ranges(ranges,cap):
+              out=[]
+              for lo,hi in sorted(ranges):
+                  assert 0<=lo<hi
+                  if out and lo<=out[-1][1] and max(out[-1][1],hi)-out[-1][0]<=cap:
+                      a,b=out[-1];out[-1]=(a,max(b,hi))
+                  else:out.append((lo,hi))
+              return out
+          assert merge_ranges([(20,30),(0,10),(10,20),(40,50)],32)==[(0,30),(40,50)]
+          assert merge_ranges([(0,20),(20,40)],32)==[(0,20),(20,40)]
+          MAX_BYTES=512*1024**2;MAX_REQ=7000
+          class Gate(Exception):pass
+          class Remote(io.RawIOBase):
+              def __init__(self,path,size):
+                  self.url='https://huggingface.co/datasets/'+REPO+'/resolve/'+REV+'/'+DAY+'/'+quote(path)
+                  self.size=size;self.pos=0;self.s=requests.Session();self.s.trust_env=False;self.cache=[]
+              def readable(self):return True
+              def seekable(self):return True
+              def tell(self):return self.pos
+              def seek(self,off,whence=0):
+                  p=off if whence==0 else self.pos+off if whence==1 else self.size+off
+                  if p<0:raise Gate('NEGATIVE_SEEK')
+                  self.pos=p;return p
+              def read(self,n=-1):
+                  if n<0:raise Gate('UNBOUNDED_READ_DENIED')
+                  n=min(n,max(0,self.size-self.pos))
+                  if not n:return b''
+                  start=self.pos;end=start+n
+                  for lo,hi,data in self.cache:
+                      if lo<=start and end<=hi:
+                          budget['cache_hits']+=1;budget['cache_hit_bytes']+=n
+                          self.pos=end;return data[start-lo:end-lo]
+                  data=self.network_read(start,n);self.pos=end;return data
+              def prefetch_group(self,p,k,cols):
+                  # Cache only selected column chunks; join adjacent/overlapping chunks, never bridge gaps.
+                  # Bound memory to a single row group and keep exact range validation.
+                  self.cache=[]
+                  rg=p.metadata.row_group(k);ranges=[]
+                  for c in cols:
+                      ch=rg.column(c)
+                      offsets=[x for x in (ch.dictionary_page_offset,ch.data_page_offset) if x is not None and x>=4]
+                      n=int(ch.total_compressed_size)
+                      if not offsets or n<=0:continue
+                      lo=int(min(offsets));hi=lo+n
+                      if hi>self.size:raise Gate('CHUNK_OUT_OF_FILE')
+                      if n>32*1024**2:continue
+                      ranges.append((lo,hi))
+                  for lo,hi in merge_ranges(ranges,32*1024**2):
+                      data=self.network_read(lo,hi-lo)
+                      self.cache.append((lo,hi,data))
+                      budget['prefetch_ranges']+=1;budget['prefetch_bytes']+=len(data)
+              def network_read(self,start,n):
+                  if n<=0 or start<0 or start+n>self.size:raise Gate('INVALID_RANGE')
+                  if n>32*1024**2 or budget['bytes']+n>MAX_BYTES:raise Gate('BYTE_BUDGET')
+                  end=start+n-1;url=self.url
+                  for attempt in range(8):
+                      if budget['requests']>=MAX_REQ:raise Gate('REQUEST_BUDGET')
+                      budget['requests']+=1
+                      u=urlparse(url)
+                      if u.scheme!='https' or u.username or u.password:raise Gate('UNSAFE_REDIRECT')
+                      hdr={'Range':f'bytes={start}-{end}','Accept-Encoding':'identity'}
+                      if u.netloc=='huggingface.co':hdr['Authorization']='Bearer '+token
+                      with self.s.get(url,headers=hdr,allow_redirects=False,stream=True,timeout=(10,30)) as r:
+                          if r.status_code in (301,302,303,307,308):
+                              url=urljoin(url,r.headers.get('Location',''))
+                              continue
+                          if r.status_code!=206:raise Gate('HTTP_'+str(r.status_code))
+                          if r.headers.get('Content-Range')!=f'bytes {start}-{end}/{self.size}':raise Gate('CONTENT_RANGE_MISMATCH')
+                          if r.headers.get('Content-Encoding','identity')!='identity':raise Gate('ENCODING_MISMATCH')
+                          b=r.raw.read(n+1)
+                          budget['bytes']+=len(b)
+                          if len(b)!=n:raise Gate('SHORT_OR_LONG_READ')
+                          return b
+                  raise Gate('REDIRECT_LIMIT')
+              def close(self):
+                  self.s.close();super().close()
+          def norm(v):
+              if isinstance(v,bytes):v=v.decode('ascii')
+              return str(v)
+          import numpy as np,pyarrow as pa
+          from collections import Counter
+          def arr(t,k):return np.asarray(t[k].to_pylist(),dtype=float)
+          def codes(t,k):
+              # Only known simple code values, no arbitrary payload or identifiers in logs.
+              return np.array([str(v) if v is not None and re.fullmatch(r'[A-Za-z0-9]{1,3}',str(v)) else 'OTHER_OR_NULL' for v in t[k].to_pylist()])
+          def tm(t):
+              a=arr(t,'time')
+              h=np.floor(a/10000000);m=np.floor(a/100000)%100;sec=np.floor(a/1000)%100
+              ok=np.isfinite(a)&(a>=0)&(h<=23)&(m<60)&(sec<60)
+              ms=h*3600000+m*60000+sec*1000+a%1000
+              return ms,ok
+          def session(ms):
+              return ((ms>=34200000)&(ms<41400000))|((ms>=46800000)&(ms<53820000))
+          def pos(x):return np.isfinite(x)&(x>0)&(x<1e12)
+          def ratio(a,b):return float(a/b) if np.isfinite(a) and np.isfinite(b) and b>0 else None
+          def fetch_sizes(day):
+              assert re.fullmatch(r'\d{8}',day) and day<='20260924'
+              u='https://huggingface.co/api/datasets/'+REPO+'/tree/'+REV+'/'+day
+              # metadata only, bounded response; no token sent to third party.
+              with requests.get(u,headers={'Authorization':'Bearer '+token},allow_redirects=False,stream=True,timeout=(10,30)) as res:
+                  if res.status_code!=200:raise Gate('TREE_HTTP_'+str(res.status_code))
+                  b=res.raw.read(262145)
+                  if len(b)>262144:raise Gate('TREE_OVERSIZE')
+              a=json.loads(b)
+              return {x['path'].split('/')[-1]:int(x['size']) for x in a if x.get('type')=='file' and x['path'].startswith(day+'/')}
+          from pathlib import Path
+          import math
+          O=Path('out')
+          manifest=json.loads((O/'plan.json').read_text())
+          plan=manifest['plan']
+          def safe_num(v):
+              return float(v) if v is not None and np.isfinite(v) else None
+          def exact_ids(t,k):
+              if not pa.types.is_integer(t[k].type):raise Gate('NONINTEGER_ID')
+              return t[k].to_pylist()
+          def qa(sym,q,t):
+              qm,qok=tm(q);ts,tok=tm(t)
+              bid=arr(q,'bid_px1');ask=arr(q,'ask_px1');price=arr(t,'price');vol=arr(t,'volume')
+              tc=codes(t,'trade_code');bs=codes(t,'bs_flag')
+              potential=tok&pos(price)&pos(vol)&(tc!='C')
+              legal=(tc=='0') if sym.endswith('SZ') else np.isin(tc,['OTHER_OR_NULL','0'])
+              illegal=int((potential&~legal).sum())
+              all_exec=potential&legal;good=all_exec&session(ts);signed=good&np.isin(bs,['B','S'])
+              buy=exact_ids(t,'bid_order_id');sell=exact_ids(t,'ask_order_id');ids=exact_ids(t,'trade_id')
+              proxy=np.array(['B' if x is not None and y is not None and x>y>0 else 'S' if x is not None and y is not None and y>x>0 else '?' for x,y in zip(buy,sell)])
+              coverage=ratio(signed.sum(),good.sum());agreement=ratio((signed&(proxy==bs)).sum(),signed.sum())
+              cv=arr(q,'cum_volume');ca=arr(q,'cum_amount')
+              final=np.flatnonzero(qok&(qm>=54000000)&(qm<54120000)&pos(cv)&pos(ca))
+              vr=ar=None
+              if len(final):
+                  k=final[np.argmax(qm[final])]
+                  vr=ratio(vol[all_exec].sum(),cv[k]);ar=ratio((price[all_exec]*vol[all_exec]/10000).sum(),ca[k])
+              qgood=qok&session(qm)&pos(bid)&pos(ask)&(ask>bid)
+              uniq,ct=np.unique(qm[qok],return_counts=True);qgood &= np.isin(qm,uniq[ct==1])
+              qt=np.sort(qm[qgood]);valid_bins=0;signed_bins=0;quote_only_bins=0
+              for lo,hi in [(34200000,41400000),(46800000,53820000)]:
+                  for b in range(lo+60000,hi,60000):
+                      e=b+60000
+                      if not len(qt):continue
+                      i,j=np.searchsorted(qt,[b,e],side='left')-1
+                      if i<0 or j<0 or qt[i]<lo or qt[j]<lo or b-qt[i]>5000 or e-qt[j]>5000:continue
+                      quote_only_bins+=1
+                      tmask=good&(ts>=b)&(ts<e)
+                      if tmask.any():valid_bins+=1
+                      if (signed&(ts>=b)&(ts<e)).any():signed_bins+=1
+              # Fixed original minute grid; classify each boundary using strictly preceding quotes.
+              # Mutually exclusive bin reason is based on the first failed boundary, then the end.
+              clock=[]; reasons=Counter()
+              q_all=np.sort(qm[qok&session(qm)])
+              q_spread=np.sort(qm[qok&session(qm)&pos(bid)&pos(ask)&(ask>bid)])
+              def fresh(times,b,lo):
+                  j=np.searchsorted(times,b,side='left')-1
+                  return j>=0 and times[j]>=lo and b-times[j]<=5000
+              def reason(b,lo):
+                  if not fresh(q_all,b,lo):return 'NO_FRESH_SNAPSHOT'
+                  if not fresh(q_spread,b,lo):return 'NO_FRESH_VALID_SPREAD'
+                  if not fresh(qt,b,lo):return 'NO_FRESH_UNIQUE_VALID_QUOTE'
+                  return 'OK'
+              for lo,hi in [(34200000,41400000),(46800000,53820000)]:
+                  for b in range(lo+60000,hi,60000):
+                      e=b+60000
+                      r0=reason(b,lo);r1=reason(e,lo)
+                      why=r0 if r0!='OK' else r1
+                      ex=bool((good&(ts>=b)&(ts<e)).any())
+                      sg=bool((signed&(ts>=b)&(ts<e)).any())
+                      reasons[why]+=1
+                      clock.append((why=='OK',ex,sg))
+              grid=np.asarray(clock,bool)
+              assert len(grid)==235
+              assert int(grid[:,0].sum())==quote_only_bins
+              assert int((grid[:,0]&grid[:,1]).sum())==valid_bins
+              assert int((grid[:,0]&grid[:,2]).sum())==signed_bins
+              assert sum(reasons.values())==len(grid)
+              # Trade-only clock: no stale price carry or invented ordering of equal timestamps.
+              def minute_close(lo,hi):
+                  ix=np.flatnonzero(good&(ts>=lo)&(ts<hi))
+                  if not len(ix):return None,False
+                  last=ix[ts[ix]==ts[ix].max()]
+                  prices=np.unique(price[last])
+                  if len(prices)!=1:return None,True
+                  return float(prices[0]),False
+              tc_clock=[];vw_clock=[];tie_count=0;feature_clock=[]
+              for lo,hi in [(34200000,41400000),(46800000,53820000)]:
+                  for start in range(lo+60000,hi,60000):
+                      end=start+60000
+                      before,tie0=minute_close(start-60000,start)
+                      after,tie1=minute_close(start,end)
+                      g=good&(ts>=start)&(ts<end)
+                      flow=bool(g.any() and np.all(signed[g]))
+                      price_pair=before is not None and after is not None
+                      tie_count+=int(tie0 or tie1)
+                      tc_clock.append((flow,price_pair,flow and price_pair))
+                      # Volume-weighted price of all legal executions in each completed minute.
+                      def vwap(mask):
+                          if not mask.any():return None
+                          vv=float(vol[mask].sum())
+                          pp=float(np.dot(price[mask],vol[mask])/vv) if vv>0 else None
+                          return pp if pp is not None and np.isfinite(pp) and pp>0 else None
+                      prev=vwap(good&(ts>=start-60000)&(ts<start));curr=vwap(g)
+                      vp=prev is not None and curr is not None
+                      vw_clock.append((flow,vp,flow and vp))
+                      im=None
+                      if flow:
+                          gross=float(np.dot(price[g],vol[g]))
+                          buy_mask=g&(bs=='B');sell_mask=g&(bs=='S')
+                          im=float((np.dot(price[buy_mask],vol[buy_mask])-np.dot(price[sell_mask],vol[sell_mask]))/gross)
+                          if not np.isfinite(im) or abs(im)>1+1e-12:raise Gate('INVALID_FLOW_RATIO')
+                      feature_clock.append([start,float(curr) if curr is not None else np.nan,
+                          math.log(curr/prev)*10000 if vp else np.nan,im if im is not None else np.nan])
+              tc_grid=np.asarray(tc_clock,bool)
+              vw_grid=np.asarray(vw_clock,bool)
+              assert tc_grid.shape==vw_grid.shape==(235,3)
+              assert np.all(~tc_grid[:,2]|vw_grid[:,2])
+              # Keep masks only in runner memory, publish no minute path or market data.
+              masks[sym]=grid
+              trade_masks[sym]=tc_grid
+              vwap_masks[sym]=vw_grid
+              feature_masks[sym]=np.asarray(feature_clock,dtype=float)
+              extra={'grid_bins':len(grid),'quote_failure_partition':dict(reasons),
+              'trade_observed_bins':int(grid[:,1].sum()),'signed_trade_observed_bins':int(grid[:,2].sum()),
+              'trade_observed_but_quote_failed_bins':int((~grid[:,0]&grid[:,1]).sum()),
+              'quote_observed_but_no_valid_execution_bins':int((grid[:,0]&~grid[:,1]).sum()),
+              'neither_quote_nor_valid_execution_bins':int((~grid[:,0]&~grid[:,1]).sum()),
+              'source_quote_time_backward_steps':int((np.diff(qm[qok])<0).sum()),
+              'source_trade_time_backward_steps':int((np.diff(ts[tok])<0).sum()),
+              'quote_duplicate_timestamp_rows':int((~np.isin(qm[qok],uniq[ct==1])).sum()),
+              'continuous_one_sided_or_invalid_spread_rows':int((qok&session(qm)&~(pos(bid)&pos(ask)&(ask>bid))).sum())}
+              fail=[]
+              if not qok.all() or not tok.all():fail.append('INVALID_TIMESTAMP')
+              if illegal:fail.append('UNVALIDATED_TRADE_CODE')
+              if any(x is None for x in ids) or len(set(ids))!=len(ids):fail.append('TRADE_ID_MISSING_OR_DUPLICATED')
+              if vr is None or ar is None or abs(vr-1)>.005 or abs(ar-1)>.005:fail.append('VOLUME_AMOUNT_RECON_FAIL')
+              if coverage is None or coverage<.99:fail.append('DIRECTION_COVERAGE')
+              if agreement is None or agreement<.99:fail.append('ORDER_ID_DISAGREEMENT')
+              core_ok=not fail
+              if not core_ok:
+                  trade_masks[sym][:]=False;vwap_masks[sym][:]=False;feature_masks[sym][:,1:]=np.nan
+              if signed_bins<180:fail.append('INSUFFICIENT_MINUTE_BINS')
+              return {**extra,'execution_core_pass':core_ok,'all_signed_flow_bins':int(tc_grid[:,0].sum()),'adjacent_observed_price_bins':int(tc_grid[:,1].sum()),'trade_clock_usable_bins':int(tc_grid[:,2].sum()),'ambiguous_last_timestamp_bins':tie_count,'vwap_price_pair_bins':int(vw_grid[:,1].sum()),'vwap_usable_bins':int(vw_grid[:,2].sum()),'status':'QA_PILOT_OK' if not fail else 'QA_PILOT_FAIL','failures':fail,'quote_rows':q.num_rows,'trade_rows':t.num_rows,
+              'continuous_execution_rows':int(good.sum()),'direction_coverage':safe_num(coverage),'order_id_agreement':safe_num(agreement),
+              'volume_ratio':safe_num(vr),'amount_ratio':safe_num(ar),'valid_quote_boundary_bins':quote_only_bins,
+              'valid_execution_bins':valid_bins,'valid_signed_bins':signed_bins}
+          specs={'行情.parquet':['wind_code','date','time','price','bid_px1','ask_px1','cum_volume','cum_amount'],
+          '逐笔成交.parquet':['wind_code','date','time','trade_id','trade_code','bs_flag','price','volume','ask_order_id','bid_order_id']}
+          metadata=[];rows=[];failures=[];joint_clocks=[];moments=[]
+          stop=False
+          for entry in plan:
+              DAY=entry['date']
+              assert re.fullmatch(r'\d{8}',DAY) and DAY<='20260924'
+              universe=[entry['target']]+entry['full_peer']+entry['full_random']
+              chosen=entry['read_symbols'];tables={};masks={};trade_masks={};vwap_masks={};feature_masks={}
+              if stop:break
+              try:sizes=fetch_sizes(DAY)
+              except Gate as e:
+                  failures.append({'date':DAY,'status':str(e)});continue
+              except Exception as e:
+                  failures.append({'date':DAY,'status':'TREE_ERROR','error_type':type(e).__name__});continue
+              for name,columns in specs.items():
+                  if stop:break
+                  try:
+                      if name not in sizes:raise Gate('FILE_MISSING')
+                      with Remote(name,sizes[name]) as f:
+                          f.seek(-8,2)
+                          if f.read(8)[-4:]!=b'PAR1':raise Gate('INVALID_MAGIC')
+                          p=pq.ParquetFile(f,pre_buffer=False)
+                          if not set(columns)<=set(p.schema_arrow.names):raise Gate('MISSING_COLUMNS')
+                          ci=p.schema.names.index('wind_code')
+                          ix={s:[] for s in universe}
+                          for k in range(p.metadata.num_row_groups):
+                              st=p.metadata.row_group(k).column(ci).statistics
+                              if st is None or not st.has_min_max:raise Gate('UNINDEXED_ROW_GROUP')
+                              lo,hi=norm(st.min),norm(st.max)
+                              for s in universe:
+                                  prefix=s[:6];upper=f'{int(prefix)+1:06d}'
+                                  if hi>=prefix and lo<upper:ix[s].append(k)
+                          groups=sorted({k for v in ix.values() for k in v})
+                          cols=[p.schema.names.index(x) for x in columns]
+                          est=sum(p.metadata.row_group(k).column(c).total_compressed_size for k in groups for c in cols)
+                          md={'date':DAY,'file':name,'planned_symbols':len(universe),'candidate_symbols':sum(bool(v) for v in ix.values()),
+                          'target_candidate':bool(ix[entry['target']]),'peer_candidates':sum(bool(ix[s]) for s in entry['full_peer']),
+                          'random_candidates':sum(bool(ix[s]) for s in entry['full_random']),'candidate_row_groups':len(groups),
+                          'projected_compressed_column_bytes_lower_bound':int(est),'metadata_only_not_confirmed_rows':True}
+                          metadata.append(md);emit('PEER_L2_METADATA',md)
+                          if not chosen:continue
+                          grouped={s:[] for s in chosen}
+                          for k in sorted({k for s in chosen for k in ix[s]}):
+                              f.prefetch_group(p,k,cols)
+                              tab=p.read_row_group(k,columns=columns,use_threads=False)
+                              f.cache=[]
+                              for s in chosen:
+                                  if k not in ix[s]:continue
+                                  v=tab.filter(pc.starts_with(tab['wind_code'],s[:6]))
+                                  if v.num_rows:
+                                      if not pc.all(pc.equal(pc.utf8_upper(v['wind_code']),s)).as_py():raise Gate('SYMBOL_SUFFIX_MISMATCH')
+                                      if not pc.all(pc.equal(v['date'],int(DAY))).as_py():raise Gate('DATE_MISMATCH')
+                                      grouped[s].append(v)
+                          for s in chosen:
+                              if grouped[s]:tables[(s,name)]=pa.concat_tables(grouped[s])
+                  except Gate as e:
+                      failures.append({'date':DAY,'file':name,'status':str(e)})
+                      if str(e) in ('BYTE_BUDGET','REQUEST_BUDGET','HTTP_429','HTTP_401','HTTP_403'):stop=True
+                  except Exception as e:failures.append({'date':DAY,'file':name,'status':'READER_ERROR','error_type':type(e).__name__})
+              for s in chosen:
+                  try:
+                      if not all((s,n) in tables for n in specs):raise Gate('MISSING_STREAM_OR_BUDGET')
+                      d=qa(s,tables[(s,'行情.parquet')],tables[(s,'逐笔成交.parquet')])
+                  except Gate as e:d={'status':'QA_PILOT_FAIL','failures':[str(e)]}
+                  except Exception as e:d={'status':'QA_PILOT_FAIL','failures':['QA_ERROR'],'error_type':type(e).__name__}
+                  d.update({'date':DAY,'symbol':s,'role':'target' if s==entry['target'] else 'peer' if s in entry['full_peer'] else 'random'})
+                  rows.append(d);emit('PEER_L2_P03_STOCK_QA',d)
+              zero=np.zeros((235,3),bool)
+              z=np.stack([trade_masks.get(s,zero) for s in chosen],axis=0)
+              qz=np.stack([masks.get(s,zero) for s in chosen],axis=0)
+              vz=np.stack([vwap_masks.get(s,zero) for s in chosen],axis=0)
+              # Only the frozen ordered membership: target, twenty correlated, twenty random.
+              assert chosen==[entry['target']]+entry['full_peer']+entry['full_random']
+              def network(z,col):
+                  return z[0,:,col]&(z[1:21,:,col].sum(axis=0)>=15)&(z[21:41,:,col].sum(axis=0)>=15)
+              core={x['symbol']:x.get('execution_core_pass',False) for x in rows if x['date']==DAY}
+              j={'date':DAY,'planned_stock_days':41,'read_stock_days':len(masks),'grid_bins':235,
+                 'core_pass_stock_days':sum(core.values()),'target_core_pass':bool(core.get(entry['target'],False)),
+                 'peer_core_pass':sum(core.get(s,False) for s in entry['full_peer']),
+                 'random_core_pass':sum(core.get(s,False) for s in entry['full_random']),
+                 'common_signed_flow_bins':int(network(z,0).sum()),'common_adjacent_price_bins':int(network(z,1).sum()),
+                 'common_trade_clock_bins':int(network(z,2).sum()),'common_original_quote_bins':int(network(qz,0).sum()),
+                 'common_vwap_price_bins':int(network(vz,1).sum()),'common_vwap_flow_bins':int(network(vz,2).sum())}
+              core_ok=bool(j['read_stock_days']==41 and j['core_pass_stock_days']>=37 and j['target_core_pass'] and j['peer_core_pass']>=15 and j['random_core_pass']>=15)
+              j['original_trade_clock_gate_pass']=bool(core_ok and j['common_trade_clock_bins']>=212)
+              j['vwap_clock_gate_pass']=bool(core_ok and j['common_vwap_flow_bins']>=212)
+              joint_clocks.append(j);emit('PEER_L2_P03_NETWORK',j)
+              # Freeze prospective research sufficient statistics in the same authorized read.
+              # Actual intraday price paths never leave this process.
+              if j['vwap_clock_gate_pass']:
+                  clock=feature_masks[entry['target']][:,0]
+                  blank=np.full((235,4),np.nan);blank[:,0]=clock
+                  feat=np.stack([feature_masks.get(s,blank) for s in chosen])
+                  assert np.all(feat[:,:,0]==clock)
+                  xtx=np.zeros((7,7));xty=np.zeros(7);yty=0.;planned=known_predictor=known_outcome=0
+                  for t in range(235-5):
+                      if int(clock[t])%300000 or clock[t+5]-clock[t]!=300000:continue
+                      planned+=1
+                      if not network(vz,2)[t]:continue
+                      known_predictor+=1
+                      p=feat[1:21,t,:][vz[1:21,t,2]]
+                      r=feat[21:41,t,:][vz[21:41,t,2]]
+                      assert len(p)>=15 and len(r)>=15
+                      x=np.array([1.,feat[0,t,2],feat[0,t,3],p[:,2].mean(),r[:,2].mean(),r[:,3].mean(),p[:,3].mean()])
+                      assert np.isfinite(x).all()
+                      v1,v5=feat[0,t+1,1],feat[0,t+5,1]
+                      if not np.isfinite(v1) or not np.isfinite(v5) or min(v1,v5)<=0:continue
+                      y=math.log(v5/v1)*10000
+                      assert np.isfinite(y)
+                      known_outcome+=1;xtx+=np.outer(x,x);xty+=x*y;yty+=y*y
+                  m={'date':DAY,'planned_decisions':planned,'known_predictors':known_predictor,'n':known_outcome,
+                     'missing_future_endpoint':known_predictor-known_outcome,'columns':['intercept','own_vwap_return_bp','own_flow','peer_vwap_return_bp','random_vwap_return_bp','random_flow','peer_flow'],
+                     'xtx':xtx.tolist(),'xty':xty.tolist(),'yty':yty,'no_model_fit':True,'exploratory_only':True}
+                  moments.append(m)
+                  emit('PEER_L2_P03_MOMENT_SUPPORT',{'date':DAY,'planned':planned,'known_predictors':known_predictor,'known_outcomes':known_outcome})
+          # Every planned but unattempted stock-day stays in denominator.
+          attempted={(r['date'],r['symbol']) for r in rows}
+          for e in plan:
+              for s in e['read_symbols']:
+                  if (e['date'],s) not in attempted:rows.append({'date':e['date'],'symbol':s,'role':'target' if s==e['target'] else 'peer' if s in e['full_peer'] else 'random','status':'NOT_READ','failures':['READ_STOPPED_OR_METADATA_FAILED']})
+          n=sum(len(e['read_symbols']) for e in plan)
+          assert len(rows)==n
+          assert len(joint_clocks)<=1
+          j=joint_clocks[0] if joint_clocks else {}
+          complete=bool(j.get('read_stock_days')==41)
+          result={'status':'BATCH_DATE_COMPLETE' if complete else 'BATCH_DATE_PARTIAL',
+          'month':os.environ['PILOT_MONTH'],'planned_stock_days':n,'network':j,
+          'vwap_clock_gate_pass':bool(complete and j.get('vwap_clock_gate_pass',False)),
+          'original_trade_clock_gate_pass':bool(complete and j.get('original_trade_clock_gate_pass',False)),
+          'metadata_streams_completed':len(metadata),'bytes_read':budget['bytes'],'requests':budget['requests'],'failures':failures,
+          'formal_network_gate_pass':False,'alpha_validated':False,'no_raw_upload':True,'no_model_fit':True,'aggregate_research_moments_days':len(moments),'cutoff':'2026-09-24'}
+          for name,obj in [('metadata.json',metadata),('qa.json',rows),('joint_clock.json',joint_clocks),('moments.json',moments),('STATUS.json',result)]:
+              (O/name).write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False))
+          emit('PEER_L2_P03_STATUS',result)
+          baseline=json.loads(Path('prior/STATUS.json').read_text())
+          replay={}
+          for name in ['qa.json','joint_clock.json','moments.json','metadata.json']:
+              replay[name]=json.loads((O/name).read_text())==json.loads(Path('prior',name).read_text())
+          exact=all(replay.values()) and complete and result['network']==baseline['network'] and result['vwap_clock_gate_pass']==baseline['vwap_clock_gate_pass'] and not failures
+          report={'status':'OPTIMIZED_READER_REPLAY_COMPLETE' if exact else 'OPTIMIZED_READER_REPLAY_FAILED','date':j.get('date'),'source_run':49241850361,'baseline_requests':baseline['requests'],'actual_requests':budget['requests'],'baseline_bytes':baseline['bytes_read'],'actual_bytes':budget['bytes'],'request_reduction_pct':100*(1-budget['requests']/baseline['requests']),'byte_change_pct':100*(budget['bytes']/baseline['bytes_read']-1),'reader_elapsed_seconds':time.monotonic()-begun,'cache_hits':budget['cache_hits'],'cache_hit_bytes':budget['cache_hit_bytes'],'prefetch_ranges':budget['prefetch_ranges'],'prefetch_bytes':budget['prefetch_bytes'],'exact_replay':exact,'replay_files':replay,'engineering_gate_pass':bool(exact and budget['requests']<=.75*baseline['requests'] and budget['bytes']<=1.05*baseline['bytes_read']),'alpha_validated':False,'no_raw_upload':True}
+          (O/'benchmark.json').write_text(json.dumps(report,indent=2,allow_nan=False))
+          emit('PEER_L2_FAST01_STATUS',report)
+          if not exact:raise SystemExit(1)
+          PY
+      - name: Hash aggregate outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: peer-l2-fast01
+          path: out/
+          retention-days: 30
