@@ -30,11 +30,17 @@ jobs:
           run-id: 49134639260
           github-token: ${{ github.token }}
           path: cap
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m01
+          run-id: 49213644059
+          github-token: ${{ github.token }}
+          path: m01
       - name: Frozen source verification
         run: |
           set -euo pipefail
           mkdir -p out
-          for p in m03 clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          for p in m03 clean cap m01; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
           python -m pip install --disable-pip-version-check pandas numpy pyarrow duckdb 'scikit-learn==1.7.2'
           python -m pip freeze > out/environment.txt
       - name: Persistent history diagnostic
@@ -59,7 +65,7 @@ jobs:
           board=['board21_60','board61_120']
           specs={'BASE':base,'SHOCK':base+shock,'BOARD':base+shock+board}
           emit('manifest',{'stage':'BURST_M04_PERSISTENT_MEMORY','cutoff':str(cut.date()),
-          'source_runs':[49216000545,49128732303,49134639260],'source_artifacts':[16718821556,16682277244,16684462723],
+          'source_runs':[49216000545,49128732303,49134639260,49213644059],'source_artifacts':[16718821556,16682277244,16684462723,16717692829],
           'question':'Does old closing limit-up frequency supply incremental predictive information beyond original 11 features and near-limit extreme positive/negative move frequencies? M03 rare matched controls remain unresolved.',
           'population':'M03 original state7 and state3 complete B5 events; FRESH=20 prior active nonboard sessions. Require complete valid old-history windows 21..60 and 61..120 and common features. Original fixed candidate dates, >=20 common candidates for ranking and daily loss metrics. No relaxation, no strategy promotion.',
           'history':'Active non-ST known provider price limits; raw reference close >0; nominal up/down widths each 8%-12%. Up shock=close at upper limit or >=90% of upper width; down shock=close at lower limit or >=90% of lower width. Count separately in fixed past 21..60,61..120. Board counts nested within up shock, reconstructed M03 agreement for eligible windows. No days within last20 added.',
@@ -70,6 +76,24 @@ jobs:
           p.date=pd.to_datetime(p.date)
           assert p.date.max()<=cut and not p.duplicated(['code','date']).any()
           assert len(p)==295277 and p.b5.notna().all()
+          # M02 intentionally projected away five legacy price-path predictors.
+          # Restore exactly the frozen M01 input columns, not approximations
+          # computed from the newer V12 path or overlapping return blocks.
+          missing=[col for col in base if col not in p.columns]
+          assert set(missing)=={'g1','g5','g20','g60','room60'}
+          shared=[col for col in base if col in p.columns]
+          q=pd.read_parquet('m01/predictions.parquet',columns=['code','date','state','k']+base)
+          q.date=pd.to_datetime(q.date)
+          assert not q.duplicated(['code','date']).any() and q.date.max()<=cut
+          q=q.rename(columns={col:'m01_'+col for col in ['state','k']+shared})
+          n=len(p)
+          p=p.merge(q,on=['code','date'],how='left',validate='one_to_one')
+          assert len(p)==n and p.m01_k.notna().all() and p.m01_k.eq(p.k).all() and p.m01_state.eq(p.state).all()
+          for col in shared:
+              np.testing.assert_array_equal(p[col].to_numpy(float),p['m01_'+col].to_numpy(float),err_msg=col)
+          assert np.isfinite(p[base].to_numpy(float,na_value=np.nan)).all()
+          p=p.drop(columns=['m01_'+col for col in ['state','k']+shared])
+          emit('FROZEN_FEATURE_RESTORE_PASS',{'rows':n,'restored':missing,'shared_exactly_verified':shared})
           p=p[p.history.eq('FRESH')].copy()
           assert p.history_known20.eq(20).all() and p.history_hits20.eq(0).all()
           p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
