@@ -1,0 +1,42 @@
+name: Peer minute bounded engineering probe
+on:
+  push:
+    branches: [research/peer-gate0-dec14]
+    paths: ['.github/workflows/peer-pilot.yml']
+permissions:
+  contents: read
+jobs:
+  pilot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/workflows
+      - run: |
+          mkdir out
+          git ls-tree -r --name-only HEAD | grep -Ei 'minut|5min|5m[-_.]|intraday|分钟|minute|bar5' >out/inventory.txt || true
+          grep -ilE 'frequency=.5.|5min|minute|分钟' .github/workflows/*yml >>out/inventory.txt || true
+          pip install baostock
+          pip freeze | grep -i baostock >out/version.txt
+          timeout 100 python -u - <<'PY' >out/log.txt 2>&1
+          import baostock as bs,csv
+          login=bs.login()
+          assert login.error_code=='0',login.error_msg
+          for date in ['2023-02-01','2024-02-01','2025-02-05']:
+              for code in ['sh.600000','sz.000001']:
+                  r=bs.query_history_k_data_plus(code,'date,time,code,open,high,low,close,volume,amount,adjustflag',start_date=date,end_date=date,frequency='5',adjustflag='3')
+                  assert r.error_code=='0',r.error_msg
+                  with open('out/'+code+'_'+date+'.csv','w') as f:
+                      w=csv.writer(f);w.writerow(r.fields)
+                      while r.next():
+                          a=r.get_row_data();assert a[0]==date and a[2]==code;w.writerow(a)
+                  print(date,code,r.error_code)
+          bs.logout()
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          path: out/
+          name: peer-gate0
