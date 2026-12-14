@@ -1,0 +1,139 @@
+name: TPR03 turnover below own normal baseline
+on:
+  push:
+    paths: ['.github/workflows/tpr03-normal-turnover.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tpr02-compression-attribution
+          run-id: 49217228614
+          github-token: ${{ github.token }}
+          path: tpr02
+      - name: Frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          (cd tpr02 && sha256sum -c SHA256SUMS.txt) > out/input_verification.txt
+          python -m pip install --disable-pip-version-check pandas numpy pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Conditional normal-turnover contrast
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'TPR03_NORMAL_TURNOVER_DIAGNOSTIC','source_run':49217228614,'source_artifact':16719301815,
+          'cutoff':str(cut.date()),'question':'Does pullback turnover below its own prior normal level retain a positive relative and absolute outcome after same-date controls, rather than merely appearing low relative to impulse turnover?',
+          'population':'TPR02 exact positive-impulse trend pullback cohort, mature20, original cooldown, 17404 events. No new thresholds, no strategy optimization, previous TPR01 economic rejection unchanged.',
+          'treatment':'pb_to_ref<1, i.e. mean turnover t-5..t-1 below mean t-60..t-21. Primary across entire fixed cohort; secondary original raw-volume shrink subset. Original 40-day reference unchanged.',
+          'controls':'Exact date, original prior20-return and sigma20 tercile stratum, impulse_to_ref>1 indicator. Within overlap cells weight by treated count within date, dates equal. No relaxation. Report overlap and residual covariate imbalance; observational not causal.',
+          'primary':'20-day quote net absolute>=.005 and relative>=.0025, both simultaneous Bonferroni family95 lower bounds>0; >=250 supported dates, >=1000 treated, >=70% all treated covered, >=95% entry status and entered return coverage both arms. 100bp and missing-exit full loss absolute and relative>0. 60-session moving blocks 10000 seed20261214 on full calendar reconstructed from event calendar k; no economic promotion without independent validation.',
+          'secondary':'Same contrasts within original SHRINK and NONSHRINK subsets; positive/negative contribution, missing exit, and yearly results descriptive. No tuning if support/economics fail. No account, no sealed observations.'})
+          p=pd.read_parquet('tpr02/event_panel.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert len(p)==17404 and int(p.shrink.sum())==5264 and p.reference_valid.all()
+          assert p.date.max()<=cut and p.m20.all() and p.trend.all() and p.pullback.all() and p.impulse_positive.all()
+          assert not p.duplicated(['code','date']).any()
+          p['low_pb']=p.pb_to_ref.lt(1)
+          p['high_imp']=p.impulse_to_ref.gt(1)
+          assert int((p.low_pb&p.shrink).sum())==2788
+          assert int((~p.low_pb&p.shrink).sum())==2476
+          p['entry_known_mass']=p.entry_known.astype(float)
+          metrics=['net5','net10','net20','net100_20','loss20','positive_mass','negative_mass','fee_mass','missing_mass','known_mass','entry_mass','entry_known_mass']
+          controls=['prior20','sigma20','prior5','impulse15','raw_close','amt20','impulse_to_ref']
+          assert np.isfinite(p[metrics+controls].to_numpy(float)).all()
+          p.to_parquet(O/'event_panel.parquet',index=False,compression='zstd')
+          rows=[];denoms=[]
+          for name,mask in [('ALL',np.ones(len(p),bool)),('SHRINK',p.shrink),('NONSHRINK',~p.shrink)]:
+              q=p[mask]
+              for date,g in q.groupby('date',sort=True):
+                  t=g[g.low_pb];u=g[~g.low_pb]
+                  denoms.append({'test':name,'date':date,'treated':len(t),'control':len(u)})
+                  cells=[]
+                  for _,v in g.groupby(['stratum','high_imp']):
+                      a=v[v.low_pb];b=v[~v.low_pb]
+                      if not len(a) or not len(b):continue
+                      d={'n_t':len(a),'n_c':len(b)}
+                      for k in metrics+controls:
+                          d['t_'+k]=float(a[k].mean());d['c_'+k]=float(b[k].mean())
+                      cells.append(d)
+                  if not cells:continue
+                  d=pd.DataFrame(cells)
+                  rec={'test':name,'date':date,'n_t':int(d.n_t.sum()),'n_c':int(d.n_c.sum())}
+                  for k in metrics+controls:
+                      for pre in ['t_','c_']:
+                          rec[pre+k]=float(np.average(d[pre+k],weights=d.n_t))
+                  rows.append(rec)
+          d=pd.DataFrame(rows);dn=pd.DataFrame(denoms)
+          report('daily',d,4);report('daily_support',dn,4)
+          # Calendar uses the original daily trading index, preserving gaps.
+          cal=p[['date','k']].drop_duplicates().sort_values('k')
+          assert cal.date.is_unique and cal.k.is_unique
+          mapping=cal.set_index('date').k
+          ks=np.arange(int(cal.k.min()),int(cal.k.max())+1)
+          N=len(ks);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def ci(v,alpha):
+              a=pd.Series(v.to_numpy(float),index=mapping.loc[v.index].to_numpy()).reindex(ks).to_numpy(float)
+              if np.isfinite(a).sum()<60:return np.nan,np.nan
+              boot=[]
+              for start in range(0,len(ix),500):
+                  z=a[ix[start:start+500]];n=np.isfinite(z).sum(axis=1)
+                  boot.extend(np.divide(np.nansum(z,axis=1),n,out=np.full(len(n),np.nan),where=n>0))
+              return np.nanquantile(boot,[alpha/2,1-alpha/2])
+          result=[];attribution=[];balance=[];annual=[]
+          for name in ['ALL','SHRINK','NONSHRINK']:
+              j=d[d.test.eq(name)].set_index('date').sort_index()
+              total=int(dn.loc[dn.test.eq(name),'treated'].sum());supported=int(j.n_t.sum())
+              if not len(j):
+                  result.append({'test':name,'dates':0,'treated_total':total,'supported_treated':0,'support_pass':False,'economic_pass':False});continue
+              coverage=[float(j.t_entry_known_mass.mean()),float(j.t_known_mass.sum()/j.t_entry_mass.sum()),float(j.c_entry_known_mass.mean()),float(j.c_known_mass.sum()/j.c_entry_mass.sum())]
+              support=bool(len(j)>=250 and supported>=1000 and supported/total>=.70 and min(coverage)>=.95)
+              v=j.t_net20-j.c_net20;lo,hi=ci(v,.025 if name=='ALL' else .05);alo,ahi=ci(j.t_net20,.025 if name=='ALL' else .05)
+              rec={'test':name,'dates':len(j),'treated_total':total,'supported_treated':supported,'support_rate':supported/total,
+              'treated_entry_known':coverage[0],'treated_return_coverage':coverage[1],'control_entry_known':coverage[2],'control_return_coverage':coverage[3],
+              'support_pass':support,'treated_net20':j.t_net20.mean(),'control_net20':j.c_net20.mean(),'difference':v.mean(),
+              'absolute_lower':alo,'absolute_upper':ahi,'difference_lower':lo,'difference_upper':hi,
+              'treated_net100':j.t_net100_20.mean(),'relative_net100':(j.t_net100_20-j.c_net100_20).mean(),
+              'treated_loss20':j.t_loss20.mean(),'relative_loss20':(j.t_loss20-j.c_loss20).mean()}
+              rec['economic_pass']=bool(support and rec['treated_net20']>=.005 and v.mean()>=.0025 and alo>0 and lo>0 and min(rec['treated_net100'],rec['relative_net100'],rec['treated_loss20'],rec['relative_loss20'])>0)
+              result.append(rec)
+              for k in metrics:
+                  attribution.append({'test':name,'metric':k,'treated':j['t_'+k].mean(),'control':j['c_'+k].mean(),'difference':(j['t_'+k]-j['c_'+k]).mean()})
+              for k in controls:
+                  balance.append({'test':name,'feature':k,'treated':j['t_'+k].mean(),'control':j['c_'+k].mean(),'difference':(j['t_'+k]-j['c_'+k]).mean()})
+              for yr in range(2017,2027):
+                  y=j[j.index.year==yr]
+                  annual.append({'test':name,'year':yr,'days':len(y),'treated_net20':y.t_net20.mean(),'relative_net20':(y.t_net20-y.c_net20).mean()})
+          r=pd.DataFrame(result);report('PRIMARY_AND_CONTROLS',r)
+          report('ATTRIBUTION',pd.DataFrame(attribution));report('BALANCE',pd.DataFrame(balance));report('YEAR_SUMMARY',pd.DataFrame(annual))
+          q=r[r.test.eq('ALL')].iloc[0]
+          emit('STATUS',{'status':'TPR03_NORMAL_TURNOVER_COMPLETE','primary_support_pass':bool(q.support_pass),'primary_economic_pass':bool(q.economic_pass),
+          'alpha_validated':False,'causal_mechanism_identified':False,'account_backtests':0,'cutoff':str(cut.date()),
+          'note':'Hypothesis motivated by TPR02 reused development data. No independent validation, no causal inference or promotion.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tpr03-normal-turnover
+          path: out/
+          retention-days: 30
