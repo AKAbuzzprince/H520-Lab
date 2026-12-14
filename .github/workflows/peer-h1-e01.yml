@@ -1,0 +1,146 @@
+name: PEER-H1-E01 historical intensity and local price response
+on:
+  push:
+    paths: ['.github/workflows/peer-h1-e01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m04
+          run-id: 49217520221
+          github-token: ${{ github.token }}
+          path: m04
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m09
+          run-id: 49222722888
+          github-token: ${{ github.token }}
+          path: m09
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-l2-p06
+          run-id: 49250860469
+          github-token: ${{ github.token }}
+          path: p06
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test conditional same-date response heterogeneity
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for d in m04 m09 p06; do (cd "$d" && sha256sum -c SHA256SUMS.txt) > "out/${d}_verify.txt"; done
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6 pandas==2.2.3 pyarrow==20.0.0
+          python -u - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          prior=json.loads(Path('p06/STATUS.json').read_text())
+          assert prior['status']=='P06_DIAGNOSTIC_COMPLETE' and not prior['alpha_validated']
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          hist=['up21_60','dn21_60','up61_120','dn61_120']
+          protocol={'stage':'PEER_H1_E01','source_runs':[49217520221,49222722888,49250860469],'cutoff':str(cut.date()),'prior_H3':'P06 six test dates, 3 improved; unstable, not promoted. No new L2.','question':'Does pre-signal historical two-sided extreme frequency modify the contemporaneous target residual-return response to associated-peer residual returns more strongly than to random-peer residual returns, conditional on baseline features and offset?','cohort':'All inherited M09 at-risk rows, including hits of either sign and nonhits, 2023 onward; M04 complete historical features merged on original signal keys. Inherited retrospective complete-label cohort, not population certificate. No outcome selection. Common finite prev/same peer, random and own return support.','exposure':'Sum of four M04 fixed old shock counts (21..120 days before signal); midrank percentile minus .5 in entire M04 complete signal-date/state group before merging event risk; no threshold search. Eleven baseline features similarly ranked.','primary':'State7 event-date cross-sectional OLS of same-day own market-adjusted log return in percentage points on intercept, historical intensity and eleven controls, centered offset, contemporaneous peer and random adjusted returns in percentage points, all interactions of both shocks with intensity and the same controls. Two primary slopes: peer*intensity, and peer*intensity minus random*intensity. Date fixed intercept, equal date weights. Coefficient per unit rank change, not causal price elasticity. Prior-day shock analog and state3 are descriptive, no tuning.','support':'Same rows and dates for same/prev regressions. Require n>=4*p, nonzero scaled columns, full scaled rank tol 1e-10, condition <=1e6, both designs pass. Primary >=250 event dates and >=70% original risk rows represented; no relaxation. Date-block bootstrap length60, 10000 draws seed20261214, two 97.5% intervals. Require both lower bounds >0; no economic or causal claim.','limitations':'Contemporaneous covariation can reflect shared information, reverse response, formation correlation or omitted exposures. No intraday causal order, no historical PIT industry, no exogenous shock, no trade simulation. H1 diagnostic only; sealed dates prohibited.'}
+          (O/'manifest.json').write_text(json.dumps(protocol,ensure_ascii=False,indent=2))
+          h=pd.read_parquet('m04/history_features.parquet',columns=['code','date','state','k']+base+hist)
+          h.date=pd.to_datetime(h.date)
+          assert h.date.max()<=cut and not h.duplicated(['code','date']).any()
+          assert np.isfinite(h[base+hist].to_numpy(float)).all()
+          assert h[hist].ge(0).all().all()
+          h['intensity']=h[hist].sum(axis=1)
+          ranks=['intensity']+base
+          h[ranks]=h.groupby(['date','state'],sort=False)[ranks].rank(method='average',pct=True)-.5
+          h=h[['code','date','state','k']+ranks]
+          cols=['code','date','state','k','event_date','event_k','offset','hit','common','same_own','prev_own','same_peer','same_random','prev_peer','prev_random']
+          r=pd.read_parquet('m09/risk_set.parquet',columns=cols)
+          r.date=pd.to_datetime(r.date);r.event_date=pd.to_datetime(r.event_date)
+          assert r.event_date.max()<=cut and r.date.lt(r.event_date).all() and r.hit.isin([-1,0,1]).all()
+          assert r.event_k.eq(r.k+r.offset).all() and not r.duplicated(['code','date','offset']).any()
+          r=r[r.event_date.dt.year.ge(2023)&r.state.isin([7,3])].copy()
+          cal=r[['event_date','event_k']].drop_duplicates()
+          assert cal.event_date.is_unique and cal.event_k.is_unique
+          z=r.merge(h,on=['code','date','state','k'],how='left',validate='many_to_one',indicator=True)
+          common_cols=ranks+['same_own','prev_own','same_peer','same_random','prev_peer','prev_random']
+          z['eligible']=z['_merge'].eq('both')&z.common&np.isfinite(z[common_cols].to_numpy(float)).all(axis=1)
+          names=['intensity']+base+['offset']
+          p=1+len(names)+2+2*len(names)
+          records=[];fail=[]
+          def fit(g,when):
+              C=g[ranks+['offset']].to_numpy(float)
+              C[:,-1]=(C[:,-1]-3)/4
+              a=g[when+'_peer'].to_numpy(float)*100
+              b=g[when+'_random'].to_numpy(float)*100
+              y=g.same_own.to_numpy(float)*100
+              X=np.column_stack([np.ones(len(g)),C,a,b,a[:,None]*C,b[:,None]*C])
+              assert X.shape==(len(g),p)
+              scale=np.sqrt(np.mean(X*X,axis=0))
+              if np.any(scale<=0):return None
+              Z=X/scale
+              beta,_,rank,sing=np.linalg.lstsq(Z,y,rcond=1e-10)
+              if rank!=p or sing[0]/sing[-1]>1e6:return None
+              coef=beta/scale
+              ia=1+len(names)+2;ib=ia+len(names)
+              return {'peer_interaction':float(coef[ia]),'random_interaction':float(coef[ib]),'peer_minus_random_interaction':float(coef[ia]-coef[ib]),'peer_main':float(coef[1+len(names)]),'random_main':float(coef[2+len(names)]),'condition':float(sing[0]/sing[-1])}
+          for (state,k),g0 in z.groupby(['state','event_k'],sort=True):
+              g=g0[g0.eligible]
+              date=str(g0.event_date.iloc[0].date())
+              if len(g)<4*p:
+                  fail.append({'state':int(state),'event_k':int(k),'date':date,'total':len(g0),'eligible':len(g),'reason':'MIN_ROWS'});continue
+              same=fit(g,'same');prev=fit(g,'prev')
+              if same is None or prev is None:
+                  fail.append({'state':int(state),'event_k':int(k),'date':date,'total':len(g0),'eligible':len(g),'reason':'RANK_OR_CONDITION'});continue
+              row={'state':int(state),'event_k':int(k),'date':date,'total':len(g0),'n':len(g),'hits':int(g.hit.ne(0).sum()),'unique_codes':int(g.code.nunique())}
+              for prefix,f in [('same',same),('prev',prev)]:
+                  row.update({prefix+'_'+k:v for k,v in f.items()})
+              records.append(row)
+          d=pd.DataFrame(records)
+          assert len(d)>0
+          d.to_csv(O/'daily.csv',index=False)
+          pd.DataFrame(fail).to_csv(O/'failed_dates.csv',index=False)
+          kmin=int(cal.event_k.min());kmax=int(cal.event_k.max());N=kmax-kmin+1;L=60
+          assert N>=L
+          rng=np.random.default_rng(20261214)
+          idx=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          fields=[w+'_'+x for w in ['same','prev'] for x in ['peer_interaction','random_interaction','peer_minus_random_interaction','peer_main','random_main']]
+          reports=[]
+          for state in [7,3]:
+              a=d[d.state.eq(state)];allr=z[z.state.eq(state)]
+              total=len(allr);n=int(a.n.sum())
+              coverage=n/total;good=len(a)>=250 and coverage>=.70
+              summary={'state':state,'dates':len(a),'original_risk_rows':total,'history_join_rows':int(allr['_merge'].eq('both').sum()),'common_eligible_rows':int(allr.eligible.sum()),'fit_rows':n,'coverage':coverage,'support_pass':bool(good),'fit_hits':int(a.hits.sum()),'unique_codes_all':int(allr.code.nunique()),'metrics':{}}
+              for col in fields:
+                  v=a.set_index('event_k')[col].reindex(range(kmin,kmax+1)).to_numpy(float)
+                  boot=v[idx];counts=np.isfinite(boot).sum(axis=1)
+                  mean=np.divide(np.nansum(boot,axis=1),counts,out=np.full(len(counts),np.nan),where=counts>0)
+                  primary=state==7 and col in ['same_peer_interaction','same_peer_minus_random_interaction']
+                  alpha=.025 if primary else .05
+                  lo,hi=np.nanquantile(mean,[alpha/2,1-alpha/2])
+                  summary['metrics'][col]={'mean':float(a[col].mean()),'lower':float(lo),'upper':float(hi),'interval_level':1-alpha,'positive_dates':int(a[col].gt(0).sum()),'by_year':{year:float(g[col].mean()) for year,g in a.groupby(a.date.str[:4])}}
+              reports.append(summary)
+          q=reports[0];m=q['metrics']
+          passed=q['support_pass'] and m['same_peer_interaction']['lower']>0 and m['same_peer_minus_random_interaction']['lower']>0
+          result={'status':'H1_E01_DIAGNOSTIC_COMPLETE','source_runs':protocol['source_runs'],'cutoff':protocol['cutoff'],'regressor_count':p,'reports':reports,'conditional_response_heterogeneity_supported':bool(passed),'causal_price_elasticity_identified':False,'leading_alpha_validated':False,'alpha_validated':False,'no_new_l2_read':True,'strategy_branch':'STOP_BRANCH_UNCHANGED'}
+          (O/'STATUS.json').write_text(json.dumps(result,allow_nan=False,indent=2))
+          print('PEER_H1_E01_STATUS',json.dumps(result,allow_nan=False))
+          PY
+      - name: Hash outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: peer-h1-e01
+          path: out/
+          retention-days: 30
