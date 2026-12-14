@@ -1,0 +1,33 @@
+name: BURST audit V12 restricted projection
+on:
+  push:
+    branches: [research/burst-audit-dec14-v1]
+    paths: ['.github/workflows/burst-audit-projection.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - run: |
+          cd clean
+          sha256sum -c SHA256SUMS.txt
+          sha256sum clean_candidate_v12.parquet
+          pip install duckdb==2.0.1
+          python - <<'PY'
+          import duckdb
+          duckdb.sql("copy (select code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,raw_close,raw_open,research_close,volume from 'clean_candidate_v12.parquet' where trade_date between '2016-09-01' and '2026-09-24' order by code,k) to 'subset.parquet' (format parquet,compression zstd)")
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          path: clean/subset.parquet
+          name: v12-restricted
+          retention-days: 3
