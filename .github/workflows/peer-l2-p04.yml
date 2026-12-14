@@ -1,12 +1,12 @@
 name: PEER-L2-P04 frozen chronological exploratory prediction
 on:
   workflow_run:
-    workflows: ['PEER-L2-P03 cross-year batch and frozen lead-lag statistics']
+    workflows: ['PEER-L2-P03R selective byte budget repair and reuse']
     types: [completed]
   workflow_dispatch:
     inputs:
       source_run:
-        description: 'P03 completed run ID'
+        description: 'P03R completed run ID'
         required: true
         type: string
 permissions:
@@ -14,7 +14,7 @@ permissions:
   actions: read
 jobs:
   research:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_sha == 'ec4d2f386ca9ec870b44e761ffbb3218911cf143'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'workflow_run'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -41,7 +41,7 @@ jobs:
           months=['202303','202306','202403','202406','202503','202506','202603','202606']
           cols=['intercept','own_vwap_return_bp','own_flow','peer_vwap_return_bp','random_vwap_return_bp','random_flow','peer_flow']
           models={'BASE':[0,1,2,3,4],'RANDOM':[0,1,2,3,4,5],'PEER':[0,1,2,3,4,6],'BOTH':[0,1,2,3,4,5,6]}
-          manifest={'source_run':int(os.environ['SOURCE_RUN']),'source_commit':'ec4d2f386ca9ec870b44e761ffbb3218911cf143','cutoff':'2026-09-24','months':months,'models':models,'columns':cols,'protocol':'Frozen P03 aggregate moments only. Train 2023-24, test 2025-26; fixed expanding chronological fit for each test date, at least four earlier accepted training dates from at least two calendar years, no future dates. Common support for all models; equal date weight in training and evaluation. OLS using normalized XTX,XTy, full rank required, no tuning. Primary exploratory contrasts MSE(BASE)-MSE(PEER), MSE(RANDOM)-MSE(PEER), MSE(RANDOM)-MSE(BOTH); positive is lower prediction error. Report each date and equal-date mean; no significance, no causal or trading claim. Require 8/8 artifact integrity and all 4 original train dates plus all 4 original test dates, each with >=80% planned outcomes, for complete exploratory coverage. Missing data never silently replaced. Formal event/population/economic gate remains false regardless of result. Outcome is log VWAP of fifth future minute divided by first future minute; not fill-to-fill return.'}
+          manifest={'source_run':int(os.environ['SOURCE_RUN']),'source_commit':'877aed3ba33a64e4bbded326fa562b9d7c47bfc3','original_p03_run':49235931628,'original_p03_commit':'ec4d2f386ca9ec870b44e761ffbb3218911cf143','cutoff':'2026-09-24','months':months,'models':models,'columns':cols,'protocol':'Frozen P03 aggregate moments only. Train 2023-24, test 2025-26; fixed expanding chronological fit for each test date, at least four earlier accepted training dates from at least two calendar years, no future dates. Common support for all models; equal date weight in training and evaluation. OLS using normalized XTX,XTy, full rank required, no tuning. Primary exploratory contrasts MSE(BASE)-MSE(PEER), MSE(RANDOM)-MSE(PEER), MSE(RANDOM)-MSE(BOTH); positive is lower prediction error. Report each date and equal-date mean; no significance, no causal or trading claim. Require 8/8 artifact integrity and all 4 original train dates plus all 4 original test dates, each with >=80% planned outcomes, for complete exploratory coverage. Missing data never silently replaced. Formal event/population/economic gate remains false regardless of result. Outcome is log VWAP of fifth future minute divided by first future minute; not fill-to-fill return.'}
           Path('out/manifest.json').write_text(json.dumps(manifest,indent=2))
           support=[];data=[]
           for month in months:
@@ -52,7 +52,22 @@ jobs:
               check=subprocess.run(['sha256sum','-c','SHA256SUMS.txt'],cwd=p,capture_output=True,text=True)
               if check.returncode!=0:
                   row['reason']='HASH_FAILURE';support.append(row);continue
+              required=['repair.json','STATUS.json','plan.json','moments.json']
+              if not all((p/x).is_file() for x in required):
+                  row['reason']='INCOMPLETE_ARTIFACT';support.append(row);continue
+              repair=json.loads((p/'repair.json').read_text())
+              assert repair['source_run']==49235931628 and repair['source_code_commit']=='ec4d2f386ca9ec870b44e761ffbb3218911cf143'
+              assert repair['month']==month and repair['same_sample'] and repair['same_qa_and_moments'] and repair['no_raw_upload']
               s=json.loads((p/'STATUS.json').read_text());plan=json.loads((p/'plan.json').read_text());mom=json.loads((p/'moments.json').read_text())
+              assert plan['plan'][0]['date']==repair['date']
+              if repair['action']=='BYTE_BUDGET_ONLY_REPAIR':
+                  assert repair['repair_cap_mib']==512 and repair['original_failures'] and set(repair['original_failures'])=={'BYTE_BUDGET'}
+                  original=json.loads((p/'original_plan.json').read_text())
+                  assert original['plan']==plan['plan'] and original['protocol']==plan['protocol']
+                  assert plan['engineering_repair']['no_sampling_or_qa_change']
+              else:
+                  assert repair['action']=='REUSE_ORIGINAL_UNCHANGED'
+              row['data_source_action']=repair['action']
               assert s['month']==month and plan['month']==month and s['cutoff']=='2026-09-24' and plan['cutoff']=='2026-09-24'
               assert plan['stage']=='PEER_L2_P03_BATCH' and s['no_model_fit'] and s['no_raw_upload'] and not s['alpha_validated']
               row.update({'date':plan['plan'][0]['date'],'status':s['status'],'vwap_gate':s['vwap_clock_gate_pass'],'core_pass':s['network'].get('core_pass_stock_days',0),'common_bins':s['network'].get('common_vwap_flow_bins',0)})
