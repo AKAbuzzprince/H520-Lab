@@ -200,7 +200,26 @@ jobs:
               a=d[d.model.eq('BASE')][cols].sort_values(cols[:3]).reset_index(drop=True)
               b=old[old.model.eq('BASE')][cols].sort_values(cols[:3]).reset_index(drop=True)
               r0=pd.concat(reconstructed,ignore_index=True)[cols].sort_values(cols[:3]).reset_index(drop=True)
-              assert len(a)==len(b)==len(r0) and a[cols[:4]].equals(b[cols[:4]]) and r0[cols[:4]].equals(b[cols[:4]])
+              # CSV and Parquet can roundtrip different pandas datetime
+              # resolutions or integer dtypes. Compare canonical key VALUES,
+              # not DataFrame.equals dtype identity. Never drop unmatched rows.
+              def canonical_daily(v):
+                  v=v.copy()
+                  v['date']=pd.to_datetime(v['date'],errors='raise').dt.strftime('%Y-%m-%d')
+                  for col in ['state','n']:
+                      raw=pd.to_numeric(v[col],errors='raise').to_numpy(dtype=float)
+                      assert np.isfinite(raw).all() and np.equal(raw,np.floor(raw)).all(),col
+                      v[col]=raw.astype(np.int64)
+                  v['endpoint']=v['endpoint'].astype(str)
+                  assert not v[cols[:4]].isna().any().any()
+                  assert not v.duplicated(cols[:3]).any()
+                  return v.sort_values(cols[:3]).reset_index(drop=True)
+              a,b,r0=map(canonical_daily,[a,b,r0])
+              emit('REPLAY_KEY_SUPPORT',{'refit_rows':len(a),'frozen_csv_rows':len(b),'reconstructed_rows':len(r0)})
+              assert len(a)==len(b)==len(r0)==6568
+              for label,v in [('refit',a),('reconstructed',r0)]:
+                  for col in cols[:4]:
+                      np.testing.assert_array_equal(v[col].to_numpy(),b[col].to_numpy(),err_msg=label+' '+col)
               np.testing.assert_allclose(r0.logloss,b.logloss,rtol=0,atol=1e-10)
               np.testing.assert_allclose(a.logloss,b.logloss,rtol=0,atol=1e-8)
               replay=a.copy()
