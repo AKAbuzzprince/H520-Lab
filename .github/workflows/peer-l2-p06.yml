@@ -1,0 +1,129 @@
+name: PEER-L2-P06 predictive increment attribution audit
+on:
+  push:
+    paths: ['.github/workflows/peer-l2-p06.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: peer-l2-p05-research
+          run-id: 49245523416
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: peer-l2-p03-*
+          run-id: 49241850361
+          github-token: ${{ github.token }}
+          path: old
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: peer-l2-p05-*
+          run-id: 49245523416
+          github-token: ${{ github.token }}
+          path: new
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Audit frozen model and date-level information increments
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6
+          mkdir -p out
+          python -u - <<'PY'
+          import json,subprocess
+          from pathlib import Path
+          import numpy as np
+          O=Path('out')
+          def read(p,n):return json.loads((p/n).read_text())
+          def verify(p):subprocess.run(['sha256sum','-c','SHA256SUMS.txt'],cwd=p,check=True,stdout=subprocess.DEVNULL)
+          P=Path('prior');verify(P)
+          manifest=read(P,'manifest.json');status=read(P,'STATUS.json');support=read(P,'support.json');prior=read(P,'daily.json')
+          assert manifest['expansion_run']==49245523416 and manifest['cutoff']=='2026-09-24'
+          assert status['status']=='EXPLORATORY_COMPARISON_COMPLETE' and status['accepted_dates']==13 and status['evaluated_dates']==6 and not status['alpha_validated']
+          models={'BASE':[0,1,2,3,4],'RANDOM':[0,1,2,3,4,5],'PEER':[0,1,2,3,4,6],'BOTH':[0,1,2,3,4,5,6]}
+          assert manifest['models']==models
+          old_months={'202303','202306','202403','202406','202503','202506','202603','202606'}
+          assert len(support)==16 and {x['month'] for x in support}==set(manifest['months'])
+          data=[]
+          rejected=[]
+          for row in support:
+              month=row['month'];old=month in old_months
+              p=Path('old','peer-l2-p03-'+month) if old else Path('new','peer-l2-p05-'+month)
+              verify(p)
+              plan=read(p,'plan.json');s=read(p,'STATUS.json');mom=read(p,'moments.json')
+              assert plan['month']==s['month']==month and plan['cutoff']==s['cutoff']=='2026-09-24'
+              date=plan['plan'][0]['date'];assert date==row['date'] and date<='20260924'
+              assert s['no_raw_upload'] and s['no_model_fit']
+              gate=s['status']=='BATCH_DATE_COMPLETE' and s['vwap_clock_gate_pass'] and len(mom)==1
+              if gate:
+                  m=mom[0];n=m['n'];assert m['date']==date and m['columns']==manifest['columns']
+                  gate=n>=.8*m['planned_decisions']>0
+              assert gate==row['accepted']
+              if not gate:
+                  rejected.append({'date':date,'month':month,'reason':row['reason']});continue
+              X=np.array(m['xtx'],float)/n;b=np.array(m['xty'],float)/n;c=float(m['yty'])/n
+              assert X.shape==(7,7) and b.shape==(7,) and np.isfinite(X).all() and np.isfinite(b).all() and np.isfinite(c)
+              assert np.isclose(X[0,0],1) and np.allclose(X,X.T)
+              data.append({'date':date,'month':month,'old':old,'n':n,'X':X,'b':b,'c':c})
+          data.sort(key=lambda d:d['date'])
+          assert len(data)==13 and len({d['date'] for d in data})==13
+          train0=[d for d in data if d['date']<'20250101'];test=[d for d in data if d['date']>='20250101']
+          assert len(train0)==7 and len(test)==6 and sum(d['n'] for d in test)==261
+          prior_by_date={d['date']:d for d in prior}
+          def fit(train,t):
+              A=np.mean([d['X'] for d in train],axis=0);B=np.mean([d['b'] for d in train],axis=0)
+              fits={}
+              for name,ix in models.items():
+                  a=A[np.ix_(ix,ix)];b=B[ix];scale=np.sqrt(np.diag(a));assert np.all(scale>0)
+                  z=a/np.outer(scale,scale)
+                  coef,_,rank,_=np.linalg.lstsq(z,b/scale,rcond=1e-10)
+                  assert rank==len(ix)
+                  beta=coef/scale
+                  mse=float(t['c']-2*beta@t['b'][ix]+beta@t['X'][np.ix_(ix,ix)]@beta)
+                  assert mse>=-1e-7
+                  fits[name]={'mse':max(0.,mse),'beta':beta.tolist()}
+              losses={k:v['mse'] for k,v in fits.items()}
+              result={'date':t['date'],'old':t['old'],'n':t['n'],'train_dates':[d['date'] for d in train],'mse_bp2':losses,'base_minus_peer':losses['BASE']-losses['PEER'],'random_minus_peer':losses['RANDOM']-losses['PEER'],'random_minus_both':losses['RANDOM']-losses['BOTH'],'peer_minus_both':losses['PEER']-losses['BOTH'],'peer_flow_coef_PEER':fits['PEER']['beta'][-1],'peer_flow_coef_BOTH':fits['BOTH']['beta'][-1],'random_flow_coef_BOTH':fits['BOTH']['beta'][-2]}
+              return result,fits
+          rolling=[];fixed=[];maxdiff=0.;maxcoef=0.
+          for t in test:
+              train=[d for d in data if d['date']<t['date']]
+              r,fitr=fit(train,t);p=prior_by_date[t['date']]
+              assert r['train_dates']==p['train_dates'] and r['n']==p['n']
+              for name in models:
+                  maxdiff=max(maxdiff,abs(r['mse_bp2'][name]-p['models'][name]['mse_bp2']))
+                  maxcoef=max(maxcoef,float(np.max(np.abs(np.array(fitr[name]['beta'])-np.array(p['models'][name]['coefficients'])))))
+              rolling.append(r);fixed.append(fit(train0,t)[0])
+              print('PEER_L2_P06_DATE',json.dumps(r,allow_nan=False))
+          assert maxdiff<1e-6 and maxcoef<1e-5
+          keys=['base_minus_peer','random_minus_peer','random_minus_both','peer_minus_both']
+          def summarize(rows):
+              return {'dates':len(rows),'windows':sum(r['n'] for r in rows),'mean_mse_bp2':{m:float(np.mean([r['mse_bp2'][m] for r in rows])) for m in models},'mean_contrast_bp2':{k:float(np.mean([r[k] for r in rows])) for k in keys},'positive_dates':{k:sum(r[k]>0 for r in rows) for k in keys},'median_contrast_bp2':{k:float(np.median([r[k] for r in rows])) for k in keys},'peer_flow_positive_coefficient_dates':sum(r['peer_flow_coef_BOTH']>0 for r in rows)}
+          def leave(rows):
+              return {k:{'min':min(float(np.mean([r[k] for j,r in enumerate(rows) if j!=i])) for i in range(len(rows))),'max':max(float(np.mean([r[k] for j,r in enumerate(rows) if j!=i])) for i in range(len(rows)))} for k in keys}
+          full=summarize(rolling)
+          for k in keys[:3]:
+              assert abs(full['mean_contrast_bp2'][k]-status['equal_date_mse_contrasts_bp2'][k])<1e-6
+          result={'status':'P06_DIAGNOSTIC_COMPLETE','replay_max_mse_error':maxdiff,'replay_max_coef_error':maxcoef,'source_runs':[49241850361,49245523416],'cutoff':'2026-09-24','rolling_all':full,'rolling_original':summarize([r for r in rolling if r['old']]),'rolling_new':summarize([r for r in rolling if not r['old']]),'by_year':{year:summarize([r for r in rolling if r['date'].startswith(year)]) for year in ['2025','2026']},'rolling_leave_one_date_out':leave(rolling),'fixed_initial_train_all':summarize(fixed),'fixed_initial_train_new':summarize([r for r in fixed if not r['old']]),'rejected':rejected,'no_new_l2_read':True,'alpha_validated':False,'causal_mechanism_identified':False,'post_result_diagnostic_only':True,'no_parameter_selection':True}
+          for name,obj in [('STATUS.json',result),('rolling_daily.json',rolling),('fixed_daily.json',fixed)]:
+              (O/name).write_text(json.dumps(obj,indent=2,allow_nan=False))
+          print('PEER_L2_P06_STATUS',json.dumps(result,allow_nan=False))
+          PY
+      - name: Hash audit outputs
+        if: always()
+        run: |
+          if [ -d out ]; then (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt); fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: peer-l2-p06
+          path: out/
+          retention-days: 30
