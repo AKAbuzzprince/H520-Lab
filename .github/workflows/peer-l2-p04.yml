@@ -14,11 +14,12 @@ permissions:
   actions: read
 jobs:
   research:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'workflow_run'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       SOURCE_RUN: ${{ github.event.workflow_run.id || inputs.source_run }}
+      SOURCE_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -41,7 +42,7 @@ jobs:
           months=['202303','202306','202403','202406','202503','202506','202603','202606']
           cols=['intercept','own_vwap_return_bp','own_flow','peer_vwap_return_bp','random_vwap_return_bp','random_flow','peer_flow']
           models={'BASE':[0,1,2,3,4],'RANDOM':[0,1,2,3,4,5],'PEER':[0,1,2,3,4,6],'BOTH':[0,1,2,3,4,5,6]}
-          manifest={'source_run':int(os.environ['SOURCE_RUN']),'source_commit':'877aed3ba33a64e4bbded326fa562b9d7c47bfc3','original_p03_run':49235931628,'original_p03_commit':'ec4d2f386ca9ec870b44e761ffbb3218911cf143','cutoff':'2026-09-24','months':months,'models':models,'columns':cols,'protocol':'Frozen P03 aggregate moments only. Train 2023-24, test 2025-26; fixed expanding chronological fit for each test date, at least four earlier accepted training dates from at least two calendar years, no future dates. Common support for all models; equal date weight in training and evaluation. OLS using normalized XTX,XTy, full rank required, no tuning. Primary exploratory contrasts MSE(BASE)-MSE(PEER), MSE(RANDOM)-MSE(PEER), MSE(RANDOM)-MSE(BOTH); positive is lower prediction error. Report each date and equal-date mean; no significance, no causal or trading claim. Require 8/8 artifact integrity and all 4 original train dates plus all 4 original test dates, each with >=80% planned outcomes, for complete exploratory coverage. Missing data never silently replaced. Formal event/population/economic gate remains false regardless of result. Outcome is log VWAP of fifth future minute divided by first future minute; not fill-to-fill return.'}
+          manifest={'source_run':int(os.environ['SOURCE_RUN']),'source_commit':os.environ.get('SOURCE_HEAD_SHA') or None,'repair_base_commit':'877aed3ba33a64e4bbded326fa562b9d7c47bfc3','original_p03_run':49235931628,'original_p03_commit':'ec4d2f386ca9ec870b44e761ffbb3218911cf143','cutoff':'2026-09-24','months':months,'models':models,'columns':cols,'protocol':'Frozen P03 aggregate moments only. Train 2023-24, test 2025-26; fixed expanding chronological fit for each test date, at least four earlier accepted training dates from at least two calendar years, no future dates. Common support for all models; equal date weight in training and evaluation. OLS using normalized XTX,XTy, full rank required, no tuning. Primary exploratory contrasts MSE(BASE)-MSE(PEER), MSE(RANDOM)-MSE(PEER), MSE(RANDOM)-MSE(BOTH); positive is lower prediction error. Report each date and equal-date mean; no significance, no causal or trading claim. Require 8/8 artifact integrity and all 4 original train dates plus all 4 original test dates, each with >=80% planned outcomes, for complete exploratory coverage. Missing data never silently replaced. Formal event/population/economic gate remains false regardless of result. Outcome is log VWAP of fifth future minute divided by first future minute; not fill-to-fill return.'}
           Path('out/manifest.json').write_text(json.dumps(manifest,indent=2))
           support=[];data=[]
           for month in months:
