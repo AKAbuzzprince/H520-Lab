@@ -103,10 +103,13 @@ jobs:
           SELECT f.code,f.date,w.* EXCLUDE(code,trade_date) FROM read_parquet('out/keys.parquet') f
           LEFT JOIN w ON f.code=w.code AND f.date=w.trade_date""").df()
           feat.date=pd.to_datetime(feat.date)
-          feat=feat.rename(columns={'k':'source_k'})
+          feat=feat.rename(columns={'k':'m03_source_k'})
           assert len(feat)==len(p) and not feat.duplicated(['code','date']).any()
+          assert set(p.columns).intersection(feat.columns)=={'code','date'}
           p=p.merge(feat,on=['code','date'],validate='one_to_one')
-          assert p.source_k.notna().all() and p.source_k.eq(p.k).all()
+          assert p.m03_source_k.notna().all() and p.m03_source_k.eq(p.k).all()
+          assert p.source_k.eq(p.m03_source_k).all()
+          emit('SOURCE_KEY_QA_PASS',{'rows':len(p),'m02_m03_calendar_match':True})
           assert p.known20.eq(p.history_known20).all() and p.board20.eq(p.history_hits20).all()
           p['episode']=np.select([p.shock_known20.ne(20),p.shock_count20.eq(0),p.shock_count20.eq(1)&p.board20.eq(1),p.shock_count20.eq(1)&p.board20.eq(0)],['UNKNOWN','NO_SHOCK','B_ONLY','NEAR_ONLY'],default='MULTIPLE')
           p['agebin']=pd.cut(p.shock_age,[0,5,10,20],labels=['01_05','06_10','11_20'])
