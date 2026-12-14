@@ -1,0 +1,123 @@
+name: H520-KELLY01 frozen F60 causal sizing
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-kelly01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exit_replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p kelly01
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('kelly01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('kelly01/results.jsonl','w')")
+          extra=r'''
+          # Kelly sizing only: preserve original F60 signal and 5-session STOP8.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          assert sum(len(conditional_pool(ids,F)) for ids in origin.values())==573
+          assert sum(bool(conditional_pool(ids,F)) for ids in origin.values())==311
+          def kelly(r):
+              r=np.asarray(r,float)
+              assert len(r)>0 and np.isfinite(r).all() and (r>=-1.).all()
+              if r.mean()<=0:return 0.
+              def derivative(f):
+                  d=1.+f*r
+                  if (d<=0).any():return -np.inf
+                  return float(np.mean(r/d))
+              if derivative(1.)>=0:return 1.
+              lo,hi=0.,1.
+              for _ in range(60):
+                  m=(lo+hi)/2
+                  if derivative(m)>0:lo=m
+                  else:hi=m
+              return (lo+hi)/2
+          assert kelly([-.1,.1])==0 and kelly([.1,.2])==1
+          assert abs(kelly([-.5,.6])-1/6)<1e-10
+          arms={'FIXED20K':None,'STATIC25':.25,'STATIC50':.5,'STATIC100':1.,'KELLY25':.25,'KELLY50':.5,'KELLY100':1.}
+          emit('KELLY01_PROTOCOL',{'scope':'reused 2025-01-02..2026-09-24 development only','estimator':'maximize mean log(1+f*r), f in [0,1], expanding realized net returns of independent fixed-notional shadow BASE5 ledger, only exit date <= current signal date; no future outcomes; no own-account feedback','warmup':'all arms use original fixed 20k until >=20 completed shadow trades; at close of 20th exit switch; shadow continues irrespective of real account skips','arms':arms,'controls':'same warmup then static 25/50/100% current equity; fixed original 20k throughout','execution':'one slot, five sessions, STOP8, same candidate rank and cash/lot/price cap constraints, 50bps primary and 20bps sensitivity, actual fees recalculated; no leverage','limits':'small sample, no independent validation, shadow trade returns are conditional on fixed sizing and fee scale, continuous Kelly approximation ignores lot costs and cash reserve, not necessarily optimal; endogenous candidate affordability; no tuning'})
+          def replay(policy,bps):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000;budget_policy=policy
+              try:return run('520',q,'KELLY01',gg,1,'STOP8',F,5.,True,True,first,last,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          rows=[]
+          for bps in (50,20):
+              base=replay(lambda k,eq,cap:cap,bps)
+              if bps==50:
+                  assert abs(base['return']-1.5232678550344922)<1e-8 and base['sells']==76
+              else:assert abs(base['return']-1.9174369802255526)<1e-8
+              shadow=sorted(base['trades'],key=lambda t:t['exit'])
+              n=np.zeros(len(dates),int); f=np.full(len(dates),np.nan)
+              for k in range(first,last+1):
+                  hist=[t for t in shadow if t['exit']<=k]
+                  n[k]=len(hist)
+                  if n[k]>=20:
+                      assert max(t['exit'] for t in hist)<=k
+                      f[k]=kelly([t['ret'] for t in hist])
+              active=np.flatnonzero(np.isfinite(f))
+              assert len(active)>0
+              start=int(active[0]);off=start-first
+              assert n[start-1]<20<=n[start]
+              emit('KELLY01_ESTIMATOR',{'bps':bps,'switch_date':str(dates[start].date()),'days':len(active),'zero_days':int((f[active]==0).sum()),'one_days':int((f[active]==1).sum()),'fraction_quantiles':np.quantile(f[active],[0,.25,.5,.75,1]).tolist(),'closed_shadow_count':int(n[last])})
+              pd.DataFrame({'date':dates[first:last+1],'known_closed_shadow':n[first:last+1],'full_kelly':f[first:last+1]}).to_csv(f'kelly01/estimator_{bps}.csv',index=False)
+              for arm,scale in arms.items():
+                  def policy(k,eq,cap):
+                      if arm=='FIXED20K' or n[k]<20:return cap
+                      return eq*scale*(f[k] if arm.startswith('KELLY') else 1.)
+                  z=base if arm=='FIXED20K' else replay(policy,bps)
+                  # Before the switch all accounts must agree. The switch only places next-day orders.
+                  np.testing.assert_allclose(z['nav'][:off+2],base['nav'][:off+2],rtol=0,atol=1e-7)
+                  nav=np.asarray(z['nav'],float)
+                  post=nav[off+1:]
+                  trades=pd.DataFrame(z['trades'])
+                  tr=trades[trades.entry>start] if len(trades) else trades
+                  d={k:z[k] for k in ('return','mdd','cagr252','buys','sells','avg_hold','avg_exposure','trade_win','trade_payoff','fees','ledger_hash','open_positions','stress_return','without_top_two_pnl_return','counters')}
+                  d.update(arm=arm,bps=bps,switch_date=str(dates[start].date()),post_return=float(post[-1]/post[0]-1),post_log_growth=float(np.log(post[-1]/post[0])),post_mdd=float(np.min(post/np.maximum.accumulate(post)-1)),post_closed=len(tr),full_log_growth=float(np.log1p(z['return'])),delta_return=z['return']-base['return'],delta_mdd=z['mdd']-base['mdd'])
+                  emit('KELLY01_RESULT',d);rows.append(d)
+                  if len(trades):
+                      trades['entry_date']=dates[trades.entry.to_numpy(int)].strftime('%Y-%m-%d')
+                      trades['exit_date']=dates[trades.exit.to_numpy(int)].strftime('%Y-%m-%d')
+                  trades.to_csv(f'kelly01/{arm}_{bps}_trades.csv',index=False)
+                  pd.DataFrame({'date':dates[first:last+1],'nav':nav[1:],'exposure':z['daily_exposures']}).to_csv(f'kelly01/{arm}_{bps}_nav.csv',index=False)
+                  pd.DataFrame(z['budget_log'],columns=['k','event','nominal','budget','equity','reserve']).to_csv(f'kelly01/{arm}_{bps}_budgets.csv',index=False)
+          pd.DataFrame(rows).to_csv('kelly01/summary.csv',index=False)
+          emit('KELLY01_COMPLETE',{'runs':len(rows),'status':'development diagnostic only','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'kelly01','exec')
+          Path('kelly01/experiment.py').write_text(final)
+          print('KELLY01_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run Kelly sizing replay
+        run: python -u kelly01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-kelly01
+          path: kelly01/
