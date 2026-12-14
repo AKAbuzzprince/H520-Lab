@@ -1,0 +1,247 @@
+name: H520 BURST01 forward board incidence and recall
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  burst:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - uses: actions/download-artifact@v4
+        with:
+          name: sc20k-sc00c-qlib-audit
+          run-id: 49134639260
+          github-token: ${{ github.token }}
+          path: cap
+      - name: Verify development inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in clean cap; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset03a_input_sha256.txt
+          test "$(find prior -name events.parquet | wc -l)" = 5
+          python -m pip install --disable-pip-version-check duckdb numpy pandas pyarrow
+          python -m pip freeze > out/environment.txt
+      - name: Frozen forward-board diagnostic
+        run: |
+          set -euo pipefail
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          O=Path('out');CUT=pd.Timestamp('2026-09-24')
+          c=duckdb.connect()
+          c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          emit('manifest',{'stage':'H520_BURST01_DEVELOPMENT_SCREEN','cutoff':str(CUT.date()),
+          'sources':{'RESET03A':49092802238,'V12':49128732303,'SC00C':49134639260},
+          'hypothesis':'Does the frozen 520 repair state enrich subsequent first close-limit-up events relative to ordinary repair, and do these future events account for a material share of historical quote returns? Future limit events are labels only, not entry criteria.',
+          'signal':'Original RESET03A state=7 means MA5<MA20, close>close[-5] (equivalent to MA5 rising on consistent observations), close>MA5. State=3 has same two repair conditions without MA5<MA20. Preserve original eligibility and labels. Exclude already closing at upper limit on signal day, require signal day board status known. No same-day board counted.',
+          'board':'Vendor Qlib historical up/down-limit fields (not independently certified official limit file), V12 raw close, positive valid quote within both bounds, non-ST active close at upper within half cent. Confirmed suspension and ST sessions cannot be non-ST board labels; missing or inconsistent data otherwise unknown. Close limit only, not intraday touch. A first board is the first future observed closing limit within horizon after a nonboard signal day; report two consecutive board closes within next 10 sessions, both after signal.',
+          'primary':'5-session any close-limit probability difference state7 minus state3, equal-weight same-date contrasts. Signal-date causal cooldown 10 exchange sessions across both repair states per actual historical code, first eligible repair selected, not future outcomes. All signal-days secondary. Mature horizon and full known label coverage reported; unknown label bounds separate. No post-cutoff labels.',
+          'secondary':'1/3/10-session board rates; 10-session consecutive pair; FIRST/PERSIST/REENTRY and ordinary; next-open entry feasibility separately using original RESET03A entry proxy and vendor upper limit. No actual fill claim. Date equal weighting; 60-session moving blocks over full exchange calendar, 10000 draws seed20261214 for primary; >=60 paired dates and >=90% known label in both states required.',
+          'attribution':'Original next-open to h-close quote return r5/r10, same cohort and horizon as board label, complete observed label and return only; contribution = event share times group mean and positive profit mass share, include observed nonboard group and missing outcomes. Future grouping is attribution only. No fee/fill/total return certification or account inference.',
+          'recall':'Within state7, frozen historical turnover and five-day return thresholds V14A/V16A/V16B/V16C and volume ratio >=0.8 using V12 same-code contiguous past volume. Proxy reconstruction, not an exact historical full-system replay. Report board retention, nonboard rejection, board precision, missed positive return count on common known samples. No threshold search. No revised trading rule.',
+          'gate':'RESEARCH_ONLY; ALPHA_NOT_VALIDATED; independent data and execution certification incomplete. 2026-09-25 onward sealed. Observed December examples excluded.'})
+          p=sorted(Path('prior').rglob('events.parquet'));assert len(p)==5
+          cols=['code','date','state','label','entry','turn20','g5','r5','r10','r20','mature5','mature10']
+          d=pd.concat([pd.read_parquet(x,columns=cols) for x in p],ignore_index=True)
+          d=d[d.state.isin([3,7])].copy()
+          d.date=pd.to_datetime(d.date)
+          assert d.date.between(pd.Timestamp('2017-01-01'),CUT).all()
+          assert not d.duplicated(['code','date']).any()
+          n0=len(d);counts=d.groupby('state').size().to_dict()
+          emit('ORIGINAL_REPAIR_COUNTS',{'rows':n0,'states':{str(k):int(v) for k,v in counts.items()},'dates':int(d.date.nunique())})
+          d.sort_values(['code','date'],inplace=True);d.reset_index(drop=True,inplace=True);d['pid']=np.arange(len(d),dtype=np.int64)
+          d[['pid','code','date']].to_parquet(O/'keys.parquet',index=False)
+          # Only bounded development rows are read into the daily table. Raw codes are not
+          # aliased across historical code changes: any lost coverage is explicitly unknown.
+          c.execute("""CREATE TEMP TABLE daily0 AS
+          SELECT v.code,v.trade_date,v.k,v.tradestatus,v.isST,v.raw_close,v.raw_open,v.volume,
+          q.up_limit,q.down_limit
+          FROM (SELECT code,trade_date,k,tradestatus,isST,raw_close,raw_open,volume
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24') v
+          LEFT JOIN (SELECT code,trade_date,up_limit,down_limit FROM read_parquet('cap/cap_reconciled_candidate.parquet')
+          WHERE trade_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24') q USING(code,trade_date)""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM daily0 GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM daily0 ORDER BY k").df()
+          assert cal.k.is_unique and cal.trade_date.is_unique
+          maxk=int(cal.k.max())
+          c.execute("""CREATE TEMP TABLE daily1 AS SELECT *,
+          CASE WHEN tradestatus=0 THEN 0
+          WHEN tradestatus=1 AND isST=1 THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_close>0 AND isfinite(raw_close)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_close BETWEEN down_limit-.005 AND up_limit+.005
+          THEN CAST(abs(raw_close-up_limit)<.005001 AS INTEGER) END AS board,
+          CASE WHEN tradestatus=0 THEN 0
+          WHEN tradestatus=1 AND isST=0 AND raw_open>0 AND isfinite(raw_open)
+          AND down_limit>0 AND up_limit>down_limit AND isfinite(up_limit) AND isfinite(down_limit)
+          AND raw_open BETWEEN down_limit-.005 AND up_limit+.005
+          THEN CAST(raw_open<up_limit-.005001 AS INTEGER) END AS open_below_upper,
+          CASE WHEN tradestatus=1 AND volume>=0 AND isfinite(volume) THEN volume
+          WHEN tradestatus=0 THEN 0 END AS vol_ok
+          FROM daily0""")
+          c.execute("""CREATE TEMP TABLE daily2 AS SELECT *,
+          CASE WHEN lag(k) OVER w=k-1 AND board IS NOT NULL AND lag(board) OVER w IS NOT NULL
+          THEN CAST(board=1 AND lag(board) OVER w=1 AS INTEGER) END AS pair_end,
+          CASE WHEN lag(k,19) OVER w=k-19 AND count(vol_ok) OVER v20=20
+          AND avg(vol_ok) OVER v20>0 THEN avg(vol_ok) OVER v5/avg(vol_ok) OVER v20 END AS vr
+          FROM daily1 WINDOW w AS(PARTITION BY code ORDER BY k),
+          v20 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 19 PRECEDING AND CURRENT ROW),
+          v5 AS(PARTITION BY code ORDER BY k ROWS BETWEEN 4 PRECEDING AND CURRENT ROW)""")
+          fs=[]
+          for h in [1,3,5,10]:
+              fs += [f"count(board) OVER w{h} AS known{h}",f"coalesce(sum(board) OVER w{h},0) AS hits{h}"]
+          wins=','.join(f"w{h} AS(PARTITION BY code ORDER BY k RANGE BETWEEN 1 FOLLOWING AND {h} FOLLOWING)" for h in [1,3,5,10])
+          sql="CREATE TEMP TABLE daily3 AS SELECT code,trade_date,k,board,vr,"+','.join(fs)+""",
+          count(pair_end) OVER wp AS pair_known,coalesce(sum(pair_end) OVER wp,0) AS pair_hits,
+          min(CASE WHEN board=1 THEN k END) OVER w10-k AS first_offset,
+          lead(k) OVER wk AS next_k,lead(open_below_upper) OVER wk AS next_open_ok
+          FROM daily2 WINDOW """+wins+""",wp AS(PARTITION BY code ORDER BY k RANGE BETWEEN 2 FOLLOWING AND 10 FOLLOWING),
+          wk AS(PARTITION BY code ORDER BY k)"""
+          c.execute(sql)
+          f=c.execute("""SELECT f.pid,v.* EXCLUDE(code,trade_date)
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN daily3 v ON f.code=v.code AND f.date=v.trade_date
+          ORDER BY f.pid""").df()
+          assert len(f)==len(d) and np.array_equal(f.pid,d.pid)
+          d=d.merge(f,on='pid',validate='one_to_one')
+          d['signal_known_nonboard']=d.board.eq(0)&d.k.notna()
+          d['group']=np.where(d.state.eq(7),'H520','ORDINARY')
+          coverage=d.groupby('group').agg(n=('pid','size'),daily_match=('k','count'),board_known=('board','count'),nonboard=('signal_known_nonboard','sum')).reset_index()
+          report('SIGNAL_COVERAGE',coverage)
+          d=d[d.signal_known_nonboard].copy()
+          # Cooldown uses only signal-day state, calendar and prior selected dates.
+          kk=d.k.to_numpy(int);codes=d.code.to_numpy();take=np.zeros(len(d),bool)
+          last_code=None;last_k=-1000000
+          for i in range(len(d)):
+              if codes[i]!=last_code:last_code=codes[i];last_k=-1000000
+              if kk[i]-last_k>=10:take[i]=True;last_k=kk[i]
+          d['cooldown10']=take
+          for h in [1,3,5,10]:
+              d['m'+str(h)]=d.k+h<=maxk
+              # Positive observed labels remain positive even with missing slots;
+              # a negative requires every session in the horizon to be known.
+              d['b'+str(h)]=np.where(d['m'+str(h)]&d['hits'+str(h)].gt(0),1.,
+              np.where(d['m'+str(h)]&d['known'+str(h)].eq(h),0.,np.nan))
+          d['pair10']=np.where(d.m10&d.pair_hits.gt(0),1.,np.where(d.m10&d.pair_known.eq(9),0.,np.nan))
+          d['next_open_below_upper']=np.where(d.next_k.eq(d.k+1),d.next_open_ok,np.nan)
+          # Save narrow evidence table with original feature and label columns.
+          d.to_parquet(O/'burst_panel.parquet',index=False,compression='zstd')
+          rows=[];daily=[];entry=[];attr=[];recall=[]
+          for cohort,z in [('ALL_SIGNAL_DAYS',d),('COOLDOWN10',d[d.cooldown10])]:
+              for g,x in z.groupby('group'):
+                  for h,y in [(1,'b1'),(3,'b3'),(5,'b5'),(10,'b10'),(10,'pair10')]:
+                      a=x[x['m'+str(h)]]
+                      nn=len(a);known=int(a[y].notna().sum());hit=int(a[y].eq(1).sum())
+                      rows.append({'cohort':cohort,'group':g,'horizon':h,'label':y,'mature':nn,'known':known,'hits':hit,
+                      'known_coverage':known/max(1,nn),'rate_known':hit/known if known else np.nan,
+                      'rate_lower_all':hit/max(1,nn),'rate_upper_all':(hit+nn-known)/max(1,nn)})
+                  a=x[x.b5.eq(1)]
+                  entry.append({'cohort':cohort,'group':g,'board5_hits':len(a),'original_entry_ok':int(a.entry.sum()),
+                  'next_open_known':int(a.next_open_below_upper.notna().sum()),'next_open_below_upper':int(a.next_open_below_upper.eq(1).sum()),
+                  'day1_board_hits':int(a.b1.eq(1).sum()),'day1_board_original_entry_ok':int((a.b1.eq(1)&a.entry).sum())})
+                  for h in [5,10]:
+                      y='b'+str(h);ret='r'+str(h);a=x[x['m'+str(h)]].copy()
+                      valid=a[y].notna()&a[ret].notna()
+                      v=a[valid];total=len(v);pos=float(v[ret].clip(lower=0).sum())
+                      for event in [0,1]:
+                          j=v[v[y].eq(event)]
+                          attr.append({'cohort':cohort,'group':g,'horizon':h,'board_event':event,'mature':len(a),
+                          'joint_known':total,'n':len(j),'share':len(j)/max(1,total),'mean_quote_return':j[ret].mean(),
+                          'contribution_to_joint_mean':j[ret].sum()/max(1,total),'positive_profit_mass_share':j[ret].clip(lower=0).sum()/pos if pos>0 else np.nan,
+                          'negative_profit_mass':j[ret].clip(upper=0).sum(),'win_rate':j[ret].gt(0).mean()})
+              # Paired daily equal-weight prevalence. Same dates, no future matching.
+              for h,y in [(1,'b1'),(3,'b3'),(5,'b5'),(10,'b10'),(10,'pair10')]:
+                  a=z[z['m'+str(h)]]
+                  t=a.groupby(['date','group'])[y].agg(['count','size','sum']).reset_index()
+                  t['rate']=t['sum']/t['count'].replace(0,np.nan)
+                  w=t.pivot(index='date',columns='group',values=['count','size','rate'])
+                  for date,row in w.dropna(subset=[('rate','H520'),('rate','ORDINARY')]).iterrows():
+                      daily.append({'cohort':cohort,'date':date,'horizon':h,'label':y,
+                      'n520':row[('size','H520')],'nordinary':row[('size','ORDINARY')],
+                      'known520':row[('count','H520')],'knownordinary':row[('count','ORDINARY')],
+                      'rate520':row[('rate','H520')],'rateordinary':row[('rate','ORDINARY')],
+                      'difference':row[('rate','H520')]-row[('rate','ORDINARY')]})
+              # Original frozen turnover/return constraints plus volume proxy.
+              x=z[z.group.eq('H520')].copy()
+              x=x[x.m5&x.b5.notna()&np.isfinite(x.turn20)&np.isfinite(x.g5)&np.isfinite(x.vr)]
+              pct=np.expm1(x.g5.to_numpy(float));vol=x.vr.ge(.8).to_numpy();turn=x.turn20.to_numpy(float)
+              masks={'RAW':np.ones(len(x),bool),'VOLUME_ONLY':vol,'TURN2_ONLY':turn>=2,'TURN3_ONLY':turn>=3,'TURN4_ONLY':turn>=4,
+              'RET2_ONLY':pct<.02,'RET3_ONLY':pct<.03,'V14A_PROXY':vol&(turn>=3)&(pct<.02),
+              'V16A_PROXY':vol&(turn>=2)&(pct<.03),'V16B_PROXY':vol&(turn>=3)&(pct<.03),'V16C_PROXY':vol&(turn>=4)&(pct<.03)}
+              B=x.b5.eq(1).to_numpy();N=~B;positive=x.r5.gt(0).to_numpy();negative=x.r5.lt(0).to_numpy()
+              for name,keep in masks.items():
+                  nh=int((keep&B).sum());nn=int((keep&N).sum())
+                  recall.append({'cohort':cohort,'filter':name,'common_n':len(x),'retained':int(keep.sum()),
+                  'board_hits_retained':nh,'board_hits_missed':int((~keep&B).sum()),
+                  'board_recall':nh/max(1,int(B.sum())),'board_precision':nh/max(1,int(keep.sum())),
+                  'nonboard_rejection':int((~keep&N).sum())/max(1,int(N.sum())),
+                  'positive_quote_returns_missed':int((~keep&positive).sum()),'negative_quote_returns_excluded':int((~keep&negative).sum()),
+                  'quote_return_known_retained':int(x.loc[keep,'r5'].notna().sum()),'retained_mean_quote_return':x.loc[keep,'r5'].mean()})
+          rr=pd.DataFrame(rows);dd=pd.DataFrame(daily);aa=pd.DataFrame(attr)
+          report('BOARD_RATES',rr);report('ENTRY_PROXY',pd.DataFrame(entry));report('RETURN_ATTRIBUTION',aa);report('FILTER_RECALL',pd.DataFrame(recall))
+          report('daily_contrasts',dd,5)
+          # Phase decomposition; future outcome never used to define phases.
+          phase=d[d.group.eq('H520')&d.m5].groupby('label').b5.agg(['size','count','sum']).reset_index()
+          phase['rate_known']=phase['sum']/phase['count'].replace(0,np.nan)
+          report('PHASE_BOARD5',phase)
+          year=dd.assign(year=dd.date.dt.year).groupby(['cohort','label','year']).agg(dates=('date','size'),rate520=('rate520','mean'),rateordinary=('rateordinary','mean'),difference=('difference','mean')).reset_index()
+          report('YEAR_CONTRAST',year,8)
+          # Exchange-calendar moving block inference, preserving empty paired days.
+          calendar=pd.DatetimeIndex(pd.to_datetime(cal.trade_date))
+          calendar=calendar[(calendar>=pd.Timestamp('2017-01-01'))&(calendar<=CUT)]
+          N=len(calendar);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          stats=[]
+          for (cohort,y),x in dd.groupby(['cohort','label']):
+              v=x.set_index('date').difference.reindex(calendar).to_numpy(float);nn=int(np.isfinite(v).sum())
+              lo=hi=np.nan
+              if nn>=60:
+                  b=v[ix];nc=np.isfinite(b).sum(axis=1);avg=np.divide(np.nansum(b,axis=1),nc,out=np.full(len(nc),np.nan),where=nc>0)
+                  lo,hi=np.nanquantile(avg,[.025,.975])
+              stats.append({'cohort':cohort,'label':y,'paired_dates':nn,'rate520':x.rate520.mean(),'rateordinary':x.rateordinary.mean(),'difference':np.nanmean(v),'lower95':lo,'upper95':hi})
+          s=pd.DataFrame(stats);report('CONTRASTS',s)
+          pri=s[s.cohort.eq('COOLDOWN10')&s.label.eq('b5')]
+          assert len(pri)==1
+          cov=rr[rr.cohort.eq('COOLDOWN10')&rr.label.eq('b5')]
+          support=bool(pri.paired_dates.iloc[0]>=60 and cov.known_coverage.ge(.90).all() and len(cov)==2)
+          report('PRIMARY',pri.assign(support_pass=support))
+          emit('STATUS',{'status':'BURST01_DEVELOPMENT_DIAGNOSTIC_COMPLETE','original_repair_rows':n0,'nonboard_signal_rows':len(d),
+          'cooldown_rows':int(d.cooldown10.sum()),'primary_support_pass':support,
+          'primary_positive_interval':bool(support and pri.lower95.iloc[0]>0),
+          'alpha_validated':False,'account_backtests':0,'cutoff':str(CUT.date()),
+          'note':'Future board grouping is not a predictive model. Provider limits, quote returns and proxy filters not independently certified. No sealed data or parameter optimization.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst01
+          path: out/
+          retention-days: 30
