@@ -1,15 +1,16 @@
 name: PEER-L2-P03R selective byte budget repair and reuse
 on:
-  workflow_run:
-    workflows: ['PEER-L2-P03 cross-year batch and frozen lead-lag statistics']
-    types: [completed]
+  push:
+    paths: ['.github/workflows/peer-l2-p03r.yml']
   workflow_dispatch:
+concurrency:
+  group: peer-l2-p03r-repair-49235931628
+  cancel-in-progress: false
 permissions:
   contents: read
   actions: read
 jobs:
   repair:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.id == 49235931628
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
