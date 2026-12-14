@@ -31,7 +31,7 @@ jobs:
           (cd burst && sha256sum -c SHA256SUMS.txt) > out/burst_verification.txt
           find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset_input_sha256.txt
           test "$(find prior -name events.parquet | wc -l)" = 5
-          python -m pip install --disable-pip-version-check numpy pandas pyarrow scikit-learn
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow 'scikit-learn==1.7.2'
           python -m pip freeze > out/environment.txt
       - name: Chronological pre-board predictive diagnostic
         run: |
@@ -49,6 +49,13 @@ jobs:
           def report(tag,d,n=100):
               d.to_csv(O/(tag+'.csv'),index=False)
               print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          # Confirm dependency compatibility before fitting historical data.
+          from sklearn import __version__ as sklearn_version
+          assert sklearn_version=='1.7.2'
+          smoke=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+          smoke.fit(np.array([[-2.],[-1.],[1.],[2.]]),np.array([0,0,1,1]))
+          assert smoke.predict_proba(np.array([[1.]]))[0,1]>.5
+          print('LOGISTIC_DEPENDENCY_QA_PASS',sklearn_version,flush=True)
           features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
           emit('manifest',{'stage':'BURST02_FROZEN_RANKING_DEVELOPMENT','source_runs':[49204028804,49092802238],
           'source_artifact':16713683580,'cutoff':'2026-09-24',
