@@ -80,7 +80,7 @@ jobs:
               for _,t in g.groupby(['date','code']):
                   if t.late.nunique()!=2:continue
                   n+=1;changed+=int(t.below.nunique()==2)
-                  x=t[cols].to_numpy(float);y=t.r.to_numpy(float);x-=x.mean(axis=0);y-=y.mean()
+                  x=t[cols].to_numpy(float);y=t.r.to_numpy(float);x=x-x.mean(axis=0);y=y-y.mean()
                   A+=x.T@x/len(t);B+=x.T@y/len(t)
               rank=int(np.linalg.matrix_rank(A));cond=np.linalg.cond(A)
               effect=-float(np.linalg.solve(A,B)[-1]) if rank==6 and cond<=1e9 else None
