@@ -169,19 +169,41 @@ jobs:
               'VOL4':g.sort_values(['sigma20','code'],ascending=[False,True]).head(4)}
               for arm,j in arms.items():
                   n=len(j); B=j.b5.eq(1); NB=j.b5.eq(0); known=j.ret_known
-                  b=j.r5.where(known&B,0.).sum()/n; nb=j.r5.where(known&NB,0.).sum()/n
-                  unknown_b=j.r5.where(known&j.b5.isna(),0.).sum()/n
-                  cost=.00752*j.entry_ok.mean()
-                  np.testing.assert_allclose(b+nb+unknown_b-cost,j.net_zero.mean(),atol=1e-8,rtol=0)
+                  # Preserve original training targets and daily means, but perform
+                  # the attribution arithmetic in float64. The inherited r5 and
+                  # net_zero columns are float32; audit their rounding separately.
+                  gross=j.r5.fillna(0).to_numpy(dtype=np.float64)
+                  entered=j.entry_ok.to_numpy(dtype=bool)
+                  raw_net=gross-.00752*entered
+                  legacy=j.net_zero.to_numpy(dtype=np.float64)
+                  eps=np.finfo(j.net_zero.dtype).eps
+                  row_bound=eps*(np.abs(gross)+.00752*entered)+np.finfo(np.float64).eps
+                  assert np.all(np.abs(legacy-raw_net)<=row_bound)
+                  b=gross[(known&B).to_numpy(dtype=bool)].sum(dtype=np.float64)/n
+                  nb=gross[(known&NB).to_numpy(dtype=bool)].sum(dtype=np.float64)/n
+                  unknown_b=gross[(known&j.b5.isna()).to_numpy(dtype=bool)].sum(dtype=np.float64)/n
+                  cost=.00752*entered.mean()
+                  exact_mean=raw_net.mean(dtype=np.float64)
+                  np.testing.assert_allclose(b+nb+unknown_b-cost,exact_mean,atol=1e-12,rtol=0)
+                  legacy_mean=float(j.net_zero.mean())
+                  rounding_residual=legacy_mean-exact_mean
+                  # Conservative forward-error bound for n floating-point additions
+                  # and division, plus row-level subtraction rounding.
+                  assert (n+2)*eps<1
+                  gamma=(n+2)*eps/(1-(n+2)*eps)
+                  aggregate_bound=row_bound.mean()+gamma*np.abs(legacy).mean()+1e-12
+                  assert abs(rounding_residual)<=aggregate_bound
+                  np.testing.assert_allclose(b+nb+unknown_b-cost+rounding_residual,legacy_mean,atol=1e-12,rtol=0)
                   rows.append({'date':date,'arm':arm,'n':n,'B_known':int(j.b5.notna().sum()),'B_hits':int(B.sum()),
                   'entry':int(j.entry_ok.sum()),'known_return':int(known.sum()),
                   'entry_fail':int((~j.entry_ok).sum()),'exit_unknown':int((j.entry_ok&~known).sum()),
                   'B_return_known':int((B&known).sum()),'NB_return_known':int((NB&known).sum()),
-                  'board5':j.b5.mean(),'B_contribution':b,'NB_contribution':nb,'unknown_B_contribution':unknown_b,'cost':cost,
+                  'board5':j.b5.mean(),'B_contribution':b,'NB_contribution':nb,'unknown_B_contribution':unknown_b,'cost':cost,'rounding_residual':rounding_residual,
                   'net_zero':j.net_zero.mean(),'net_loss':j.net_loss.mean(),'net100':j.net100.mean(),
                   'down10':j.net_zero.le(-.1).mean(),'gross':j.r5.fillna(0).mean()})
                   selections.append(j.assign(arm=arm))
           m=pd.DataFrame(rows);sel=pd.concat(selections,ignore_index=True)
+          emit('ATTRIBUTION_PRECISION_QA_PASS',{'arm_days':len(m),'max_absolute_rounding_residual':float(m.rounding_residual.abs().max()),'training_targets_and_legacy_daily_means_unchanged':True})
           old=pd.read_csv('baseline/daily.csv');old.date=pd.to_datetime(old.date)
           assert m.date.nunique()==1154 and len(m)==4616
           for arm in ['MODEL4','POOL']:
