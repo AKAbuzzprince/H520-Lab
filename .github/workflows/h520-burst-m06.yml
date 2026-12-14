@@ -1,0 +1,179 @@
+name: H520 BURST-M06 overnight versus intraday shock
+on:
+  push:
+    paths: ['.github/workflows/h520-burst-m06.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-m05
+          run-id: 49218036222
+          github-token: ${{ github.token }}
+          path: m05
+      - uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: 49128732303
+          github-token: ${{ github.token }}
+          path: clean
+      - name: Frozen source verification
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in m05 clean; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow duckdb 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Pre-signal price response decomposition
+        run: |
+          set -euo pipefail
+          export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+          cat > out/research.py <<'PY'
+          import json,duckdb,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          base=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr','total21_60','total61_120','imbalance21_60','imbalance61_120','v12_day_return']
+          specs={'BASE':base,'GAP':base+['overnight_return']}
+          emit('manifest',{'stage':'BURST_M06_GAP_INTRADAY_DECOMPOSITION','source_runs':[49218036222,49128732303],
+          'source_artifacts':[16719118293,16682277244],'cutoff':str(cut.date()),
+          'question':'At equal observed daily return and conditional on original price path and historical extreme-event counts, does overnight versus intraday composition add information about the future upper versus lower closing-limit direction?',
+          'population':'M05 labels, original state7 and state3, fresh20 and complete historical features. Require same-code consecutive valid non-ST active daily observations in same V12 clean segment. Both future labels known. Same complete support for both models, >=20 feature-complete candidates per test date before outcome scoring. No new thresholds or selected portfolio.',
+          'features':'V12 day log return=ln(close_t/close_t-1); overnight=ln(open_t/close_t-1); intraday=ln(close_t/open_t). Exact additive closure required. Include V12 day return in both models to control total move, retain original g1 separately; disclose differences, do not overwrite. GAP adds only overnight; at fixed total, intraday is the complement. Observed price movement, not measured buy/sell flow.',
+          'labels':'Four mutually exclusive realized five-session upper/lower closing-limit event outcomes from frozen M05: neither=0, upper only=1, lower only=2, both=3. Multinomial logistic C=1 L2 lbfgs train-only scaling, two fixed models per state/year. Train 2021 onward, test 2023..2026; k+5 strictly before first test session. No fitting on outcome-conditioned subsample.',
+          'primary':'State7 direction log-loss on realized exclusive events, derived from joint probabilities p1/(p1+p2). Positive improvement=BASE loss minus GAP loss. >=250 dates with exclusive events, >=1000 such events, >=90% feature coverage of original test rows, >=95% label coverage; 60-session moving-block bootstrap on full calendar 10000 draws seed20261214, two-sided 95% CI. Conditional endpoint is retrospective diagnostic only, not trading score. Joint four-class log loss, marginal upper/lower/any-event losses and state3 secondary descriptive.',
+          'limits':'No independent holdout, no causality or proof of order-flow origin, no actual fills, no strategy optimization; prior STOP_BRANCH unchanged; CA-01 unchanged.'})
+          p=pd.read_parquet('m05/labels.parquet')
+          p.date=pd.to_datetime(p.date)
+          assert not p.duplicated(['code','date']).any() and p.date.max()<=cut
+          assert p.state.isin([3,7]).all() and p.history.eq('FRESH').all()
+          assert p.both_known.all() and p.upper.notna().all() and p.lower.notna().all()
+          assert p.upper.eq(p.b5).all()
+          assert np.isfinite(p[[x for x in base if x!='v12_day_return']].to_numpy(float)).all()
+          p[['code','date','k']].to_parquet(O/'keys.parquet',index=False)
+          c=duckdb.connect();c.execute("SET threads=4");c.execute("SET memory_limit='5GB'")
+          c.execute("""CREATE TEMP TABLE raw AS SELECT code,trade_date,k,clean_seg,strict_ok,tradestatus,isST,research_open,research_close
+          FROM read_parquet('clean/clean_candidate_v12.parquet')
+          WHERE trade_date BETWEEN DATE '2020-12-01' AND DATE '2026-09-24'""")
+          assert c.execute("SELECT count(*) FROM (SELECT code,k FROM raw GROUP BY 1,2 HAVING count(*)>1)").fetchone()[0]==0
+          cal=c.execute("SELECT DISTINCT k,trade_date FROM raw ORDER BY k").df()
+          cal.trade_date=pd.to_datetime(cal.trade_date)
+          assert cal.k.is_unique and cal.trade_date.is_unique and cal.trade_date.max()<=cut
+          f=c.execute("""WITH a AS (SELECT *,
+          coalesce(strict_ok AND tradestatus=1 AND isST=0 AND research_open>0 AND research_close>0
+          AND isfinite(research_open) AND isfinite(research_close),false) AS ok
+          FROM raw), w AS (SELECT *,lag(k) OVER s AS prev_k,lag(clean_seg) OVER s AS prev_seg,
+          lag(research_close) OVER s AS prev_close,lag(ok) OVER s AS prev_ok
+          FROM a WINDOW s AS(PARTITION BY code ORDER BY k)),
+          v AS (SELECT *,coalesce(ok AND prev_ok AND k-prev_k=1 AND clean_seg=prev_seg,false) AS m06_valid FROM w)
+          SELECT f.code,f.date,v.k AS m06_k,m06_valid,
+          CASE WHEN m06_valid THEN ln(research_close/prev_close) END AS v12_day_return,
+          CASE WHEN m06_valid THEN ln(research_open/prev_close) END AS overnight_return,
+          CASE WHEN m06_valid THEN ln(research_close/research_open) END AS intraday_return
+          FROM read_parquet('out/keys.parquet') f LEFT JOIN v ON f.code=v.code AND f.date=v.trade_date""").df()
+          f.date=pd.to_datetime(f.date)
+          assert len(f)==len(p) and set(p.columns).intersection(f.columns)=={'code','date'}
+          p=p.merge(f,on=['code','date'],validate='one_to_one')
+          assert p.m06_k.notna().all() and p.m06_k.eq(p.k).all()
+          p['m06_complete']=p.m06_valid.fillna(False)&np.isfinite(p[specs['GAP']+['intraday_return']].to_numpy(float,na_value=np.nan)).all(axis=1)
+          p['year']=p.date.dt.year
+          z=p[p.m06_complete].copy()
+          np.testing.assert_allclose(z.overnight_return+z.intraday_return,z.v12_day_return,rtol=0,atol=1e-12)
+          delta=(z.v12_day_return-z.g1).abs()
+          emit('PATH_CLOSURE_PASS',{'n':len(z),'max_additive_error':float((z.overnight_return+z.intraday_return-z.v12_day_return).abs().max()),
+          'original_g1_abs_difference_median':float(delta.median()),'original_g1_abs_difference_p99':float(delta.quantile(.99)),
+          'original_g1_abs_difference_max':float(delta.max())})
+          cv=p.groupby(['state','year']).agg(n=('code','size'),complete=('m06_complete','sum')).reset_index()
+          cv['coverage']=cv.complete/cv.n
+          report('FEATURE_COVERAGE',cv)
+          z['target']=z.upper.astype(int)+2*z.lower.astype(int)
+          assert z.target.isin([0,1,2,3]).all()
+          z.to_parquet(O/'features.parquet',index=False,compression='zstd')
+          rows=[];folds=[];pred=[]
+          for state in [7,3]:
+              a=z[z.state.eq(state)]
+              for yr in range(2023,2027):
+                  first=int(cal.loc[cal.trade_date.dt.year.eq(yr),'k'].min())
+                  tr=a[a.k.lt(first-5)].copy();te=a[a.year.eq(yr)].copy()
+                  assert len(tr)>1000 and len(te)>100 and tr.k.max()+5<first<=te.k.min()
+                  assert set(tr.target)=={0,1,2,3}
+                  te['eligible_date']=te.groupby('date').code.transform('size').ge(20)
+                  y=te.target.to_numpy(int)
+                  for name,fields in specs.items():
+                      scaler=StandardScaler()
+                      model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+                      model.fit(scaler.fit_transform(tr[fields].to_numpy(float)),tr.target.to_numpy(int))
+                      assert model.n_iter_.max()<1000 and np.array_equal(model.classes_,np.arange(4))
+                      pr=model.predict_proba(scaler.transform(te[fields].to_numpy(float)))
+                      assert np.isfinite(pr).all()
+                      np.testing.assert_allclose(pr.sum(axis=1),1,rtol=0,atol=1e-12)
+                      binary=lambda y,x: -(y*np.log(np.clip(x,1e-12,1-1e-12))+(1-y)*np.log1p(-np.clip(x,1e-12,1-1e-12)))
+                      loss={'joint':-np.log(np.clip(pr[np.arange(len(y)),y],1e-12,1)),
+                      'upper':binary(te.upper.to_numpy(float),pr[:,1]+pr[:,3]),
+                      'lower':binary(te.lower.to_numpy(float),pr[:,2]+pr[:,3]),
+                      'any_event':binary((y!=0).astype(float),1-pr[:,0]),
+                      'direction':binary((y==1).astype(float),pr[:,1]/np.maximum(pr[:,1]+pr[:,2],1e-300))}
+                      for ep,v in loss.items():
+                          valid=te.eligible_date.to_numpy(bool)
+                          if ep=='direction':valid=valid&np.isin(y,[1,2])
+                          j=pd.DataFrame({'date':te.date,'loss':v,'valid':valid})
+                          j=j[j.valid].groupby('date').agg(n=('loss','size'),logloss=('loss','mean')).reset_index()
+                          j['state']=state;j['model']=name;j['endpoint']=ep;rows.append(j)
+                      for k in range(4):te[name+'_p'+str(k)]=pr[:,k]
+                      folds.append({'state':state,'year':yr,'model':name,'train_n':len(tr),'test_n':len(te),
+                      'class_counts':json.dumps(tr.target.value_counts().sort_index().to_dict()),
+                      'coefficients':json.dumps(dict(zip(map(str,model.classes_),[dict(zip(fields,map(float,b))) for b in model.coef_])))})
+                  pred.append(te)
+          d=pd.concat(rows,ignore_index=True)
+          pd.concat(pred,ignore_index=True).to_parquet(O/'predictions.parquet',index=False,compression='zstd')
+          report('FOLDS',pd.DataFrame(folds),4);report('daily',d,4)
+          report('MODEL_SUMMARY',d.groupby(['state','endpoint','model']).agg(dates=('date','size'),events=('n','sum'),logloss=('logloss','mean')).reset_index())
+          dates=pd.DatetimeIndex(cal.loc[cal.trade_date.dt.year.ge(2023),'trade_date'])
+          N=len(dates);L=60;rng=np.random.default_rng(20261214)
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          result=[];annual=[]
+          for (state,ep),j in d.groupby(['state','endpoint']):
+              w=j.pivot(index='date',columns='model',values='logloss')
+              assert w.notna().all().all()
+              v=(w.BASE-w.GAP).reindex(dates).to_numpy(float)
+              a=v[ix];cnt=np.isfinite(a).sum(axis=1)
+              boot=np.divide(np.nansum(a,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              lo,hi=np.nanquantile(boot,[.025,.975])
+              n=int(j.loc[j.model.eq('BASE'),'n'].sum())
+              q=p[p.state.eq(state)&p.year.ge(2023)]
+              coverage=float(q.m06_complete.mean());label_coverage=float(q.both_known.mean())
+              support=bool(len(w)>=250 and n>=1000 and coverage>=.90 and label_coverage>=.95)
+              result.append({'state':state,'endpoint':ep,'dates':len(w),'events':n,'feature_coverage':coverage,'label_coverage':label_coverage,
+              'improvement':float(np.nanmean(v)),'lower95':lo,'upper95':hi,'support_pass':support,'positive_interval':bool(support and lo>0)})
+              for yr in range(2023,2027):
+                  a=v[dates.year==yr];annual.append({'state':state,'endpoint':ep,'year':yr,'days':int(np.isfinite(a).sum()),'improvement':float(np.nanmean(a))})
+          r=pd.DataFrame(result);report('PRIMARY_AND_CONTROLS',r);report('YEAR_SUMMARY',pd.DataFrame(annual))
+          q=r[r.state.eq(7)&r.endpoint.eq('direction')].iloc[0]
+          emit('STATUS',{'status':'BURST_M06_GAP_INTRADAY_DIAGNOSTIC_COMPLETE','primary_support_pass':bool(q.support_pass),
+          'overnight_composition_direction_increment_supported':bool(q.positive_interval),'causal_mechanism_identified':False,
+          'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED','cutoff':str(cut.date()),
+          'note':'Daily price composition only; no observed order flow. Reused development data. No account or fill validation.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt >/dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m06
+          path: out/
+          retention-days: 30
