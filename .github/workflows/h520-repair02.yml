@@ -1,0 +1,112 @@
+name: H520-REPAIR02 age-state continuation control
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-repair02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exit_replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - name: Prepare isolated experiment from immutable RD36 source
+        run: |
+          mkdir -p repair02
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('repair02',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('repair02/results.jsonl','w')")
+          extra=r'''
+          # Exploratory time-state interaction, motivated by REPAIR01.
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):
+              origin[int(I[e])].append(int(e))
+          frozen={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(bool(v) for v in frozen.values())==311 and sum(map(len,frozen.values()))==573
+          def decision(mode,age,c,m):
+              if age<5:return None
+              if mode=='OPEN6':return 'time_open6'
+              if age>=10:return 'time_open11'
+              if mode=='OPEN11':return None
+              if age==5:
+                  if not np.isfinite(m) or not np.isfinite(c):return 'unknown_state'
+                  if mode=='EXTEND_STRONG' and c<m:return 'weak_day5'
+                  if mode=='EXTEND_WEAK' and c>=m:return 'strong_day5'
+                  return None
+              return None
+          assert decision('EXTEND_STRONG',5,9,10)=='weak_day5'
+          assert decision('EXTEND_STRONG',5,10,10) is None
+          assert decision('EXTEND_WEAK',5,10,10)=='strong_day5'
+          assert decision('EXTEND_STRONG',10,20,10)=='time_open11'
+          def state_exit(mode,pos,k,ac,ma5,si):
+              age=k-pos['entry']+1
+              if mode in ('EXTEND_STRONG','EXTEND_WEAK') and age==5:pos['day5_seen']=True
+              if mode in ('EXTEND_STRONG','EXTEND_WEAK') and age>5 and not pos.get('day5_seen',False):
+                  return 'unknown_day5'
+              return decision(mode,age,ac[k],holding_ma20[si][k])
+          arms=('BASE5','OPEN6','OPEN11','EXTEND_STRONG','EXTEND_WEAK')
+          emit('REPAIR02_PROTOCOL',{'scope':'same reused 2025-01-02..2026-09-24 development, motivated by REPAIR01; no independent test','arms':arms,'primary':'EXTEND_STRONG vs OPEN6 and OPEN11; reverse gate EXTEND_WEAK as mechanism falsification; BASE5 original scheduled close benchmark, not same-timing comparison','execution':'at fifth holding close, close>=current adjusted MA20 admits continuation to tenth holding close, then next feasible open; otherwise next feasible open after day5. Reverse gate for control. OPEN6/OPEN11 are same-timing unconditional controls. STOP8 and ST/risk exits remain, 20-session fallback cap; invalid day5 => exit next known valid close then next feasible open. No lookahead or intraday execution claims. One slot fixed 20k, same lots, rank, costs, cooldown.','limits':'gate and age selected after REPAIR01 inspection, exploratory; no parameter search or promotion; 2025/26 resets and both costs, actual account paths differ; comparison does not isolate pure same-entry effect.'})
+          def replay(mode,beg,end,bps):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000;budget_policy=lambda k,eq,cap:cap
+              if mode!='BASE5':
+                  extra_exit_rules['STOP8']=lambda pos,k,ac,ma5,si:state_exit(mode,pos,k,ac,ma5,si)
+              try:return run('520',q,'REPAIR02',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5 if mode=='BASE5' else 20,False,False)
+              finally:
+                  extra_exit_rules.pop('STOP8',None);initial=20000.;cost_floor=0.;budget_policy=None
+          rows=[]
+          for period,beg,end in periods:
+              for bps in (50,20):
+                  ref=None;open6=None
+                  for mode in arms:
+                      z=replay(mode,beg,end,bps)
+                      if mode=='BASE5':
+                          ref=z
+                          if period=='FULL' and bps==50:assert abs(z['return']-1.5232678550344922)<1e-8 and z['sells']==76
+                          if period=='FULL' and bps==20:assert abs(z['return']-1.9174369802255526)<1e-8
+                      if mode=='OPEN6':open6=z
+                      ret=np.array([t['ret'] for t in z['trades']],float)
+                      d={k:z[k] for k in ('return','mdd','cagr252','buys','sells','avg_hold','avg_exposure','trade_win','trade_payoff','fees','ledger_hash','open_positions','stress_return','without_top_two_pnl_return','counters')}
+                      d.update(period=period,bps=bps,arm=mode,delta_return=z['return']-ref['return'],delta_open6=z['return']-open6['return'] if open6 else None,log_growth=float(np.log1p(z['return'])),mean_trade=float(ret.mean()) if len(ret) else None,tail10=int((ret>=.1).sum()),loss8=int((ret<=-.08).sum()),exit_reasons=dict(Counter(t['reason'] for t in z['trades'])))
+                      emit('REPAIR02_RESULT',d);rows.append(d)
+                      if period=='FULL':
+                          tr=pd.DataFrame(z['trades'])
+                          if len(tr):
+                              tr['entry_date']=dates[tr.entry.to_numpy(int)].strftime('%Y-%m-%d')
+                              tr['exit_date']=dates[tr.exit.to_numpy(int)].strftime('%Y-%m-%d')
+                          tr.to_csv(f'repair02/{mode}_{bps}_trades.csv',index=False)
+                          pd.DataFrame({'date':dates[beg:end+1],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'repair02/{mode}_{bps}_nav.csv',index=False)
+          pd.DataFrame(rows).to_csv('repair02/summary.csv',index=False)
+          emit('REPAIR02_COMPLETE',{'runs':len(rows),'status':'exploratory post-REPAIR01, not validation','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          final=code+'\n'+extra
+          compile(final,'repair02','exec')
+          Path('repair02/experiment.py').write_text(final)
+          print('REPAIR02_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned research data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy pandas requests
+      - name: Run conditional extension replay
+        run: python -u repair02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-repair02
+          path: repair02/
