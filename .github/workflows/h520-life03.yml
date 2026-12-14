@@ -1,0 +1,92 @@
+name: H520-LIFE03 recent temporal stability
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-life03.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-life01
+          run-id: 49348905806
+          github-token: ${{ github.token }}
+          path: input
+      - name: Recent chronological diagnostics
+        run: |
+          set -euo pipefail
+          mkdir -p life03
+          python -m pip install --disable-pip-version-check pandas numpy
+          cat > life03/experiment.py <<'PY'
+          import pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          p=list(Path('input').rglob('panel.csv.gz'));assert len(p)==1
+          df=pd.read_csv(p[0])
+          assert len(df)==38180 and df.state_date.max()<='2026-09-24'
+          assert not df.duplicated(['cohort','signal_k','code','state_date','h']).any()
+          df=df[df.h==3].copy()
+          # Period assignment is based on the signal, not the realized state or return.
+          # Conservatively embargo 24 exchange sessions before every internal split,
+          # covering the entire hypothetical 19-day path plus the max 5-day increment.
+          dates=df[['signal_k','signal_date']].drop_duplicates().sort_values('signal_k')
+          assert not dates.signal_k.duplicated().any()
+          cuts=['2025-07-01','2026-01-01','2026-07-01']
+          intervals=[('2025H1','2025-01-01','2025-07-01'),('2025H2','2025-07-01','2026-01-01'),('2026H1','2026-01-01','2026-07-01'),('2026Q3_PART','2026-07-01','2026-09-25')]
+          # first observed signal on or after a cut is an upper bound on its actual index.
+          # Use the last observed signal before the cut, minus 24, as a conservative bound.
+          bounds={x:int(dates.loc[dates.signal_date<x,'signal_k'].max())-24 for x in cuts}
+          emit('LIFE03_PROTOCOL',{'scope':'only already-used 2025..2026-09-24 LIFE01 artifact; no new price data, no sealed data','periods':intervals,'embargo':'exclude 24 signal-index sessions before internal boundary using last observed signal before cut; conservative, not a true holdout','primary':'fixed EARLY_MINUS_LATE_BELOW_ADVANTAGE from LIFE02, three-day outcome, report all four chronological slices and aggregate; equal signal-date weighting; min30 dates each cell; 20-session circular date bootstrap 3000 with 4-slice Bonferroni intervals; no threshold/period selection','secondary':'all original state means, first-board vs near-board support by slice, no new model or account replay; TOP primary, ALL and ACTUAL descriptive; small quarter likely insufficient; no claim independence'})
+          results=[];summ=[]
+          for cohort in ['TOP','ALL','ACTUAL']:
+              base=df[df.cohort==cohort]
+              for label,start,end in [('FULL','2025-01-01','2026-09-25')]+intervals:
+                  g=base[(base.signal_date>=start)&(base.signal_date<end)]
+                  if end in bounds:g=g[g.signal_k<=bounds[end]]
+                  if g.empty:
+                      emit('LIFE03_EMPTY',{'cohort':cohort,'period':label});continue
+                  lo=int(g.signal_k.min());hi=int(g.signal_k.max());N=hi-lo+1
+                  for (age,state),t in g.groupby(['age_band','state']):
+                      v=t.groupby('signal_k').hold_increment.mean()
+                      d={'cohort':cohort,'period':label,'age':age,'state':state,'dates':len(v),'mean':float(v.mean()),'median':float(v.median())};summ.append(d)
+                      if cohort=='TOP':emit('LIFE03_STATE',d)
+                  a=np.full((4,N),np.nan)
+                  for j,(age,state) in enumerate([('01_03','WAIT_BELOW'),('01_03','WAIT_ABOVE'),('04_05','WAIT_BELOW'),('04_05','WAIT_ABOVE')]):
+                      v=g[(g.age_band==age)&(g.state==state)].groupby('signal_k').hold_increment.mean()
+                      a[j,v.index.to_numpy(int)-lo]=v
+                  ok=np.isfinite(a);val=np.nan_to_num(a)
+                  support=ok.sum(axis=1).tolist()
+                  def calc(w):
+                      n=ok@w
+                      if (n==0).any():return None
+                      x=val@w/n
+                      return float(x[0]-x[1]-x[2]+x[3])
+                  point=calc(np.ones(N));draw=[]
+                  if min(support)>=30 and cohort=='TOP':
+                      rng=np.random.default_rng(52093)
+                      for _ in range(3000):
+                          ii=(rng.integers(0,N,size=int(np.ceil(N/20)))[:,None]+np.arange(20)).ravel()[:N]%N
+                          z=calc(np.bincount(ii,minlength=N))
+                          if z is not None:draw.append(z)
+                  q=[.00625,.99375] if label!='FULL' else [.025,.975]
+                  board=g[g.state=='BOARD_FIRST'].signal_k.nunique()
+                  near=g[g.state=='NEAR_BOARD_FIRST'].signal_k.nunique()
+                  d={'cohort':cohort,'period':label,'effect':point,'support':support,'support_pass':min(support)>=30,'ci':np.quantile(draw,q).tolist() if len(draw)>=2850 else None,'bootstrap_valid':len(draw),'first_board_dates':int(board),'first_near_dates':int(near)}
+                  results.append(d);emit('LIFE03_RESULT',d)
+          pd.DataFrame(results).to_csv('life03/results.csv',index=False)
+          pd.DataFrame(summ).to_csv('life03/states.csv',index=False)
+          emit('LIFE03_COMPLETE',{'results':len(results),'status':'recent historical diagnostic only'})
+          PY
+          python -m py_compile life03/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u life03/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-life03
+          path: life03/
