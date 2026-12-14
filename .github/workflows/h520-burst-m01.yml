@@ -1,0 +1,285 @@
+name: H520 BURST-M01 predictive information attribution
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-m01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst01
+          run-id: 49204028804
+          github-token: ${{ github.token }}
+          path: burst
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst02-ranking
+          run-id: 49207307985
+          github-token: ${{ github.token }}
+          path: baseline
+      - name: Verify frozen inputs
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          for p in burst baseline; do (cd "$p" && sha256sum -c SHA256SUMS.txt) > "out/${p}_verification.txt"; done
+          sha256sum -c burst/reset03a_input_sha256.txt > out/reset03a_verification.txt
+          find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset_input_sha256.txt
+          test "$(find prior -name events.parquet | wc -l)" = 5
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow 'scikit-learn==1.7.2'
+          python -m pip freeze > out/environment.txt
+      - name: Chronological pre-board predictive diagnostic
+        run: |
+          set -euo pipefail
+          export OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+          cat > out/research.py <<'PY'
+          import json,math,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score,brier_score_loss
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          # Confirm dependency compatibility before fitting historical data.
+          from sklearn import __version__ as sklearn_version
+          assert sklearn_version=='1.7.2'
+          smoke=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+          smoke.fit(np.array([[-2.],[-1.],[1.],[2.]]),np.array([0,0,1,1]))
+          assert smoke.predict_proba(np.array([[1.]]))[0,1]>.5
+          print('LOGISTIC_DEPENDENCY_QA_PASS',sklearn_version,flush=True)
+          features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          # Mechanism diagnostics only; no economic strategy reopening.
+          families={'SIZE_LIQUIDITY':['logcap','logamt20','turn20'],
+                    'RISK':['sigma20','down20'],
+                    'PRICE_PATH':['g1','g5','g20','g60','room60'],
+                    'VOLUME_CHANGE':['vr']}
+          names=list(families)
+          assert set(sum(families.values(),[]))==set(features)
+          masks=list(range(16))
+          emit('manifest',{'stage':'BURST_M01_PREDICTIVE_INFORMATION_ATTRIBUTION',
+          'source_runs':[49204028804,49092802238,49207307985],'cutoff':'2026-09-24',
+          'decision':'Existing BURST-D1 STOP_BRANCH unchanged; research only, no threshold/model selection, no account backtest or trading recommendation.',
+          'question':'Which of the original feature families supply out-of-sample-within-development predictive information for future closing limit-up, and is it specific to H520? Information attribution, not causal order-flow identification.',
+          'families':families,'rationale':'Keep inferred cap, turnover and amount together because of mechanical and statistical overlap. Risk includes downside volatility. Price path contains past directional returns and distance to recent high. Volume change contains past VOL5/VOL20 ratio.',
+          'population':'BURST01 fixed nonboard signal and cross-state cooldown10, same complete 11-feature support for every subset. State7 and state3 trained separately. Annual expanding 2017 onward, test 2021..2026. k+5<first test session. Same C=1 L2 logistic, standardize within train, all 16 family subsets exhaustively for attribution, intercept-only train prevalence. Never pick best subset.',
+          'evaluation':'Mature dates with >=20 eligible rows and all b5 labels known (report any excluded dates; original state7 replay 1154 days required). Score whole candidate set before evaluating labels. Ranking same capacity top4 and floor(N/5), code tie-break. Empty subset ranking baseline is expected random selection = observed daily pool fraction, not code-biased top4. Proper score loss = -mean(log p(y)) clipped 1e-12, Brier; date equal. AP/AUC annual record-weight descriptive.',
+          'primary':'Exact 4-family Shapley decomposition of held-out-in-development daily log-loss improvement over annual training prevalence. Each subset trained separately. Four 60-session block bootstrap 98.75% intervals (Bonferroni family95), 10000 draws seed20261214, dates without support remain missing. Also top4/top20 board incidence and Brier Shapley descriptive; report leave-family-out deltas and family-alone effects, signs/year. No coefficient interpreted causally.',
+          'conditional':'Same-date risk+size-liquidity baseline score quintiles (mask3); within each quintile, split top/bottom equal floor(n/2) by full logit minus mask3 logit. Pool daily equal-half differences and baseline feature standardized mean differences. This is score-stratified association, not exact matching on all controls; report balance and overlap. No change based on outcome. Compare upper/downside 10% terminal quote incidence with missing denominators explicit, not intraday paths.',
+          'ordinary':'State3 separate model and Shapley, descriptive and shared-date comparison, no causal interpretation of state difference. Prior states and market mix differ.',
+          'limits':'No strict first-board washout (b5 any future close-limit event), no trader identity, no order flow or news. Quote chain and historical security identity not independently certified. Reused development data, no independent validation. CA-01 unchanged.'})
+          cols=['code','date','state','label','entry','turn20','g5','vr','r5','m5','b1','b3','b5','b10','pair10','cooldown10','k']
+          d=pd.read_parquet('burst/burst_panel.parquet',columns=cols)
+          d.date=pd.to_datetime(d.date)
+          assert len(d)==2433611 and d.date.max()<=cut and not d.duplicated(['code','date']).any()
+          p=d[d.state.isin([3,7])&d.cooldown10].copy()
+          assert len(p)==493172 and len(p[p.state.eq(7)])==268910
+          assert int(p.loc[p.state.eq(7),'b5'].eq(1).sum())==12772
+          calendar=d[['k','date']].drop_duplicates().sort_values('k')
+          assert calendar.k.is_unique and calendar.date.is_unique
+          del d
+          extra=[f for f in features if f not in p.columns]
+          fs=sorted(Path('prior').rglob('events.parquet'));assert len(fs)==5
+          q=pd.concat([pd.read_parquet(f,columns=['code','date','state']+extra) for f in fs],ignore_index=True)
+          q=q[q.state.isin([3,7])]
+          q.date=pd.to_datetime(q.date)
+          assert not q.duplicated(['code','date','state']).any()
+          p=p.merge(q,on=['code','date','state'],how='left',validate='one_to_one')
+          del q
+          p['feature_ok']=np.isfinite(p[features].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          p['year']=p.date.dt.year
+          coverage=p.groupby(['state','year']).agg(n=('code','size'),feature_ok=('feature_ok','sum')).reset_index()
+          coverage['coverage']=coverage.feature_ok/coverage.n
+          report('FEATURE_COVERAGE',coverage)
+          z=p[p.feature_ok].copy()
+          assert z.entry.notna().all()
+          z['entry_ok']=z.entry.astype(bool)
+          z['ret_known']=np.isfinite(z.r5.to_numpy(dtype=float,na_value=np.nan))
+          z['net_zero']=np.where(z.entry_ok,z.r5.fillna(0)-.00752,0.)
+          assert not (z.ret_known&~z.entry_ok).any()
+          del p
+          def ff(mask):
+              keep=set(f for i,n in enumerate(names) if mask&(1<<i) for f in families[n])
+              return [f for f in features if f in keep]
+          folds=[];coefs=[];pred=[]
+          for state in [7,3]:
+              zz=z[z.state.eq(state)]
+              for yr in range(2021,2027):
+                  test=zz[zz.year.eq(yr)].copy()
+                  first=int(calendar[calendar.date.dt.year.eq(yr)].k.min())
+                  train=zz[zz.k.lt(first-5)&zz.b5.notna()&zz.m5].copy()
+                  assert len(train)>1000 and train.b5.nunique()==2 and len(test)>0
+                  assert train.k.max()+5<first<=test.k.min()
+                  for mask in masks:
+                      fields=ff(mask);col=f'p{mask:02d}'
+                      if mask==0:
+                          test[col]=float(train.b5.mean())
+                      else:
+                          scaler=StandardScaler()
+                          model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+                          model.fit(scaler.fit_transform(train[fields].to_numpy(float)),train.b5.to_numpy(int))
+                          assert model.n_iter_.max()<1000
+                          test[col]=model.predict_proba(scaler.transform(test[fields].to_numpy(float)))[:,1]
+                          for name,beta in zip(fields,model.coef_[0]):
+                              coefs.append({'state':state,'year':yr,'mask':mask,'feature':name,'coef':float(beta)})
+                      known=test[test.b5.notna()&test.m5]
+                      folds.append({'state':state,'year':yr,'mask':mask,'train_n':len(train),'test_n':len(test),'known_n':len(known),
+                      'AP':average_precision_score(known.b5,known[col]),'AUC':roc_auc_score(known.b5,known[col]),'brier':brier_score_loss(known.b5,known[col])})
+                  pred.append(test)
+                  print('FOLD_COMPLETE',state,yr,len(train),len(test),flush=True)
+          x=pd.concat(pred,ignore_index=True)
+          report('fold_metrics',pd.DataFrame(folds),8);report('coefficients',pd.DataFrame(coefs),8)
+          x.to_parquet(O/'predictions.parquet',index=False,compression='zstd')
+          dates=pd.DatetimeIndex(calendar.loc[calendar.date.dt.year.ge(2021),'date'])
+          maxk=int(calendar.k.max())
+          # Original full-model selection replay precedes attribution.
+          original=pd.read_parquet('baseline/selection_panel.parquet')
+          original.date=pd.to_datetime(original.date)
+          original=original[original.arm.eq('MODEL4')&original.m5].sort_values(['date','code']).reset_index(drop=True)
+          rows=[];conditional=[];replay=[];coverage_days=[];membership=[]
+          def outcomes(j):
+              r=j.r5.dropna()
+              return {'board5':j.b5.mean(),'board1':j.b1.mean(),'board3':j.b3.mean(),'board10':j.b10.mean(),'pair10':j.pair10.mean(),
+                      'ret_known':int(r.size),'upper_terminal10':r.ge(.10).mean(),'lower_terminal10':r.le(-.10).mean(),'net_zero':j.net_zero.mean(),
+                      'entry_rate':j.entry_ok.mean(),'n':len(j)}
+          for (state,date),g in x.groupby(['state','date'],sort=True):
+              assert g.k.nunique()==1
+              if len(g)<20 or int(g.k.iloc[0])+5>maxk:continue
+              assert g.m5.all()
+              coverage_days.append({'state':state,'date':date,'n':len(g),'known':int(g.b5.notna().sum())})
+              if not g.b5.notna().all():continue
+              y=g.b5.to_numpy(dtype=float); n=len(g)//5
+              pool=outcomes(g)
+              for mask in masks:
+                  col=f'p{mask:02d}'
+                  pr=np.clip(g[col].to_numpy(dtype=float),1e-12,1-1e-12)
+                  loss=float(np.mean(-(y*np.log(pr)+(1-y)*np.log1p(-pr))))
+                  brier=float(np.mean((y-pr)**2))
+                  if mask==0:
+                      t4=pool;t20=pool
+                  else:
+                      a=g.sort_values([col,'code'],ascending=[False,True])
+                      t4=outcomes(a.head(4));t20=outcomes(a.head(n))
+                      if mask==15 and state==7:replay.append(a.head(4)[['date','code','p15']])
+                      if mask in [1,2,3,4,8,15]:
+                          membership.append(a.head(4)[['state','date','code','b5','r5']].assign(mask=mask))
+                  rows.append({'state':state,'date':date,'mask':mask,'n':len(g),'logloss':loss,'brier':brier,
+                  'hit4':t4['board5'],'hit20':t20['board5'],'hit1_4':t4['board1'],'hit3_4':t4['board3'],'hit10_4':t4['board10'],
+                  'pair10_4':t4['pair10'],'upper10_4':t4['upper_terminal10'],'lower10_4':t4['lower_terminal10'],
+                  'ret_known4':t4['ret_known'],'n4':t4['n'],'net_zero4':t4['net_zero'],'entry_rate4':t4['entry_rate']})
+              # Stratify using size/liquidity/risk-only predictions, not labels.
+              h=g.sort_values(['p03','code']).copy()
+              h['stratum']=np.arange(len(h))*5//len(h)
+              full=np.clip(h.p15.to_numpy(float),1e-12,1-1e-12)
+              base=np.clip(h.p03.to_numpy(float),1e-12,1-1e-12)
+              h['increment']=np.log(full/(1-full))-np.log(base/(1-base))
+              highs=[];lows=[]
+              for _,v in h.groupby('stratum'):
+                  nn=len(v)//2
+                  vv=v.sort_values(['increment','code'],ascending=[False,True])
+                  highs.append(vv.head(nn));lows.append(vv.tail(nn))
+              hi=pd.concat(highs);lo=pd.concat(lows);assert len(hi)==len(lo) and not set(hi.code)&set(lo.code)
+              oh=outcomes(hi);ol=outcomes(lo)
+              rec={'state':state,'date':date,'eligible':len(h),'n_each':len(hi),
+                   'high_board5':oh['board5'],'low_board5':ol['board5'],'board_difference':oh['board5']-ol['board5'],
+                   'high_upper10':oh['upper_terminal10'],'low_upper10':ol['upper_terminal10'],
+                   'high_lower10':oh['lower_terminal10'],'low_lower10':ol['lower_terminal10'],
+                   'high_return_coverage':oh['ret_known']/oh['n'],'low_return_coverage':ol['ret_known']/ol['n']}
+              for f in families['SIZE_LIQUIDITY']+families['RISK']+['p03']:
+                  den=float(h[f].std(ddof=0));rec['smd_'+f]=float((hi[f].mean()-lo[f].mean())/den) if den>0 else 0.
+              conditional.append(rec)
+          m=pd.DataFrame(rows);cd=pd.DataFrame(coverage_days);cn=pd.DataFrame(conditional)
+          assert not m.duplicated(['state','date','mask']).any()
+          r=pd.concat(replay,ignore_index=True).sort_values(['date','code']).reset_index(drop=True)
+          assert len(r)==len(original)==4616
+          assert original[['date','code']].equals(r[['date','code']])
+          np.testing.assert_allclose(original.score,r.p15,atol=1e-10,rtol=0)
+          emit('BASELINE_REPLAY_PASS',{'dates':r.date.nunique(),'seats':len(r),'max_score_error':float(np.abs(original.score-r.p15).max())})
+          report('DATE_SUPPORT',cd.groupby('state').agg(eligible_dates=('date','size'),rows=('n','sum'),known=('known','sum'),complete_dates=('known',lambda a:int((a==cd.loc[a.index,'n']).sum()))).reset_index())
+          pd.concat(membership,ignore_index=True).to_parquet(O/'selected_keys.parquet',index=False,compression='zstd')
+          report('daily_subset',m,4);report('daily_conditional',cn,4)
+          sm=m.groupby(['state','mask']).mean(numeric_only=True).reset_index()
+          sm['families']=sm['mask'].map(lambda t:'+'.join(names[i] for i in range(4) if t&(1<<i)) or 'EMPTY')
+          report('SUBSET_SUMMARY',sm,32)
+          rng=np.random.default_rng(20261214);N=len(dates);L=60
+          ix=(rng.integers(0,N-L+1,size=(10000,(N+L-1)//L))[:,:,None]+np.arange(L)).reshape(10000,-1)[:,:N]
+          def interval(v,alpha=.05):
+              zz=v[ix];cnt=np.isfinite(zz).sum(axis=1)
+              avg=np.divide(np.nansum(zz,axis=1),cnt,out=np.full(len(cnt),np.nan),where=cnt>0)
+              return np.nanquantile(avg,[alpha/2,1-alpha/2])
+          daily_phi=[];summary=[];annual=[]
+          for state in [7,3]:
+              for metric in ['logloss','brier','hit4','hit20']:
+                  w=m[m.state.eq(state)].pivot(index='date',columns='mask',values=metric).sort_index()
+                  assert w.notna().all().all() and len(w)>=60
+                  # Positive means improved prediction, i.e. reduction for proper losses.
+                  v=-w if metric in ['logloss','brier'] else w
+                  phis={}
+                  for i,n in enumerate(names):
+                      phi=sum((math.factorial(mask.bit_count())*math.factorial(3-mask.bit_count())/math.factorial(4))*(v[mask|(1<<i)]-v[mask])
+                          for mask in masks if not mask&(1<<i))
+                      phis[n]=phi
+                      vv=phi.reindex(dates).to_numpy(float)
+                      lo,hi=interval(vv,.05/4 if state==7 and metric=='logloss' else .05)
+                      total=float((v[15]-v[0]).mean())
+                      summary.append({'state':state,'metric':metric,'family':n,'dates':len(w),
+                      'shapley':float(phi.mean()),'lower':float(lo),'upper':float(hi),'total_improvement':total,
+                      'share_of_total':float(phi.mean()/total) if abs(total)>1e-12 else np.nan,
+                      'alone':float((v[1<<i]-v[0]).mean()),'leave_family_out':float((v[15]-v[15^(1<<i)]).mean())})
+                      daily_phi.append(pd.DataFrame({'state':state,'date':phi.index,'metric':metric,'family':n,'phi':phi.to_numpy()}))
+                      for yr in range(2021,2027):
+                          aa=phi[phi.index.year==yr];annual.append({'state':state,'metric':metric,'family':n,'year':yr,'days':len(aa),'shapley':aa.mean()})
+                  np.testing.assert_allclose(sum(phis.values()).to_numpy(),(v[15]-v[0]).to_numpy(),atol=1e-12,rtol=0)
+          ss=pd.DataFrame(summary);report('SHAPLEY',ss,32)
+          report('SHAPLEY_YEAR',pd.DataFrame(annual),192)
+          pd.concat(daily_phi,ignore_index=True).to_parquet(O/'daily_shapley.parquet',index=False,compression='zstd')
+          cr=[]
+          for state in [7,3]:
+              j=cn[cn.state.eq(state)].set_index('date')
+              v=j.board_difference.reindex(dates).to_numpy(float)
+              lo,hi=interval(v)
+              rec={'state':state,'dates':len(j),'seat_support':float(2*j.n_each.sum()/j.eligible.sum()),
+                   'high_board5':j.high_board5.mean(),'low_board5':j.low_board5.mean(),'difference':j.board_difference.mean(),
+                   'lower95':lo,'upper95':hi,'high_upper10':j.high_upper10.mean(),'low_upper10':j.low_upper10.mean(),
+                   'high_lower10':j.high_lower10.mean(),'low_lower10':j.low_lower10.mean(),
+                   'high_return_coverage':j.high_return_coverage.mean(),'low_return_coverage':j.low_return_coverage.mean()}
+              for k in [f for f in j.columns if f.startswith('smd_')]:
+                  rec['mean_'+k]=j[k].mean();rec['mean_abs_'+k]=j[k].abs().mean()
+              cr.append(rec)
+          report('CONDITIONAL_ASSOCIATION',pd.DataFrame(cr))
+          # Shared dates compare state-specific full model and risk baseline only.
+          shared=[]
+          for mask in [0,3,15]:
+              ww=m[m['mask'].eq(mask)].pivot(index='date',columns='state',values='hit4').dropna()
+              shared.append({'mask':mask,'shared_dates':len(ww),'h520':ww[7].mean(),'ordinary':ww[3].mean(),'difference':(ww[7]-ww[3]).mean()})
+          report('STATE_SHARED_DATES',pd.DataFrame(shared))
+          emit('STATUS',{'status':'BURST_M01_ATTRIBUTION_COMPLETE','baseline_replayed':True,'causal_mechanism_identified':False,
+          'alpha_validated':False,'strategy_branch':'STOP_BRANCH_UNCHANGED','account_backtests':0,'cutoff':str(cut.date()),
+          'note':'Family Shapley and conditional scores identify predictive information within the frozen model class only. No independent holdout, no actual flow/catalyst identification.'})
+          PY
+          python -m py_compile out/research.py
+          python -u out/research.py
+          rm -rf out/__pycache__
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt > /dev/null)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-m01
+          path: out/
+          retention-days: 30
