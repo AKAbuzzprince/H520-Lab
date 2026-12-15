@@ -189,6 +189,17 @@ jobs:
               report['consensus_code']=sel[0]['code'] if sel and sh and sel[0]['code']==sh[0]['code'] and sh[0]['shallow_depth'] is not None else None
               report['input_codes']=codes
               report['session_dates']=dates[-90:]
+              # Calendar only: no future price/return queries.
+              report['next_session']=None
+              report['future_sessions']=[]
+              try:
+                  fc=read(bs.query_trade_dates(start_date=(d+timedelta(days=1)).isoformat(),end_date=(d+timedelta(days=30)).isoformat()))
+                  fd=fc.loc[fc.is_trading_day=='1','calendar_date'].tolist()
+                  if fd and fd==sorted(set(fd)) and all(v>d.isoformat() for v in fd):
+                      report['next_session']=fd[0]
+                      report['future_sessions']=fd
+              except Exception:
+                  pass
               report['shallow_scope']='frozen operational challenger; missing depth ranks last; manual cohort; not INTERACT01 scoring'
               print('SHALLOW_OBSERVATION '+json.dumps({'date':d,'ranks':[{'code':x['code'],'depth':x['shallow_depth'],'peak':x['shallow_peak_date'],'trough':x['shallow_trough_date'],'status':x['shallow_status'],'raw_sha256':x['raw_sha256'],'factor_sha256':x['factor_sha256']} for x in sh],'prospective_credit':False},ensure_ascii=False,allow_nan=False),flush=True)
               report.update(turn20_median=tm,room60_median=rm,first_stage=[x['code'] for x in h],ranked_shadow_candidates=[x['code'] for x in sel],evaluated=True,ranking_available=True,status='SHADOW_ONLY_NOT_CERTIFIED',reason='daily observation only; manual cohort; provider history not independently certified',display_message='日常观察筛选完成；不是正式前瞻信号。')
