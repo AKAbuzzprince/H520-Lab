@@ -1,0 +1,12 @@
+(function(root,factory){const x=factory();if(typeof module==="object"&&module.exports)module.exports=x;else root.S25=x})(typeof globalThis!=="undefined"?globalThis:this,function(){
+const valid=c=>/^(60[0135]|00[0-3])\d{3}$/.test(c);
+function codes(s){return [...new Set((String(s).normalize("NFKC").match(/(?<!\d)\d{6}(?!\d)/g)||[]).filter(valid))]}
+const fee=(v,s=false,bps=50)=>Math.max(v*bps/10000,Math.max(5,v*.0003)+v*(.00051+(s?.0005:0)));
+function plan(cash,close,upper){if(![cash,close,upper].every(Number.isFinite)||cash<0||close<=0||upper<=0||Math.abs(upper*100-Math.round(upper*100))>1e-7)return null;const limit=Math.min(Math.floor(close*110+.50000001)/100,upper),budget=cash*.25;let qty=Math.floor(budget/(limit*100))*100;while(qty>0&&qty*limit+fee(qty*limit)>budget+1e-8)qty-=100;return {limit,qty,budget}}
+function stop(entry,mark){return Number.isFinite(entry)&&entry>0&&Number.isFinite(mark)&&mark>0&&mark/entry-1<=-.04+1e-12}
+function exitStatus(p,dates,date,row){if(!p)return {label:"空仓"};if(!row||row.code.replace(/^\w+\./,"")!==p.code||!dates.includes(p.date)||!dates.includes(date)||date<p.date||!Number.isFinite(row.adjusted_close)||row.adjusted_close<=0||!Number.isFinite(row.adjust_factor)||row.adjust_factor<=0||row.current_bridge)return {label:"数据待核验"};let n=dates.indexOf(date)-dates.indexOf(p.date)+1;if(n<1)return {label:"日期待核验"};let ret=row.adjusted_close/p.entryAdj-1;let reason=p.pending||((row.is_st&&n>=1)?"ST":n<5&&stop(p.entryAdj,row.adjusted_close)?"STOP4":n>=5?"TIME5":null);return {n,ret,reason,label:reason?(reason==="TIME5"?"到期：核对预先委托；未成交顺延":"退出待执行"):(n===4?"明日第五日收盘竞价":"继续持有")}}
+function newLedger(){return {cash:20000,peak:20000,nav:20000,paused:false,position:null,events:[]}}
+function load(raw){if(!raw)return newLedger();const v=JSON.parse(raw);if(!v||!Number.isFinite(v.cash)||v.cash<0||!Number.isFinite(v.peak)||v.peak<=0||!Number.isFinite(v.nav)||!Array.isArray(v.events)||typeof v.paused!=="boolean")throw Error("本地账本损坏，停止操作");if(v.position&&(!valid(v.position.code)||!Number.isFinite(v.position.entryAdj)||v.position.entryAdj<=0||!Number.isInteger(v.position.qty)||v.position.qty<=0||v.position.qty%100||!Number.isFinite(v.position.cost)||v.position.cost<=0))throw Error("持仓数据损坏");return v}
+function mark(v,price){if(!v.position||!Number.isFinite(price)||price<=0)return;v.nav=v.cash+v.position.cost*price/v.position.entryAdj;v.peak=Math.max(v.peak,v.nav);if(1-v.nav/v.peak>=.1-1e-12)v.paused=true}
+return {valid,codes,fee,plan,stop,exitStatus,newLedger,load,mark}
+});
