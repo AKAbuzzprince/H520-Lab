@@ -1,0 +1,132 @@
+name: H520-BURST-CAT01 S00 blind catalyst source pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-cat01-s00.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source_audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Bounded announcement source pilot
+        run: |
+          set -euo pipefail
+          mkdir -p out/pages out/pdfs out/text
+          python -m pip install --disable-pip-version-check requests pandas pymupdf
+          cat > out/source.py <<'PY'
+          import datetime as dt,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urljoin,urlparse
+          from zoneinfo import ZoneInfo
+          import requests,pandas as pd,fitz
+          O=Path('out');CUTOFF=dt.date(2026,9,24)
+          BASE='https://www.cninfo.com.cn';STATIC='https://static.cninfo.com.cn/'
+          CN=ZoneInfo('Asia/Shanghai')
+          def emit(tag,d):
+              print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+              (O/(tag+'.json')).write_text(json.dumps(d,ensure_ascii=False,indent=2))
+          emit('CAT01_PROTOCOL',{'status':'SOURCE_PILOT_ONLY','hypothesis':'explicit upward revision of a previously published profit forecast may add directional information to BURST intensity; independent from 520 first. Later test upward vs downward revisions as negative control, matched on decision day, volatility, turnover and market cap where PIT available. No prices or labels in S00.','scope':'fixed January windows 2024,2025,2026, SSE and SZSE; metadata keyword 业绩预告修正 is retrieval aid only; not a full census; no data later than 2026-09-24','pilot':'up to 2 deterministic hash-sampled mainboard notices per year-market cell; inspect original files and raw timestamp/date consistency, do not infer direction or first-public time from title. Later require prior guidance, same fiscal period and metric, correction chain, independent source reconciliation.','request_limit':120,'minimum_spacing_seconds':1,'no_access_bypass':True,'no_price_data':True})
+          s=requests.Session();s.headers.update({'User-Agent':'H520-CAT01/1.0 (bounded public disclosure source audit)','Referer':BASE+'/new/commonUrl/pageOfSearch?url=disclosure/list/search','Origin':BASE})
+          calls=0;last=0.;errors=[];audit=[];hits={};halt=None
+          class Stop(Exception):pass
+          def req(method,url,**kw):
+              global calls,last
+              if calls>=120:raise Stop('request_budget_exhausted')
+              time.sleep(max(0,1-(time.monotonic()-last)));calls+=1;last=time.monotonic()
+              r=s.request(method,url,timeout=(15,40),**kw)
+              if r.status_code in (401,403,429):raise Stop('http_'+str(r.status_code))
+              r.raise_for_status()
+              return r
+          def norm(a,lo,hi,col):
+              aid=str(a.get('announcementId') or '').strip()
+              code=str(a.get('secCode') or '').strip()
+              title=re.sub(r'<[^>]+>','',str(a.get('announcementTitle') or '')).strip()
+              path=str(a.get('adjunctUrl') or '')
+              m=re.search(r'/(\d{4}-\d{2}-\d{2})/','/'+path.lstrip('/'))
+              day=m.group(1) if m else None
+              try:stamp=dt.datetime.fromtimestamp(int(a.get('announcementTime'))/1000,CN).isoformat()
+              except (TypeError,ValueError,OverflowError):stamp=None
+              observed=[dt.date.fromisoformat(x) for x in [day,stamp[:10] if stamp else None] if x]
+              if not observed or max(observed)>CUTOFF:raise Stop('unbounded_or_post_cutoff_record')
+              if any(x<lo-dt.timedelta(days=1) or x>hi+dt.timedelta(days=1) for x in observed):raise ValueError('window_mismatch')
+              url=urljoin(STATIC,path)
+              if not aid or not title or not path or urlparse(url).scheme!='https' or urlparse(url).hostname!='static.cninfo.com.cn':raise ValueError('invalid_metadata')
+              return {'id':aid,'code':code,'org_id':str(a.get('orgId') or ''),'title':title,'url':url,'url_date':day,'timestamp_cn':stamp,'raw_timestamp':str(a.get('announcementTime')),'year':lo.year,'market':col,'mainboard':bool(re.fullmatch(r'(600|601|603|605|000|001|002|003)\d{3}',code)),'raw_metadata':json.dumps(a,ensure_ascii=False,sort_keys=True)}
+          def scan(col,lo,hi):
+              page=1;local={};expected=None
+              while True:
+                  payload={'pageNum':page,'pageSize':30,'column':col,'tabName':'fulltext','plate':'','stock':'','searchkey':'业绩预告修正','secid':'','category':'','trade':'','seDate':f'{lo}~{hi}','sortName':'announcementTime','sortType':'asc','isHLtitle':'true'}
+                  r=req('POST',BASE+'/new/hisAnnouncement/query',data=payload);j=r.json()
+                  if 'announcements' not in j or 'hasMore' not in j:raise ValueError('source_schema')
+                  rows=j['announcements'] or [];more=j['hasMore'] in (True,1,'true')
+                  if j['hasMore'] not in (True,False,0,1,'true','false'):raise ValueError('has_more_schema')
+                  total=j.get('totalAnnouncement',j.get('totalRecordNum'));total=int(total) if total is not None else None
+                  vals=[norm(a,lo,hi,col) for a in rows]
+                  if page==1 and total is not None and total>900:
+                      if lo==hi:raise ValueError('daily_pagination_cap')
+                      mid=lo+(hi-lo)//2;scan(col,lo,mid);scan(col,mid+dt.timedelta(days=1),hi);return
+                  if page==1:expected=total
+                  elif total is not None and total!=expected:raise ValueError('changing_total')
+                  if more and not vals:raise ValueError('empty_nonterminal')
+                  for v in vals:
+                      key=(v['id'],v['code'])
+                      if key in local:raise ValueError('duplicate_page_key')
+                      local[key]=v
+                  (O/'pages'/f'{col}_{lo}_{hi}_{page}.json').write_text(json.dumps({'payload':payload,'response':j,'sha256':hashlib.sha256(r.content).hexdigest()},ensure_ascii=False))
+                  if not more:break
+                  if page>=30:raise ValueError('pagination_cap')
+                  page+=1
+              if expected is not None and len(local)!=expected:raise ValueError('total_mismatch')
+              for k,v in local.items():
+                  if k in hits and (hits[k]['url']!=v['url'] or hits[k]['title']!=v['title']):raise ValueError('id_conflict')
+                  hits[k]=v
+              audit.append({'market':col,'start':str(lo),'end':str(hi),'rows':len(local),'pages':page,'expected':expected})
+          completed=0
+          try:
+              for y in (2024,2025,2026):
+                  for col in ('sse','szse'):
+                      scan(col,dt.date(y,1,1),dt.date(y,1,31));completed+=1
+          except Exception as e:
+              halt=type(e).__name__+': '+str(e)[:250]
+          d=pd.DataFrame(list(hits.values()),columns=['id','code','org_id','title','url','url_date','timestamp_cn','raw_timestamp','year','market','mainboard','raw_metadata'])
+          d.to_csv(O/'metadata.csv',index=False);pd.DataFrame(audit).to_csv(O/'pagination.csv',index=False)
+          pdfs=[];picks=d[d.mainboard.eq(True)].copy()
+          if len(picks):
+              picks['sample_key']=[hashlib.sha256((str(a)+'|'+str(b)+'|CAT01S00').encode()).hexdigest() for a,b in zip(picks.id,picks.code)]
+              picks=picks.sort_values('sample_key').groupby(['year','market'],group_keys=False).head(2)
+          picks.to_csv(O/'pilot.csv',index=False)
+          if completed==6 and not halt:
+              for v in picks.itertuples(index=False):
+                  try:
+                      r=req('GET',v.url,stream=True)
+                      with r:
+                          if urlparse(r.url).hostname!='static.cninfo.com.cn':raise ValueError('redirect_host')
+                          chunks=[];n=0
+                          for chunk in r.iter_content(65536):
+                              n+=len(chunk)
+                              if n>20*1024*1024:raise ValueError('size_limit')
+                              chunks.append(chunk)
+                      b=b''.join(chunks)
+                      if not b.startswith(b'%PDF'):raise ValueError('not_pdf')
+                      h=hashlib.sha256(b).hexdigest();(O/'pdfs'/(h+'.pdf')).write_bytes(b)
+                      with fitz.open(stream=b,filetype='pdf') as doc:pages=[page.get_text() for page in doc]
+                      (O/'text'/(h+'.txt')).write_text('\n'.join(f'PAGE {i+1}\n{p}' for i,p in enumerate(pages)))
+                      pdfs.append({'id':v.id,'code':v.code,'sha256':h,'pages':len(pages),'chars':sum(map(len,pages)),'status':'TEXT_EXTRACTED'})
+                  except Stop as e:halt=str(e);break
+                  except Exception as e:pdfs.append({'id':v.id,'code':v.code,'status':'FAILED','error':str(e)[:200]})
+          pd.DataFrame(pdfs).to_csv(O/'pdf_audit.csv',index=False)
+          m=d[d.mainboard.eq(True)]
+          emit('CAT01_STATUS',{'status':'PILOT_EVIDENCE_ONLY' if completed==6 and not halt else 'BLOCKED_OR_PARTIAL','completed_windows':completed,'planned_windows':6,'requests':calls,'metadata':len(d),'mainboard_metadata':len(m),'timestamp_present':int(m.timestamp_cn.notna().sum()),'url_date_present':int(m.url_date.notna().sum()),'timestamp_url_day_mismatch':int(((m.timestamp_cn.str[:10]!=m.url_date)&m.timestamp_cn.notna()&m.url_date.notna()).sum()) if len(m) else 0,'pilot_selected':len(picks),'pdf_extracted':sum(x['status']=='TEXT_EXTRACTED' for x in pdfs),'halt':halt,'verified_positive_revisions':None,'prior_guidance_review':'NOT_RUN','first_public_certification':'NOT_RUN','price_rows_read':0,'economic_test':'NOT_RUN'})
+          PY
+          python -m py_compile out/source.py
+          python -u out/source.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-cat01-s00
+          path: out/
