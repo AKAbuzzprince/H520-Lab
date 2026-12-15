@@ -1,0 +1,151 @@
+import numpy as np,pandas as pd,duckdb,zipfile,hashlib,math
+np.seterr(all="ignore")
+from pathlib import Path
+import json, gc
+OUT=Path('long_replay');OUT.mkdir(exist_ok=True)
+def findone(root,name):
+ p=list(Path(root).rglob(name));assert len(p)==1,(root,name,p);return p[0]
+def read(n,t):
+ return pd.read_csv(findone(f'fs{n}',t+'.csv')).query("period=='FULL'")
+MA=findone('MA','dev.parquet')
+assert hashlib.file_digest(open(MA,'rb'),'sha256').hexdigest()=='46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0'
+B=pd.read_csv(findone('base','events.csv.gz'),compression='gzip',usecols=['date','code','N_drawdown']).set_index(['date','code']).N_drawdown.to_dict()
+all_results=[];year_rows=[]
+panel=read(1,'fs_signal_panel').set_index('date')
+nav=read(2,'nav')
+def roll(x,n,func='mean'):
+ return getattr(pd.DataFrame(x).rolling(n),func)().values
+def lag(x,n=1):
+ a=np.roll(x,n,axis=0);a[:n]=np.nan;return a
+cost_floor=.005
+def fee(x,s=0):
+ return max(cost_floor*x,max(5,.0003*x)+x*(.00051+.0005*s))
+def study(label,y,start):
+ global cost_floor
+ recent=label=='RECENT'
+ df=duckdb.sql(f"""select * from '{MA}' where d between '{y-1}-09-01' and '2026-09-24' """).df()
+ i,D=pd.factorize(df.d,sort=True);j,C=pd.factorize(df.code,sort=True)
+ N=len(D);a=np.searchsorted(D,pd.Timestamp(start))
+ assert not df.duplicated(['code','d']).any()
+ def m(k):
+  x=np.full((N,len(C)),np.nan);x[i,j]=df[k];return x
+ o,h,l,c,p,v,t,u,z,s,f=map(m,'op hi lo cl pc vol tr amt ts st fac'.split())
+ del df,i,j
+ good=(z==1)&(o>0)&(c>0)&(p>0)&(h>=np.maximum(o,c))&(l<=np.minimum(o,c))&(l>0)&(v>0)&(u>0)&(t>=0)&(t<=100)&(f>0)
+ x=np.where(good,c*f,np.nan);prev=lag(x)
+ br=(abs(p*f/prev-1)>.005)&good&(lag(z)==1)
+ ok=good&(s==0)
+ ma=roll(x,5);g=100*(x/lag(x,5)-1)
+ tr=roll(t,20);amt=roll(u,20)
+ raw=ok&(roll((good&~br)*1.,21)==1)&(ma<roll(x,20))&(g>0)&(g<3)&(x>ma)&(tr>=4)&(roll(v,5)/roll(v,20)>=.8)
+ atr=roll(np.maximum((h-l)*f,np.maximum(abs(h*f-prev),abs(l*f-prev))),14)/x
+ room=lag(roll(np.where(good&np.isfinite(prev)&~br&(t>0),h*f,np.nan),60,'max'))/x-1
+ clean=ok&~br&np.isfinite(prev)&(t>0)
+ del ma,g,h,l,v,t,u,br,prev
+ last=np.full(len(C),-100);ranks={};stats=np.zeros(8,int)
+ for k in range(a,N):
+  d=str(D[k].date());r=np.flatnonzero(raw[k]);b=r[k-last[r]>=20];last[b]=k
+  if k<N-1 and not len(b):stats[0]+=len(r)
+  if not len(b):ranks[k]=([],[]);continue
+  q=b[tr[k,b]>=np.median(tr[k,b])];q=q[np.isfinite(room[k,q])]
+  if len(q):q=q[room[k,q]<np.median(room[k,q])]
+  Dd={}
+  for m0 in b:
+   key=(d,C[m0]);Dd[m0]=np.inf
+   present=clean[k-60:k+1,m0].all()
+   if present != (key in B):print("mask difference",key,present)
+   if present:
+    peak=k-35+np.argmax(x[k-35:k-9,m0]);Dd[m0]=1-np.min(x[peak+1:k-4,m0])/x[peak,m0]
+    stats[7]+=int(not abs(B.get(key,np.nan)-Dd[m0])<1e-8)
+  def order(b,score):return sorted(b,key=lambda n:(score(n),-tr[k,n],-amt[k,n],n))
+  F=order(q,lambda n:-atr[k,n]);S=order(b,Dd.get);ranks[k]=(F,S)
+  if k<N-1:
+   stats[:5]+=[len(r),len(b),len(F),1,bool(F)]
+   if recent:
+    stats[5]+=int(d not in panel.index or panel.loc[d,'s_code']!=C[S[0]])
+    stats[6]+=int(bool(F) and (d not in panel.index or panel.loc[d,'f_code']!=C[F[0]]))
+ print('LONG_UNIVERSE '+json.dumps({'period':label,'start':str(D[a].date()),'end':str(D[-1].date()),'sessions':int(N-a),'codes':len(C),'raw_cooled_F60_B02dates_Fdates_Smismatch_Fmismatch_maskmismatch':stats.tolist()}),flush=True)
+ up=np.floor(p*110+.50000001)/100;dn=np.floor(p*np.where((s==1)&(D.values[:,None]<np.datetime64('2026-07-06')),95,90)+.50000001)/100
+ known=(z==1)&(o>0)&(p>0)&(f>0)&np.isin(s,[0,1])
+ def run(mode,bps,seed=20000):
+  global cost_floor
+  cost_floor=bps/10000
+  delay=False;strict=False
+  cash=np.ones(2)*seed/2;pos=[None,None];orders=[None,None];rows=[];fills=[];fees=0.;buys=0
+  for k in range(a,N):
+   value=np.zeros(2);held=['','']
+   for b in range(2):
+    if orders[b]:
+     n,qty,cap=orders[b];orders[b]=None
+     if known[k,n] and s[k,n]==0 and o[k,n]<up[k,n]-1e-8-.01*strict and o[k,n]<=cap+1e-8:
+      cost=qty*o[k,n];paid=cost+fee(cost);cash[b]-=paid;fees+=fee(cost);buys+=1
+      pos[b]=[n,qty,k,o[k,n]*f[k,n],paid,False,cost]
+    if not pos[b]:continue
+    n,qty,e,px,paid,pending,mark=pos[b];held[b]=C[n]
+    sell=None
+    if k>e and (pending or s[k,n]==1) and known[k,n] and o[k,n]>dn[k,n]+1e-8+.01*strict:sell=o[k,n]*f[k,n]
+    if np.isfinite(x[k,n]):mark=x[k,n]/px*qty*o[e,n]
+    if sell is None and k>=e+4 and not delay and good[k,n] and c[k,n]>dn[k,n]+1e-8+.01*strict:sell=x[k,n]
+    if sell is not None:
+     proceeds=qty*o[e,n]*sell/px;net=proceeds-fee(proceeds,1);fees+=fee(proceeds,1)
+     cash[b]+=net;fills.append([b,C[n],e,k,qty,paid,net,net-paid]);pos[b]=None
+    else:
+     value[b]=mark;pos[b][6]=mark;pos[b][5]=pending or k>=e+4 or (ok[k,n] and x[k,n]/px-1<=-.08) or s[k,n]==1
+   E=cash+value;total=sum(E);delta=0
+   if mode not in ['fixed','ind'] and k<N-1 and None in pos:
+    delta=np.clip((E[1]-E[0])/2,-cash[0],cash[1]);cash+=np.array([delta,-delta]);E=cash+value
+   assert min(cash)>-1e-6 and abs(sum(E)-total)<1e-6
+   rows.append([D[k],total,*E,*held,delta,sum(value)/total])
+   if k==N-1:break
+   for b in range(2):
+    if pos[b]:continue
+    budget=min(E[b],{'fixed':10000,'half':E[b]/2,'profit':10000+max(0,E[b]-10000)/2}.get(mode,E[b]))
+    for n in ranks[k][b]:
+     cap=math.floor(c[k,n]*110+.50000001)/100;qty=int(budget/(100*cap))*100
+     while qty and qty*cap+fee(qty*cap)>budget:qty-=100
+     if qty:orders[b]=(n,qty,cap);break
+  A=pd.DataFrame(rows,columns='date nav F S Fcode Scode transfer exposure'.split());T=pd.DataFrame(fills,columns='b code entry exit qty paid net pnl'.split())
+  assert abs(total-seed-T.pnl.sum()-sum(w[6]-w[4] for w in pos if w))<1e-5
+  name=f'{label}_{mode}_{bps}'
+  A.to_csv(OUT/(name+'_nav.csv'),index=False);T.to_csv(OUT/(name+'_trades.csv'),index=False)
+  a_nav=np.r_[float(seed),A.nav.to_numpy(float)]
+  dd=1-a_nav/np.maximum.accumulate(a_nav)
+  r=a_nav[1:]/a_nav[:-1]-1
+  years=max((pd.Timestamp(D[-1])-pd.Timestamp(D[a])).days/365.2425,1/365.2425)
+  cagr=(float(total)/seed)**(1/years)-1
+  mdd=float(dd.max())
+  result={'period':label,'start':str(D[a].date()),'end':str(D[-1].date()),'sessions':int(N-a),'mode':mode,'bps':bps,'initial':seed,'final':float(total),'return':float(total/seed-1),'cagr':float(cagr),'mdd':mdd,'calmar':float(cagr/mdd) if mdd else None,'annualized_daily_vol':float(np.std(r,ddof=1)*np.sqrt(252)),'mean_exposure':float(A.exposure.mean()),'buys':buys,'closed':len(T),'open':sum(w is not None for w in pos),'fees':float(fees),'win_rate':float((T.pnl>0).mean()) if len(T) else None,'min_equity':float(a_nav.min()),'transfer_abs':float(abs(A.transfer).sum())}
+  if recent:
+   ref=nav[(nav.bps==bps)&(nav.arm==dict(fixed='FIXED_MIX',ind='INDEPENDENT_COMPOUND',bal='BALANCED_COMPOUND')[mode])].nav.to_numpy()
+   assert len(ref)==len(A),(len(ref),len(A))
+   err=float(abs(A.nav.to_numpy()-ref).max())
+   result['recent_nav_max_abs_error']=err
+   assert err<.01,(name,err)
+  if label=='NEAR10Y' and mode=='bal' and bps==50:
+   assert abs(result['return']-(-.9375))<.0001,(name,result['return'])
+  for y,g in A.groupby(A.date.dt.year):
+   prev=A[A.date<g.date.iloc[0]]
+   base=float(prev.nav.iloc[-1]) if len(prev) else float(seed)
+   year_rows.append({'period':label,'mode':mode,'bps':bps,'year':int(y),'start_nav':base,'end_nav':float(g.nav.iloc[-1]),'return':float(g.nav.iloc[-1]/base-1)})
+  print('LONG_ACCOUNT '+json.dumps(result,allow_nan=False),flush=True)
+  all_results.append(result)
+ for bps in (50,20):
+  for mode in ('fixed','ind','bal'):
+   run(mode,bps)
+ # Matched index benchmark, buy-and-hold first close to last close (gross, no fees).
+ p_ix=findone('MA','ix.parquet')
+ z=duckdb.sql(f"""select baostock_code,trade_date,close from '{p_ix}' where trade_date between '{str(D[a].date())}' and '{str(D[-1].date())}' and baostock_code in ('sh.000852','sh.000905') order by trade_date""").df()
+ for code,g in z.groupby('baostock_code'):
+  q=g.set_index('trade_date').close.reindex(pd.DatetimeIndex(D[a:])).to_numpy(float)
+  if len(q)!=N-a or not np.isfinite(q).all() or np.min(q)<=0:
+   print('LONG_BENCHMARK '+json.dumps({'period':label,'code':code,'status':'missing'}),flush=True);continue
+  b=q/q[0]
+  print('LONG_BENCHMARK '+json.dumps({'period':label,'code':code,'return':float(b[-1]-1),'mdd':float((1-b/np.maximum.accumulate(b)).max()),'status':'gross_close_to_close'}),flush=True)
+ return
+print('LONG_PROTOCOL '+json.dumps({'scope':'existing development only, no sealed dates; no optimization','periods':{'RECENT':'2025-01-01..2026-09-24','FIVEY':'2021-09-24..2026-09-24','NEAR10Y':'2017-01-01..2026-09-24 (~9.73y)'},'modes':'fixed original 10k sleeve caps; independent compound; FS-R0 balanced compound','cost_floors_bps':[50,20],'seed':20000,'engine':'pinned Astra independent reconstruction; exact recent NAV parity required, near10 primary check against prior reported -93.75%; not certified full parent parity for older history','limitations':'source independent reconstruction uses daily adjusted-value proxies, historical identity/delist and blocked exit semantics not fully equivalent to parent; exact recent parity does not certify historical fills. Same data already explored; 5y clean reset, no annual cash reset, historical pressure only; no exact 10-year access beyond previously studied start.'}),flush=True)
+for label,y,start in [('RECENT',2025,'2025-01-01'),('FIVEY',2021,'2021-09-24'),('NEAR10Y',2017,'2017-01-01')]:
+ study(label,y,start)
+ gc.collect()
+pd.DataFrame(all_results).to_csv(OUT/'accounts.csv',index=False)
+pd.DataFrame(year_rows).to_csv(OUT/'annual_continuous.csv',index=False)
+print('LONG_COMPLETE '+json.dumps({'accounts':len(all_results),'recent_parity':sum('recent_nav_max_abs_error' in x for x in all_results),'no_sealed_data':True}),flush=True)
