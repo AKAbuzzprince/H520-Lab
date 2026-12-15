@@ -3,7 +3,7 @@
   "version": "2.0.0",
   "private": true,
   "scripts": {
-    "build": "node build.js",
+    "build": "node --check app.js && node --check api/h520.js && node test.js && node build.js",
     "test": "node test.js"
   },
   "dependencies": {
