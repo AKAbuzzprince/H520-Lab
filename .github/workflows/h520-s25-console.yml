@@ -193,9 +193,10 @@ jobs:
               report['next_session']=None
               report['future_sessions']=[]
               try:
-                  fc=read(bs.query_trade_dates(start_date=(d+timedelta(days=1)).isoformat(),end_date=(d+timedelta(days=30)).isoformat()))
+                  base_date=date.fromisoformat(d)
+                  fc=read(bs.query_trade_dates(start_date=(base_date+timedelta(days=1)).isoformat(),end_date=(base_date+timedelta(days=30)).isoformat()))
                   fd=fc.loc[fc.is_trading_day=='1','calendar_date'].tolist()
-                  if fd and fd==sorted(set(fd)) and all(v>d.isoformat() for v in fd):
+                  if fd and fd==sorted(set(fd)) and all(v>d for v in fd):
                       report['next_session']=fd[0]
                       report['future_sessions']=fd
               except Exception:
