@@ -1,0 +1,116 @@
+name: H520-BURST-CAT01 S00D April revision source audit
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-cat01-s00d.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source_audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Bounded announcement source pilot
+        run: |
+          set -euo pipefail
+          mkdir -p out/pages out/pdfs out/text
+          python -m pip install --disable-pip-version-check requests pandas pymupdf
+          cat > out/source.py <<'PY'
+          import datetime as dt,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urljoin,urlparse
+          from zoneinfo import ZoneInfo
+          import requests,pandas as pd,fitz
+          O=Path('out');CUTOFF=dt.date(2026,9,24)
+          BASE='https://www.cninfo.com.cn';STATIC='https://static.cninfo.com.cn/'
+          CN=ZoneInfo('Asia/Shanghai')
+          def emit(tag,d):
+              print(tag,json.dumps(d,ensure_ascii=False),flush=True)
+              (O/(tag+'.json')).write_text(json.dumps(d,ensure_ascii=False,indent=2))
+          emit('CAT01D_PROTOCOL',{'scope':'fixed April 2024,2025,2026 SSE and SZSE; annual reporting season after January forecasts; no price outcomes examined','terms':['业绩预告修正','业绩预告更正','业绩预告修订'],'budget':240,'minimum_spacing_seconds':1,'purpose':'bounded metadata discovery, not exhaustive census. No direction or first-public label inferred from title. No post-cutoff records, no price data, no PDF downloads in this stage.','semantic_definition':'see research/H520-BURST-CAT01-S00C-review-2026-12-15.md; distinguish genuine operating forecast revisions from administrative corrections.','stop':'no economic test before independent source reconciliation and adequate paired original/revision support; do not scan new terms based on future returns'})
+          s=requests.Session();s.headers.update({'User-Agent':'H520-CAT01/1.0 (bounded public disclosure source audit)','Referer':BASE+'/new/commonUrl/pageOfSearch?url=disclosure/list/search','Origin':BASE})
+          calls=0;last=0.;errors=[];audit=[];hits={};halt=None
+          class Stop(Exception):pass
+          def req(method,url,**kw):
+              global calls,last
+              if calls>=240:raise Stop('request_budget_exhausted')
+              time.sleep(max(0,1-(time.monotonic()-last)));calls+=1;last=time.monotonic()
+              r=s.request(method,url,timeout=(15,40),**kw)
+              if r.status_code in (401,403,429):raise Stop('http_'+str(r.status_code))
+              r.raise_for_status()
+              return r
+          def norm(a,lo,hi,col):
+              aid=str(a.get('announcementId') or '').strip()
+              code=str(a.get('secCode') or '').strip()
+              title=re.sub(r'<[^>]+>','',str(a.get('announcementTitle') or '')).strip()
+              path=str(a.get('adjunctUrl') or '')
+              m=re.search(r'/(\d{4}-\d{2}-\d{2})/','/'+path.lstrip('/'))
+              day=m.group(1) if m else None
+              try:stamp=dt.datetime.fromtimestamp(int(a.get('announcementTime'))/1000,CN).isoformat()
+              except (TypeError,ValueError,OverflowError):stamp=None
+              observed=[dt.date.fromisoformat(x) for x in [day,stamp[:10] if stamp else None] if x]
+              if not observed or max(observed)>CUTOFF:raise Stop('unbounded_or_post_cutoff_record')
+              if any(x<lo-dt.timedelta(days=1) or x>hi+dt.timedelta(days=1) for x in observed):raise ValueError('window_mismatch')
+              url=urljoin(STATIC,path)
+              if not aid or not title or not path or urlparse(url).scheme!='https' or urlparse(url).hostname!='static.cninfo.com.cn':raise ValueError('invalid_metadata')
+              return {'id':aid,'code':code,'org_id':str(a.get('orgId') or ''),'title':title,'url':url,'url_date':day,'timestamp_cn':stamp,'raw_timestamp':str(a.get('announcementTime')),'year':lo.year,'market':col,'mainboard':bool(re.fullmatch(r'(600|601|603|605|000|001|002|003)\d{3}',code)),'raw_metadata':json.dumps(a,ensure_ascii=False,sort_keys=True)}
+          def scan(col,lo,hi,term):
+              page=1;local={};expected=None
+              while True:
+                  payload={'pageNum':page,'pageSize':30,'column':col,'tabName':'fulltext','plate':'','stock':'','searchkey':term,'secid':'','category':'','trade':'','seDate':f'{lo}~{hi}','sortName':'announcementTime','sortType':'asc','isHLtitle':'true'}
+                  r=req('POST',BASE+'/new/hisAnnouncement/query',data=payload);j=r.json()
+                  if 'announcements' not in j or 'hasMore' not in j:raise ValueError('source_schema')
+                  rows=j['announcements'] or [];more=j['hasMore'] in (True,1,'true')
+                  if j['hasMore'] not in (True,False,0,1,'true','false'):raise ValueError('has_more_schema')
+                  total=j.get('totalAnnouncement',j.get('totalRecordNum'));total=int(total) if total is not None else None
+                  vals=[norm(a,lo,hi,col) for a in rows]
+                  if page==1 and total is not None and total>900:
+                      if lo==hi:raise ValueError('daily_pagination_cap')
+                      mid=lo+(hi-lo)//2;scan(col,lo,mid,term);scan(col,mid+dt.timedelta(days=1),hi,term);return
+                  if page==1:expected=total
+                  elif total is not None and total!=expected:raise ValueError('changing_total')
+                  if more and not vals:raise ValueError('empty_nonterminal')
+                  for v in vals:
+                      key=(v['id'],v['code'])
+                      if key in local:raise ValueError('duplicate_page_key')
+                      local[key]=v
+                  (O/'pages'/f'{col}_{lo}_{hi}_{term}_{page}.json').write_text(json.dumps({'payload':payload,'response':j,'sha256':hashlib.sha256(r.content).hexdigest()},ensure_ascii=False))
+                  if not more:break
+                  if page>=30:raise ValueError('pagination_cap')
+                  page+=1
+              if expected is not None and len(local)!=expected:raise ValueError('total_mismatch')
+              for k,v in local.items():
+                  if k in hits and (hits[k]['url']!=v['url'] or hits[k]['title']!=v['title']):raise ValueError('id_conflict')
+                  if k in hits:
+                      hits[k]['terms']=sorted(set(hits[k]['terms']+[term]))
+                  else:
+                      hits[k]=dict(v,terms=[term])
+              audit.append({'term':term,'market':col,'start':str(lo),'end':str(hi),'rows':len(local),'pages':page,'expected':expected})
+          completed=0
+          try:
+              for term in ('业绩预告修正','业绩预告更正','业绩预告修订'):
+                  for y in (2024,2025,2026):
+                      for col in ('sse','szse'):
+                          scan(col,dt.date(y,4,1),dt.date(y,4,30),term);completed+=1
+          except Exception as e:
+              halt=type(e).__name__+': '+str(e)[:250]
+          d=pd.DataFrame(list(hits.values()),columns=['id','code','org_id','title','url','url_date','timestamp_cn','raw_timestamp','year','market','mainboard','raw_metadata','terms'])
+          d.to_csv(O/'metadata.csv',index=False);pd.DataFrame(audit).to_csv(O/'pagination.csv',index=False)
+          m=d[d.mainboard.eq(True)].copy()
+          m['title_hint']=m.title.str.contains('修正|更正|修订|调整|变更',regex=True,na=False)
+          m.to_csv(O/'mainboard_inventory.csv',index=False)
+          h=m[m.title_hint]
+          h.to_csv(O/'title_hint_inventory.csv',index=False)
+          counts={t:int(m.terms.map(lambda x:t in x).sum()) if len(m) else 0 for t in ('业绩预告修正','业绩预告更正','业绩预告修订')}
+          emit('CAT01D_STATUS',{'status':'METADATA_PILOT_ONLY' if completed==18 and not halt else 'BLOCKED_OR_PARTIAL','completed_queries':completed,'planned_queries':18,'requests':calls,'metadata':len(d),'mainboard_metadata':len(m),'title_hints':len(h),'term_counts':counts,'candidate_titles':h[['id','code','url_date','title']].head(30).to_dict('records'),'halt':halt,'pdf_downloads':0,'verified_upward':None,'verified_downward':None,'coverage_certified':False,'price_rows_read':0,'economic_test':'NOT_RUN'})
+          PY
+          python -m py_compile out/source.py
+          python -u out/source.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-cat01-s00d
+          path: out/
