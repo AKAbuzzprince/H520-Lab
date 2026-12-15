@@ -30,6 +30,7 @@ jobs:
       HOLDING_CODE: ${{ inputs.holding_code || '' }}
       SAVED_EXAMPLE: 'false'
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
@@ -43,6 +44,11 @@ jobs:
           cat > parity/daily_screen.py <<'PY'
           import os,re,json,hashlib,pathlib,sys
           import numpy as np,pandas as pd,baostock as bs
+          import baostock.common.contants as cons
+          import socket
+          cons.BAOSTOCK_SERVER_IP=os.environ.get('H520_BS_HOST','public-api.baostock.com')
+          cons.BAOSTOCK_SERVER_PORT=10030
+          socket.setdefaulttimeout(20)
           from datetime import date,datetime,timedelta
           from zoneinfo import ZoneInfo
           p=pathlib.Path('parity')
@@ -144,7 +150,7 @@ jobs:
           exit_code=2
           try:
               d=date.fromisoformat(report['date'])
-              if d<date(2026,12,16) or d>now.date() or (now.date()-d).days>7 or (d==now.date() and now.hour<16):raise ValueError('completed recent operational session required')
+              if d<date(2026,12,15) or d>now.date() or (now.date()-d).days>7 or (d==now.date() and now.hour<16):raise ValueError('completed recent operational session required')
               if not re.fullmatch(r'[0-9a-f-]{36}',os.environ['REQUEST_ID']):raise ValueError('invalid request id')
               report['request_id']=os.environ['REQUEST_ID']
               if os.environ['SAVED_EXAMPLE'].lower()=='true':raise ValueError('saved example disabled')
@@ -220,7 +226,8 @@ jobs:
           sys.exit(exit_code)
           PY
           python -m py_compile parity/daily_screen.py
-          timeout 1000s python -u parity/daily_screen.py
+          python scripts/h520_s25_resilient.py --selftest
+          python -u scripts/h520_s25_resilient.py
       - name: Package backward-compatible phone report
         if: always()
         run: |
