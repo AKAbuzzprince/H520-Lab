@@ -1,0 +1,298 @@
+name: H520-FS03C capital-dependent opportunity feasibility
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-fs03c.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base04
+          run-id: 48790095009
+          github-token: ${{ github.token }}
+          path: ref04
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-fs01
+          run-id: 49489589684
+          github-token: ${{ github.token }}
+          path: fs_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-fs02
+          run-id: 49491306388
+          github-token: ${{ github.token }}
+          path: fs02_ref
+      - name: Prepare exact parent engine
+        run: |
+          mkdir -p fs03c
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          start=s.index(marker)+len(marker)
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          anchor="original_select=select\n"
+          assert code.count(anchor)==1
+          code=code[:code.index(anchor)+len(anchor)]
+          extra=r'''
+          # BASE04: account replay, original engine untouched, independent raw selection.
+          from pathlib import Path
+          pp=list(Path('base_input').rglob('events.csv.gz'));assert len(pp)==1
+          B=pd.read_csv(pp[0],float_precision='round_trip')
+          assert len(B)==12558 and B.cooled.sum()==8204 and B.F60.sum()==1624 and not B.duplicated(['date','code']).any()
+          raw_ids=np.flatnonzero(raw_mask(q,gg,False)&(I>=first)&(I<last))
+          K=pd.DataFrame({'eid':raw_ids,'date':[str(dates[int(I[e])].date()) for e in raw_ids],'code':[codes[int(S[e])] for e in raw_ids]})
+          assert not K.duplicated(['date','code']).any()
+          # Key representation is normalized explicitly; fail closed on missing key parity.
+          def norm(x):
+              z=str(x).lower().replace('.','')
+              if z.startswith(('sh','sz')):z=z[2:]
+              assert z.isdigit() and len(z)<=6,z
+              return z.zfill(6)
+          K['key']=K.code.map(norm);B['key']=B.code.map(norm)
+          B=B[(B.date>=str(dates[first].date()))&(B.date<str(dates[last].date()))]
+          J=K.merge(B[['date','key','N_drawdown','N_volume_ratio','turn20','atr','F60']],on=['date','key'],how='left',validate='one_to_one',indicator=True)
+          assert len(J)==len(K) and (J._merge=='both').sum()==len(B)
+          e=J.loc[J._merge=='both','eid'].to_numpy(int)
+          z=J[J._merge=='both']
+          assert np.allclose(A[e,2],z.turn20,atol=1e-10,rtol=0)
+          assert np.allclose(volatility[e],z.atr,atol=1e-10,rtol=0)
+          shallow=np.full(len(A),np.nan);volume=np.full(len(A),np.nan)
+          shallow[e]=-z.N_drawdown.to_numpy(float);volume[e]=z.N_volume_ratio.to_numpy(float)
+          assert np.isfinite(shallow[e]).all() and np.isfinite(volume[e]).all()
+          rank_scores['BASE_SHALLOW']=shallow;rank_scores['BASE_VOLUME']=volume
+          # Same FIXED20 parent pool and same conditional F60 admission function.
+          pp=list(Path('ref04').rglob('summary.json'));assert len(pp)==1
+          ref04=pd.read_json(pp[0])
+          assert len(ref04)==108
+          conditional['BASE_F_SHALLOW']=('H',None,'BASE_SHALLOW')
+          audit_rules['BASE_F_SHALLOW']=f60
+          conditional['BASE_F_VOLUME']=('H',None,'BASE_VOLUME')
+          audit_rules['BASE_F_VOLUME']=f60
+          # In conditional sort_key missing scores must not sort unpredictably.
+          # Scores are finite where known, -inf otherwise; same missing-last and tie order as BASE04.
+          rank_scores['BASE_SHALLOW']=np.where(np.isfinite(shallow),shallow,-np.inf)
+          rank_scores['BASE_VOLUME']=np.where(np.isfinite(volume),volume,-np.inf)
+          arms=[('F_ATR','F60','ALL'),('F_SHALLOW','BASE_F_SHALLOW','ALL'),('F_VOLUME','BASE_F_VOLUME','ALL'),('B_ATR_FDAY','HIGH_ATR','F_DAY'),('B_SHALLOW_FDAY','BASE_SHALLOW','F_DAY'),('B_VOLUME_FDAY','BASE_VOLUME','F_DAY'),('B_ATR_ALL','HIGH_ATR','ALL'),('B_SHALLOW_ALL','BASE_SHALLOW','ALL'),('B_VOLUME_ALL','BASE_VOLUME','ALL')]
+          def pools05(beg,end):
+              sel=original_select(q,False,gg&(I>=beg)&(I<end))
+              d=defaultdict(list)
+              for e in sel:d[int(I[e])].append(int(e))
+              gated={k:conditional_pool(v,F) for k,v in d.items()}
+              for k,v in d.items():
+                  assert conditional_pool(v,'BASE_F_SHALLOW')==gated[k]
+                  assert conditional_pool(v,'BASE_F_VOLUME')==gated[k]
+              cal=np.zeros(len(dates),bool)
+              cal[[k for k,v in gated.items() if v]]=True
+              return sel,d,gated,cal
+          def replay05(rank,gate,beg,end,bps,mode,cal):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('BASE05',q,'BASE05',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,cal if gate=='F_DAY' else None,1,None,None,5,False,False)
+              finally:
+                  initial=20000.;cost_floor=0.;budget_policy=None
+              if gate=='F_DAY' or rank in (F,'BASE_F_SHALLOW','BASE_F_VOLUME'):
+                  assert all(cal[int(k)] for k,*_ in z['budget_log'])
+              return z
+          sel,d,gated,cal=pools05(first,last)
+          assert len(sel)==2651 and sum(cal)==311 and sum(map(len,gated.values()))==573
+          emit('BASE05_PROTOCOL',{'scope':'2025-01-02..2026-09-24 reused historical development only; fixed20 cooldown all arms; same parent engine and no new thresholds or weights','design':'3x3 rank by opportunity pool: original F60 candidate membership, full B02 candidates only on F60-admitted dates, and full B02 on all dates; ATR, shallow drawdown and volume ratio each. For F-day comparison, calendar rebuilt using original F60 on same boundary-specific cooled cohort before execution and any outcome; not actual F60 order dates. No selection based on later fills. Full pool missing score ranks last as in BASE04. Original F60 score order and other tie-breakers unchanged. Endogenous position paths remain distinct.','primary':'same 20k single-slot fixed notional, 50bps each side, next-open and STOP8, signal+5 exit, lots and min5 fees. Full and year resets, 20bps and compound sensitivities, 20 start offsets fixed50. Exact BASE04 ledger and return parity on original four overlapping fixed20 arms in all 12 period/cost/mode cells.','attribution':'paired closed-trade key code/entry, common PnL difference, strategy-only PnL, residual including terminal marks; identity only, not causal. Three step algebra: F rank change, full pool expansion on F dates, additional calendar access; path effects depend on ordering. No new strategy promotion, no independent inference.','limits':'historical post-selection, repeated offset overlap, calendar permission differs from actual order/fill times, account path and affordability endogenous; no December/prospective/holdout data.'})
+          def summary05(z):
+              tr=np.array([t['ret'] for t in z['trades']],float)
+              return {'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'buys':z['buys'],'sells':z['sells'],'win':z['trade_win'],'exposure':z['avg_exposure'],'top2_removed':z['without_top_two_pnl_return'],'tail10':int((tr>=.10).sum()),'loss8':int((tr<=-.08).sum()),'ledger_hash':z['ledger_hash'],'order_dates':len(set(int(k) for k,*_ in z['budget_log']))}
+          refmap={'F_ATR':F,'B_ATR_ALL':'HIGH_ATR','B_SHALLOW_ALL':'BASE_SHALLOW','B_VOLUME_ALL':'BASE_VOLUME'}
+          def parity(z,name,period,bps,mode):
+              if name not in refmap:return
+              v=ref04[(ref04.period==period)&(ref04['mode']==mode)&(ref04.bps==bps)&(ref04.cooldown=='FIXED20')&(ref04['rank']==refmap[name])]
+              assert len(v)==1
+              assert abs(z['return']-float(v.iloc[0]['return']))<1e-9 and z['ledger_hash']==v.iloc[0].ledger_hash,(name,period,bps,mode)
+          def attribution(base,alt):
+              def trades(z):
+                  d={(t['code'],t['entry']):t['pnl'] for t in z['trades']}
+                  assert len(d)==len(z['trades'])
+                  return d
+              a=trades(base);b=trades(alt);common=set(a)&set(b)
+              common_delta=sum(b[k]-a[k] for k in common)
+              add=sum(b[k] for k in set(b)-set(a));remove=-sum(a[k] for k in set(a)-set(b))
+              residual=(alt['return']-base['return'])*20000-common_delta-add-remove
+              return {'shared_trades':len(common),'baseline_only':len(set(a)-set(b)),'alternative_only':len(set(b)-set(a)),'common_pnl_delta':common_delta,'alternative_only_pnl':add,'baseline_only_pnl_removed':remove,'terminal_residual_delta':residual,'total_pnl_delta':(alt['return']-base['return'])*20000}
+          # FS02: capital compounding only; frozen signals and parent execution.
+          import inspect
+          pp=list(Path('fs_ref').rglob('fs_summary.json'));assert len(pp)==1
+          ref_fs=pd.read_json(pp[0])
+          assert len(ref_fs)==48
+          def nav_metrics(n):
+              n=np.asarray(n,float);assert np.isfinite(n).all() and (n>0).all()
+              dr=n[1:]/n[:-1]-1;dd=n/np.maximum.accumulate(n)-1
+              mdd=float(dd.min());cagr=float((n[-1]/n[0])**(252/len(dr))-1)
+              return {'return':float(n[-1]/n[0]-1),'mdd':mdd,'cagr':cagr,'calmar':cagr/abs(mdd) if mdd<0 else None,'daily_vol_annualized':float(dr.std(ddof=1)*np.sqrt(252))}
+          def replay_fs(rank,beg,end,bps,capital,mode):
+              global initial,cost_floor,budget_policy
+              initial=float(capital);cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:return run('FS02',q,'FS02',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          # Clone exact parent execution and add a single close-only cash transfer point.
+          # Every change is asserted, no change to orders, fills, ranking, stops or fees.
+          src=inspect.getsource(run)
+          assert src.count('def run(')==1
+          src=src.replace('def run(','def run_sync(',1)
+          old='cash=initial; positions={}; orders=[]; equity=initial; release_at=-1'
+          assert src.count(old)==1
+          src=src.replace(old,old+'; transfer_total=0.; transfer_log=[]',1)
+          old='marks.append(float(equity));exposures.append(float(invested/equity));npos.append(len(positions))'
+          assert src.count(old)==1
+          src=src.replace(old,
+              'delta=yield (int(k),float(cash),float(invested),len(positions))\n'
+              '        assert np.isfinite(delta) and cash+delta>=-1e-7\n'
+              '        cash+=float(delta); equity=cash+invested; transfer_total+=float(delta)\n'
+              '        assert equity>0 and cash>=-1e-7\n'
+              '        if abs(delta)>1e-10:transfer_log.append((int(k),float(delta)))\n'
+              '        '+old,1)
+          old="assert abs(sum(contrib.values())-(eq[-1]-initial))<1e-5"
+          assert src.count(old)==1
+          src=src.replace(old,"assert abs(sum(contrib.values())+transfer_total-(eq[-1]-initial))<1e-5\n    result['transfer_total']=transfer_total;result['transfer_log']=transfer_log",1)
+          compile(src,'fs02_sync','exec')
+          exec(src,globals())
+          def sync_pair(beg,end,bps,balance,capital=20000.):
+              global initial,cost_floor,budget_policy
+              initial=capital/2;cost_floor=bps/10000;budget_policy=lambda k,eq,cap:eq
+              a=run_sync('FS02',q,'FS02',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              b=run_sync('FS02',q,'FS02',gg,1,'STOP8','BASE_SHALLOW',5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              flows=[];path=[]
+              try:
+                  x=next(a);y=next(b)
+                  for k in range(beg,end+1):
+                      assert x[0]==y[0]==k
+                      _,cf,pf,nf=x;_,cs,ps,ns=y
+                      vf=cf+pf;vs=cs+ps;total=vf+vs;d=0.
+                      # Transfer from the overweight sleeve's available cash to the underweight
+                      # sleeve, only on a close with at least one naturally empty position slot.
+                      # Never transfer proceeds of a sale that has not happened. No forced sale,
+                      # leverage, fractional lots, external flow, or final-day cosmetic rebalance.
+                      if balance and k<end and (nf==0 or ns==0):
+                          d=float(np.clip((vs-vf)/2,-cf,cs))
+                      assert abs((vf+d)+(vs-d)-total)<1e-7
+                      assert cf+d>=-1e-7 and cs-d>=-1e-7
+                      flows.append({'k':k,'date':str(dates[k].date()),'F_cash_before':cf,'S_cash_before':cs,'F_position':pf,'S_position':ps,'F_held':nf,'S_held':ns,'F_transfer':d,'S_transfer':-d,'F_after':vf+d,'S_after':vs-d,'total':total})
+                      path.append(total)
+                      if k==end:
+                          try:a.send(d);raise AssertionError('F extra day')
+                          except StopIteration as exc:za=exc.value
+                          try:b.send(-d);raise AssertionError('S extra day')
+                          except StopIteration as exc:zb=exc.value
+                      else:
+                          x=a.send(d);y=b.send(-d)
+                  assert abs(za['transfer_total']+zb['transfer_total'])<1e-7
+                  assert np.allclose(np.asarray(za['nav'])+np.asarray(zb['nav']),np.r_[capital,path],rtol=0,atol=1e-7)
+                  return za,zb,flows
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          # FS03C: feasibility and capital dependence; frozen original policy, no capital optimization.
+          pp=list(Path('fs02_ref').rglob('summary.json'));assert len(pp)==1
+          ref02=pd.read_json(pp[0]);assert len(ref02)==42
+          capital_grid=(2000.,3283.51,5000.,10000.,20000.,50000.,200000.)
+          _,origin,gates,_=pools05(first,last)
+          pools={'F':{k:sorted(v,key=lambda e:sort_key(e,'HIGH_ATR')) for k,v in gates.items()},'S':{k:sorted(v,key=lambda e:sort_key(e,'BASE_SHALLOW')) for k,v in origin.items()}}
+          ranks={nm:{(int(k),int(e)):j for k,v in d.items() for j,e in enumerate(v,1)} for nm,d in pools.items()}
+          def feasible_panel(capital,bps):
+              global cost_floor
+              cost_floor=bps/10000
+              ans=[]
+              try:
+                  for nm,d in pools.items():
+                      for k,ids in sorted(d.items()):
+                          if not ids:continue
+                          sizes=[]
+                          for e in ids:
+                              px=math.floor(paths[int(S[e])][3][k]*1.10*100+.50000001)/100
+                              sizes.append(quantity(capital/2,px,5.)>0)
+                          j=next((i+1 for i,x in enumerate(sizes) if x),None)
+                          ans.append({'capital':capital,'bps':bps,'sleeve':nm,'k':k,'date':str(dates[k].date()),'n':len(ids),'affordable':sum(sizes),'rank1_affordable':sizes[0],'first_affordable_rank':j,'first_affordable_code':codes[int(S[ids[j-1]])] if j is not None else None,'unconstrained_top_code':codes[int(S[ids[0]])]})
+                  return pd.DataFrame(ans)
+              finally:cost_floor=0.
+          emit('FS03C_PROTOCOL',{'scope':'same explored full development 2025-01-02..2026-09-24; no new labels or sealed dates, no parameter optimization','capital_grid_CNY':capital_grid,'why':'2000/5000/10000 represent depleted small accounts; 3283.51 is Astra reported continuous-account 2025 starting equity, clean reset only; 20000 original; 50000/200000 larger capital sensitivities, not recommended capital targets','static':'same pre-outcome original cooled rank lists; apply equal initial sleeve budget and exact original 110% cap/100-share lot/minimum fee arithmetic independently on every signal date. No returns used for feasibility. Report eligible days, any affordable, top affordable, fraction of candidates and selected rank. Static fixed budgets are not actual account paths.','dynamic':'full balanced compound with only initial total capital changed, same exact generator and cash-neutral transfers, independent sleeves/fees and frozen signals. Compare planned and closed trade overlap vs 20k, average invested weight, minimum equity, return and MDD. 50/20bp. No reset after loss or cash injection.','limits':'all historical development; dynamic results combine integer lots, minimum fees, initial and endogenous exposure, changed rankings, cash-transfer and timing. Large capital scenarios do not certify market impact. No threshold selection, live orders, prospective changes or strategy promotion.'})
+          static_rows=[];static_summary=[];dynamic_rows=[];nav_rows=[];orders_rows=[];parity_count=0
+          for bps in (50,20):
+              actual={}
+              for cap in capital_grid:
+                  p=feasible_panel(cap,bps);static_rows.append(p)
+                  for nm,g in p.groupby('sleeve'):
+                      good=g[g.first_affordable_rank.notna()]
+                      z={'capital':cap,'bps':bps,'sleeve':nm,'signal_dates':len(g),'any_affordable_dates':len(good),'any_affordable_rate':len(good)/len(g),'rank1_affordable_rate':float(g.rank1_affordable.mean()),'candidate_affordable_fraction':float(g.affordable.sum()/g.n.sum()),'median_first_affordable_rank':float(good.first_affordable_rank.median()) if len(good) else None,'top_code_replaced_dates':int((good.first_affordable_rank>1).sum())}
+                      static_summary.append(z);emit('FS03C_STATIC',z)
+                  f,s,fl=sync_pair(first,last,bps,True,capital=cap)
+                  n=np.asarray(f['nav'],float)+np.asarray(s['nav'],float)
+                  assert abs(n[0]-cap)<1e-7
+                  assert abs(f['transfer_total']+s['transfer_total'])<1e-7
+                  rec={'capital':cap,'bps':bps,**nav_metrics(n),'final':float(n[-1]),'min_equity':float(n.min()),'min_equity_ratio':float(n.min()/cap),'fees':float(f['fees']+s['fees']),'buys':int(f['buys']+s['buys']),'sells':int(f['sells']+s['sells']),'open_positions':int(f['open_positions']+s['open_positions']),'mean_invested_weight':float(np.mean([(x['F_position']+x['S_position'])/x['total'] for x in fl])),'F_ledger_hash':f['ledger_hash'],'S_ledger_hash':s['ledger_hash']}
+                  planned=set();closed=set()
+                  for nm,z in [('F',f),('S',s)]:
+                      rr=[]
+                      for k,e,nominal,budget,eq,reserve in z['budget_log']:
+                          j=ranks[nm][(int(k),int(e))]
+                          planned.add((nm,int(k),int(e)));rr.append(j)
+                          orders_rows.append({'capital':cap,'bps':bps,'sleeve':nm,'k':int(k),'code':codes[int(S[e])],'candidate_rank':j,'budget':float(budget),'equity':float(eq),'reserve':float(reserve)})
+                      rec[nm+'_orders']=len(rr);rec[nm+'_rank1_orders']=sum(j==1 for j in rr);rec[nm+'_mean_order_rank']=float(np.mean(rr)) if rr else None
+                      closed|={(nm,int(t['entry']),t['code']) for t in z['trades']}
+                  actual[cap]=(rec,n,planned,closed)
+                  if cap==20000.:
+                      ref=ref02[(ref02.period=='FULL')&(ref02.bps==bps)&(ref02.arm=='BALANCED_COMPOUND')].iloc[0]
+                      assert abs(rec['return']-float(ref['return']))<1e-9 and abs(rec['mdd']-float(ref.mdd))<1e-9
+                      assert [f['ledger_hash'],s['ledger_hash']]==ref.ledger_hashes
+                      parity_count+=1
+              base,_,p0,c0=actual[20000.]
+              for cap,(rec,n,p1,c1) in actual.items():
+                  rec.update(common_planned_orders=len(p0&p1),baseline_planned_orders=len(p0),planned_order_jaccard=len(p0&p1)/len(p0|p1) if p0|p1 else None,common_closed_keys=len(c0&c1),baseline_closed_keys=len(c0),closed_key_jaccard=len(c0&c1)/len(c0|c1) if c0|c1 else None,return_delta_vs_20k=rec['return']-base['return'])
+                  dynamic_rows.append(rec);emit('FS03C_DYNAMIC',rec)
+                  nav_rows.extend({'capital':cap,'bps':bps,'k':k,'date':str(dates[k].date()),'nav':float(n[i+1])} for i,k in enumerate(range(first,last+1)))
+          assert parity_count==2
+          pd.concat(static_rows,ignore_index=True).to_csv('fs03c/static_feasibility.csv',index=False)
+          pd.DataFrame(static_summary).to_json('fs03c/static_summary.json',orient='records')
+          pd.DataFrame(dynamic_rows).to_json('fs03c/dynamic_summary.json',orient='records')
+          pd.DataFrame(nav_rows).to_csv('fs03c/nav.csv',index=False)
+          pd.DataFrame(orders_rows).to_csv('fs03c/orders.csv',index=False)
+          emit('FS03C_COMPLETE',{'account_replays':len(dynamic_rows),'static_summary_rows':len(static_summary),'baseline_parity':parity_count,'status':'development feasibility diagnostic only; no promotion','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          code+=textwrap.dedent(extra)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('fs03c',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('fs03c/results.jsonl','w')")
+          compile(code,'base04_embedded','exec')
+          Path('fs03c/experiment.py').write_text(code)
+          print('FS03C_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay exact engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u fs03c/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-fs03c
+          path: fs03c/
