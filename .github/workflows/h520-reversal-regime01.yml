@@ -1,0 +1,150 @@
+name: H520-REV01 realized reversal regime diagnostic
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-reversal-regime01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-core12
+          run-id: 48512759319
+          github-token: ${{ github.token }}
+          path: input
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 pandas numpy
+      - name: Frozen reversal-state analysis
+        run: |
+          set -euo pipefail
+          mkdir -p rev01
+          cat > rev01/experiment.py <<'PY'
+          import duckdb,pandas as pd,numpy as np,json
+          from pathlib import Path
+          def emit(t,d):print(t,json.dumps(d,allow_nan=False,default=lambda x:x.item() if isinstance(x,np.generic) else str(x)),flush=True)
+          emit('REV01_PROTOCOL',{'scope':'recent 3Y core and nested 5Y through 2026-09-24, frozen CORE12 B02/F60, reused development only','predictor':'negative Spearman correlation of prior five-session adjusted log return ending yesterday and current one-session adjusted log return, across active non-ST mainboard names with seven consecutive valid closes and six validated price bridges. Trailing20 mean through signal close; >=100 names each day, 20 valid days. Proxy for realized reversal, not trader identity or speed directly.','primary':'equal-date OLS of F60 minus rejected B02 mean 5-session net return on reversal per 0.1, controls trailing20 daily market mean log return, positive breadth and dispersion. Same-date mixed pools and complete endpoints only, no refill. >=100 dates, full rank, condition <=1e9; 60-session circular block bootstrap 3000, Bonferroni2 across nested windows. Positive coefficient hypothesized; no threshold search.','secondary':'F60 absolute and rejected return slopes; leave-year-out; no strategy promotion. CORE12 fixed closing-price proxy, no stops/account replay, label selection and actual fills not certified.'})
+          p=list(Path('input').rglob('events.csv'));assert len(p)==1
+          e=pd.read_csv(p[0]);B=e[e.pool=='B02'].copy();F=e[e.pool=='F60']
+          assert len(B)==8865 and len(F)==1624 and int(B.flag.sum())==1624
+          assert set(zip(F.code,F.date))==set(zip(B.loc[B.flag==1,'code'],B.loc[B.flag==1,'date']))
+          assert not B.duplicated(['date','code']).any()
+          B=B[(B.date>='2021-09-25')&(B.date<='2026-09-24')].copy()
+          c=duckdb.connect('ashare.duckdb',read_only=True);c.execute('SET threads=4')
+          cal=pd.to_datetime(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2021-06-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          ds=cal.dt.strftime('%Y-%m-%d').tolist();ix={t:i for i,t in enumerate(ds)}
+          m=c.execute("""
+          WITH d AS (
+           SELECT calendar_date,row_number() OVER(ORDER BY calendar_date) k FROM trade_calendar
+           WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2021-06-01' AND DATE '2026-09-24'
+          ), scope AS (
+           SELECT security_id,baostock_code,list_date,delist_date FROM security_master
+           WHERE list_date<=DATE '2026-09-24' AND (delist_date IS NULL OR delist_date>=DATE '2021-06-01')
+           AND regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          ), raw AS (
+           SELECT b.security_id,b.trade_date,d.k,b.close,b.preclose,b.tradestatus,b.isST
+           FROM bars b JOIN scope s USING(security_id) JOIN d ON b.trade_date=d.calendar_date
+           WHERE b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)
+          ), adj AS (
+           SELECT raw.*,coalesce(f.back_factor,1.0) fac,f.ex_date fd
+           FROM raw ASOF LEFT JOIN adj_factors f ON raw.security_id=f.security_id AND raw.trade_date>=f.ex_date
+          ), a AS (
+           SELECT *,CASE WHEN tradestatus=1 AND isST=0 AND close>0 AND preclose>0 AND fac>0
+           AND isfinite(close*fac) AND (fd IS NULL OR fd<=trade_date) THEN close*fac END ac
+           FROM adj
+          ), lagged AS (
+           SELECT *,lag(ac) OVER w prev,lag(ac,6) OVER w p6,lag(k,6) OVER w k6,
+           count(ac) OVER (PARTITION BY security_id ORDER BY k ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) n7
+           FROM a WINDOW w AS (PARTITION BY security_id ORDER BY k)
+          ), bridged AS (
+           SELECT *,CASE WHEN prev>0 AND ac>0 AND abs(preclose*fac/prev-1)<=.005 THEN 1 ELSE 0 END good
+           FROM lagged
+          ), paths AS (
+           SELECT *,sum(good) OVER (PARTITION BY security_id ORDER BY k ROWS BETWEEN 5 PRECEDING AND CURRENT ROW) g6
+           FROM bridged
+          ), eligible AS (
+           SELECT k,trade_date,security_id,ln(ac/prev) r1,ln(prev/p6) r5
+           FROM paths WHERE k-k6=6 AND n7=7 AND g6=6 AND prev>0 AND p6>0 AND ac>0
+          ), ranks AS (
+           SELECT *,rank() OVER(PARTITION BY k ORDER BY r1)+(count(*) OVER(PARTITION BY k,r1)-1)/2.0 rk1,
+           rank() OVER(PARTITION BY k ORDER BY r5)+(count(*) OVER(PARTITION BY k,r5)-1)/2.0 rk5
+           FROM eligible
+          )
+          SELECT k,trade_date,count(*) n,count(DISTINCT security_id) unique_n,
+           -corr(rk1,rk5) reversal,avg(r1) market_return,avg(CASE WHEN r1>0 THEN 1.0 ELSE 0.0 END) breadth,
+           stddev_samp(r1) dispersion
+          FROM ranks GROUP BY k,trade_date ORDER BY k
+          """).df();c.close()
+          assert (m.n==m.unique_n).all()
+          m['date']=pd.to_datetime(m.trade_date).dt.strftime('%Y-%m-%d')
+          assert m.date.max()<='2026-09-24' and not m.date.duplicated().any()
+          m=m.set_index('date').reindex(ds)
+          metrics=['reversal','market_return','breadth','dispersion']
+          m.loc[m.n.fillna(0)<100,metrics]=np.nan
+          for col in metrics:m[col+'20']=m[col].rolling(20,min_periods=20).mean()
+          assert m.reversal.dropna().abs().max()<=1+1e-9
+          for col in metrics:
+              x=m[col].to_numpy(float);v=m[col+'20'].to_numpy(float)
+              expected=np.array([np.mean(x[i-19:i+1]) if i>=19 else np.nan for i in range(len(x))])
+              assert np.allclose(v,expected,equal_nan=True,atol=1e-12)
+          m.to_csv('rev01/market.csv')
+          emit('REV01_MARKET',{'calendar_days':len(m),'reversal20_known':int(m.reversal20.notna().sum()),'median_names':float(m.n.median()),'min_names':int(m.n.min()),'max_date':str(m.index.max()),'prefix_checks':4*len(m)})
+          rows=[];qa={'all_dates':int(B.date.nunique()),'mixed':0,'complete':0,'market_known':0}
+          for date,g in B.groupby('date'):
+              if g.flag.nunique()!=2:continue
+              qa['mixed']+=1
+              if not np.isfinite(g.net.to_numpy(float)).all():continue
+              qa['complete']+=1
+              x=m.loc[date]
+              v=x[[q+'20' for q in metrics]].to_numpy(float)
+              if not np.isfinite(v).all():continue
+              qa['market_known']+=1
+              f=float(g[g.flag==1].net.mean());r=float(g[g.flag==0].net.mean())
+              rows.append({'date':date,'k':ix[date],'F60':f,'REJECT':r,'spread':f-r,'reversal':v[0],'mret':v[1],'breadth':v[2],'disp':v[3]})
+          D=pd.DataFrame(rows);assert len(D)>0
+          D.to_csv('rev01/daily.csv',index=False);emit('REV01_QA',qa)
+          def analyze(g,window,endpoint,bootstrap):
+              X=np.column_stack([np.ones(len(g)),g.reversal/.1,g.mret/.01,(g.breadth-.5)/.2,g.disp/.02])
+              y=g[endpoint].to_numpy(float)
+              def fit(x,y):
+                  if len(y)<5 or np.linalg.matrix_rank(x)<5 or np.linalg.cond(x)>1e9:return None
+                  return float(np.linalg.lstsq(x,y,rcond=None)[0][1])
+              point=fit(X,y);support=len(g)>=100 and point is not None
+              lo=int(g.k.min());hi=int(g.k.max());N=hi-lo+1
+              pos=g.k.to_numpy(int)-lo
+              A=np.zeros((N,5,5));bb=np.zeros((N,5))
+              A[pos]=X[:,:,None]*X[:,None,:];bb[pos]=X*y[:,None]
+              draw=[]
+              if bootstrap and support:
+                  rng=np.random.default_rng(52097)
+                  for _ in range(3000):
+                      idx=(rng.integers(0,N,size=int(np.ceil(N/60)))[:,None]+np.arange(60)).ravel()[:N]%N
+                      w=np.bincount(idx,minlength=N)
+                      a=np.einsum('nij,n->ij',A,w);b=np.einsum('ni,n->i',bb,w)
+                      if np.linalg.matrix_rank(a)==5 and np.linalg.cond(a)<=1e18:draw.append(float(np.linalg.solve(a,b)[1]))
+              years=g.date.str[:4].to_numpy()
+              result={'window':window,'endpoint':endpoint,'dates':len(g),'support_pass':support,'effect_per_0_1':point,'ci_adjusted':np.quantile(draw,[.0125,.9875]).tolist() if len(draw)>=2850 else None,'bootstrap_valid':len(draw),'mean_net_or_spread':float(y.mean()),'leave_year_out':{str(t):fit(X[years!=t],y[years!=t]) for t in sorted(set(years))},'by_year':{str(t):{'dates':int((years==t).sum()),'effect':fit(X[years==t],y[years==t])} for t in sorted(set(years))}}
+              emit('REV01_RESULT',result);return result
+          res=[]
+          for window,cut in [('3Y','2023-09-25'),('5Y','2021-09-25')]:
+              g=D[D.date>=cut];assert len(g)>0
+              for endpoint in ('spread','F60','REJECT'):res.append(analyze(g,window,endpoint,endpoint=='spread'))
+          pd.DataFrame(res).to_json('rev01/results.json',orient='records',indent=2)
+          emit('REV01_COMPLETE',{'tests':len(res),'status':'development diagnostic only; no trading rule'})
+          PY
+          python -m py_compile rev01/experiment.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u rev01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rev01
+          path: rev01/
