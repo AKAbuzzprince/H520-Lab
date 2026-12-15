@@ -1,0 +1,85 @@
+name: S25 provider recovery QA
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-s25-provider-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned provider and test recovery
+        run: |
+          set -euo pipefail
+          mkdir -p parity wheel
+          python -m pip download --no-deps --only-binary=:all: -d wheel baostock==0.9.4
+          echo '0bf71c6069ab5890ff3596632f9c3f8f1fbc6bfcac582c2f9d6a5c11ab2cfaf8  wheel/baostock-0.9.4-py3-none-any.whl' | sha256sum -c -
+          python -m pip install --disable-pip-version-check wheel/baostock-0.9.4-py3-none-any.whl pandas==3.1.2 numpy==2.4.6
+          python scripts/h520_s25_resilient.py --selftest
+          python - <<'PY'
+          import pathlib,textwrap
+          s=pathlib.Path('.github/workflows/h520-s25-console.yml').read_text()
+          body=s.split("cat > parity/daily_screen.py <<'PY'\n",1)[1].split("\n          PY\n",1)[0]
+          pathlib.Path('parity/daily_screen.py').write_text(textwrap.dedent(body)+'\n')
+          PY
+          python -m py_compile parity/daily_screen.py
+      - name: Probe same-provider independent route and compare existing observed cohort
+        env:
+          SIGNAL_DATE: '2026-12-15'
+          CANDIDATES: '603598,002703,603258,603248,603616'
+          REQUEST_ID: 'a5250000-0000-4000-8000-000000000001'
+          HOLDING_CODE: ''
+          SAVED_EXAMPLE: 'false'
+        run: |
+          set -euo pipefail
+          python -u - <<'PY'
+          import os,sys,subprocess,socket,json,pathlib
+          p=pathlib.Path('parity/report.json')
+          result={'primary':'public-api.baostock.com','backup':'www.baostock.com','version':'0.9.4','parity':False,'independent_routes':False,'backup_admitted':False}
+          reports={}
+          for name,host in [('primary',result['primary']),('backup',result['backup'])]:
+              if name=='backup' and result.get('primary_denied'):break
+              try:
+                  ips=sorted(set(x[4][0] for x in socket.getaddrinfo(host,10030,type=socket.SOCK_STREAM)))
+                  result[name+'_ips']=ips
+                  with socket.create_connection((host,10030),timeout=8):pass
+                  if name=='backup':
+                      result['independent_routes']=bool(ips and result.get('primary_ips') and not(set(ips)&set(result['primary_ips'])))
+                      if not result['independent_routes']:
+                          result[name+'_error']='same or unknown route; do not treat as independent backup'
+                          break
+                  if p.exists():p.unlink()
+                  rc=subprocess.run([sys.executable,'-u','parity/daily_screen.py'],env={**os.environ,'H520_BS_HOST':host},timeout=150).returncode
+                  if not p.exists():raise RuntimeError('no report')
+                  r=json.loads(p.read_text())
+                  if rc or not r.get('evaluated'):
+                      reason=str(r.get('reason',''))+' '+json.dumps(r.get('data_failures',[]))
+                      if name=='primary' and any(x in reason.lower() for x in ['429','403','denied','blacklist','封禁','限流','黑名单']):result['primary_denied']=True
+                      raise RuntimeError(reason[:180])
+                  reports[name]=r
+                  result[name+'_code']=r.get('consensus_code')
+                  result[name+'_coverage']=r.get('available_count')
+                  print('PROBE_ROUTE',name,host,result[name+'_code'],result[name+'_coverage'],flush=True)
+              except Exception as e:result[name+'_error']=str(e)[:250]
+          if set(reports)=={'primary','backup'}:
+              a,b=reports['primary'],reports['backup']
+              keys=['input_codes','session_dates','ranked_shadow_candidates','shallow_ranked_shadow_candidates','consensus_code']
+              rows=lambda r:sorted((s['code'],s['raw_sha256'],s['factor_sha256']) for s in r['stocks'])
+              result['parity']=all(a.get(k)==b.get(k) for k in keys) and rows(a)==rows(b) and len(rows(a))==5
+          result['backup_admitted']=bool(result['parity'] and result['independent_routes'])
+          pathlib.Path('provider-qa.json').write_text(json.dumps(result,indent=2))
+          print('PROVIDER_QA '+json.dumps(result),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s25-provider-qa
+          path: provider-qa.json
+          retention-days: 3
