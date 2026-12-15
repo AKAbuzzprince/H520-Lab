@@ -12,6 +12,10 @@ on:
       request_id:
         required: true
         type: string
+      holding_code:
+        required: false
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -23,6 +27,7 @@ jobs:
       SIGNAL_DATE: ${{ inputs.signal_date }}
       CANDIDATES: ${{ inputs.candidates }}
       REQUEST_ID: ${{ inputs.request_id }}
+      HOLDING_CODE: ${{ inputs.holding_code || '' }}
       SAVED_EXAMPLE: 'false'
     steps:
       - uses: actions/setup-python@v5
@@ -127,7 +132,7 @@ jobs:
               # Use the original adjustment basis and same B02 cooldown.
               clean=normal&~bridge&np.isfinite(ac/lag(ac)-1)&(turn>0)
               k=len(dates)-1
-              row.update(raw_close=v(cl[-1]),adjusted_close=v(ac[-1]),adjust_factor=v(factor[-1]),is_st=bool(st[-1]==1),shallow_depth=None,shallow_peak_date=None,shallow_trough_date=None,shallow_status='MISSING_CLEAN61')
+              row.update(raw_close=v(cl[-1]),adjusted_close=v(ac[-1]),adjust_factor=v(factor[-1]),is_st=bool(st[-1]==1),is_trading=bool(status[-1]==1),shallow_depth=None,shallow_peak_date=None,shallow_trough_date=None,shallow_status='MISSING_CLEAN61')
               if k>=61 and clean[k-60:k+1].all():
                   peak=k-35+int(np.argmax(ac[k-35:k-9]))
                   trough=peak+1+int(np.argmin(ac[peak+1:k-4]))
@@ -145,8 +150,12 @@ jobs:
               if os.environ['SAVED_EXAMPLE'].lower()=='true':raise ValueError('saved example disabled')
               s=os.environ['CANDIDATES']
               codes=list(dict.fromkeys(x for x in re.split(r'[\s,，、;；]+',s.strip()) if x))
-              if not 1<=len(codes)<=80 or any(not re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',x) for x in codes):raise ValueError('require 1-80 unique mainboard codes')
+              if not 0<=len(codes)<=80 or any(not re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',x) for x in codes):raise ValueError('require 0-80 unique mainboard codes')
               report['candidate_count']=len(codes)
+              report['input_codes']=codes
+              holding=os.environ.get('HOLDING_CODE','').strip()
+              if holding and not re.fullmatch(r'(60[0135]|00[0-3])[0-9]{3}',holding):raise ValueError('invalid holding code')
+              report['holding_code']=holding
               report.update(status='BLOCKED_CALENDAR',reason='calendar unavailable')
               lg=bs.login()
               if str(lg.error_code)!='0':raise RuntimeError('provider login '+str(lg.error_code))
@@ -168,6 +177,10 @@ jobs:
               report['data_failures']=failures
               report['available_count']=len(report['stocks'])
               if failures:raise ValueError('one or more candidates incomplete; no partial-cohort ranking')
+              if holding:
+                  hcode=('sh.' if holding.startswith('6') else 'sz.')+holding
+                  report['holding_data']=next((v for v in report['stocks'] if v['code']==hcode),None)
+                  if report['holding_data'] is None:report['holding_data']=run_one(hcode,dates,d)
               tm,rm,h,sel=rank(report['stocks'])
               eligible=[x for x in report['stocks'] if x['today_proxy_cooled']]
               sh=sorted(eligible,key=lambda x:(x['shallow_depth'] if x['shallow_depth'] is not None else float('inf'),-x['turn20_proxy'],-x['amount20_proxy'],x['code']))
