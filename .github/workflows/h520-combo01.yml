@@ -1,0 +1,321 @@
+name: H520-COMBO01 frozen F60 and BURST rank ablation
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-combo01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst01
+          run-id: 49204028804
+          github-token: ${{ github.token }}
+          path: burst
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: h520-reset03a-events-*
+          run-id: 49092802238
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst02-ranking
+          run-id: 49207307985
+          github-token: ${{ github.token }}
+          path: original
+      - name: Refit frozen BURST and verify original scores
+        run: |
+          set -euo pipefail
+          mkdir -p out combo01
+          (cd burst && sha256sum -c SHA256SUMS.txt) > out/burst_verification.txt
+          (cd original && sha256sum -c SHA256SUMS.txt) > out/original_verification.txt
+          find prior -name events.parquet -print0 | sort -z | xargs -0 sha256sum > out/reset_input_sha256.txt
+          test "$(find prior -name events.parquet | wc -l)" = 5
+          python -m pip install --disable-pip-version-check numpy pandas pyarrow 'scikit-learn==1.7.2' duckdb==2.0.1 requests
+          python -m pip freeze > out/environment.txt
+          cat > out/score.py <<'PY'
+          import json,numpy as np,pandas as pd
+          from pathlib import Path
+          from sklearn.preprocessing import StandardScaler
+          from sklearn.linear_model import LogisticRegression
+          from sklearn.metrics import average_precision_score,roc_auc_score,brier_score_loss
+          O=Path('out');cut=pd.Timestamp('2026-09-24')
+          def emit(tag,x):
+              (O/(tag+'.json')).write_text(json.dumps(x,ensure_ascii=False,indent=2,allow_nan=False))
+              print(tag,json.dumps(x,ensure_ascii=False,allow_nan=False),flush=True)
+          def report(tag,d,n=100):
+              d.to_csv(O/(tag+'.csv'),index=False)
+              print(tag,d.head(n).to_json(orient='records',date_format='iso'),flush=True)
+          # Confirm dependency compatibility before fitting historical data.
+          from sklearn import __version__ as sklearn_version
+          assert sklearn_version=='1.7.2'
+          smoke=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+          smoke.fit(np.array([[-2.],[-1.],[1.],[2.]]),np.array([0,0,1,1]))
+          assert smoke.predict_proba(np.array([[1.]]))[0,1]>.5
+          print('LOGISTIC_DEPENDENCY_QA_PASS',sklearn_version,flush=True)
+          features=['logcap','logamt20','turn20','g1','g5','g20','g60','sigma20','down20','room60','vr']
+          emit('manifest',{'stage':'BURST02_FROZEN_RANKING_DEVELOPMENT','source_runs':[49204028804,49092802238],
+          'source_artifact':16713683580,'cutoff':'2026-09-24',
+          'question':'Does a frozen combination of already observed pre-board features improve 5-session closing-limit incidence within H520 compared with equal-capacity turnover ranking? Not a proof of 520 superiority to ordinary repair.',
+          'population':'BURST01 H520 state7, nonboard signal day, causal cooldown10, historical feature-complete rows. No future selection. All test years are within reused development sample.',
+          'features':features,'feature_timing':'RESET03A signal-day features and BURST01 past volume ratio; no board labels, entry or future returns among predictors; logcap is original float-cap proxy, not certified total cap.',
+          'estimator':'StandardScaler fit on training only, L2 logistic regression C=1, lbfgs, max_iter=1000, no class weighting or feature selection. Expanding annual train/test: 2017-2020 initial train, test each 2021..2026 through cutoff. Training label endpoint strictly before first test session; embargo at least 5 exchange sessions. No hyperparameter search, no threshold tuning.',
+          'primary':'Equal daily mean b5 incidence for top floor(N/5) model scores minus same-size top turnover rank on dates with >=20 pre-outcome feature-complete signals. All selections made before considering label maturity/availability; exact canonical code tie-break. Compare also full pool and top4 model/turnover as secondary.',
+          'gate':'At least 60 paired dates, >=90% label coverage both arms and >=70% feature coverage H520 in test period. Primary 95% block interval >0 required for predictive improvement. Report net economics separately, not a strategy promotion.',
+          'cost':'r5 original quote proxy; 75.2bp illustrative round-trip per assumed entry. Missing-entry cash and unknown-return sensitivity: for nonentry assign zero; assumed entry with missing r5 assign zero or -1 then subtract cost; distinguish full-loss stress from actual realized return. No account simulation, no certified executions.',
+          'inference':'Equal-date means; 60-session moving block bootstrap 10000 draws seed20261214 on calendar including dates without comparison. Per-year and leave-one-year-out. Secondary endpoints descriptive. No independent validation; sealed data untouched.'})
+          cols=['code','date','state','label','entry','turn20','g5','vr','r5','r10','m5','b5','b10','pair10','cooldown10','k','next_open_below_upper']
+          d=pd.read_parquet('burst/burst_panel.parquet',columns=cols)
+          d.date=pd.to_datetime(d.date)
+          assert len(d)==2433611 and d.date.max()<=cut and not d.duplicated(['code','date']).any()
+          p=d[d.state.eq(7)].copy()
+          p0=p[p.cooldown10]
+          assert int(p0.b5.eq(1).sum())==12772 and int(p0.b5.notna().sum())==267465
+          del p0
+          emit('REPLAY_PASS',{'nonboard_rows':len(d),'cooldown_520':int(p.cooldown10.sum()),'board5_hits':int(p.loc[p.cooldown10,'b5'].eq(1).sum()),'board5_known':int(p.loc[p.cooldown10,'b5'].notna().sum())})
+          calendar=d[['k','date']].drop_duplicates().sort_values('k')
+          assert calendar.k.is_unique and calendar.date.is_unique
+          del d
+          extra=[f for f in features if f not in p.columns]
+          fs=sorted(Path('prior').rglob('events.parquet'));assert len(fs)==5
+          q=pd.concat([pd.read_parquet(f,columns=['code','date','state']+extra) for f in fs],ignore_index=True)
+          q=q[q.state.eq(7)].drop(columns='state')
+          q.date=pd.to_datetime(q.date)
+          assert not q.duplicated(['code','date']).any()
+          p=p.merge(q,on=['code','date'],how='left',validate='one_to_one')
+          del q
+          p['feature_ok']=np.isfinite(p[features].to_numpy(dtype=float,na_value=np.nan)).all(axis=1)
+          p['year']=p.date.dt.year
+          coverage=p.groupby('year').agg(n=('code','size'),feature_ok=('feature_ok','sum')).reset_index()
+          coverage['coverage']=coverage.feature_ok/coverage.n
+          report('FEATURE_COVERAGE',coverage)
+          test_base=p[p.year.ge(2021)&p.cooldown10]
+          test_coverage=float(test_base.feature_ok.mean())
+          zall=p[p.feature_ok].copy()
+          z=zall[zall.cooldown10].copy()
+          assert z.entry.notna().all()
+          z['entry_ok']=z.entry.astype(bool)
+          z['ret_known']=np.isfinite(z.r5.to_numpy(dtype=float,na_value=np.nan))
+          z['net_known']=np.where(z.ret_known,z.r5-.00752,np.nan)
+          z['net_zero']=np.where(z.entry_ok,z.r5.fillna(0)-.00752,0.)
+          z['net_loss']=np.where(z.entry_ok,z.r5.fillna(-1)-.00752,0.)
+          assert not (z.ret_known&~z.entry_ok).any()
+          folds=[];coefs=[];pred=[];transport=[]
+          for yr in range(2021,2027):
+              test=z[z.year.eq(yr)].copy()
+              first=calendar[calendar.date.dt.year.eq(yr)].k.min()
+              train=z[z.k.lt(first-5)&z.b5.notna()&z.m5].copy()
+              assert len(train)>1000 and train.b5.nunique()==2 and len(test)>0
+              assert train.k.max()+5<first<=test.k.min()
+              scaler=StandardScaler()
+              X=scaler.fit_transform(train[features].to_numpy(float))
+              model=LogisticRegression(C=1,penalty='l2',solver='lbfgs',max_iter=1000,random_state=20261214)
+              model.fit(X,train.b5.to_numpy(int))
+              if model.n_iter_.max()>=1000:raise RuntimeError('model_nonconvergence')
+              test['score']=model.predict_proba(scaler.transform(test[features].to_numpy(float)))[:,1]
+              test['fold']=yr
+              known=test[test.b5.notna()&test.m5]
+              folds.append({'year':yr,'train_n':len(train),'train_last':train.date.max(),'test_n':len(test),'test_known':len(known),
+              'train_prevalence':float(train.b5.mean()),'test_prevalence':float(known.b5.mean()),
+              'AP_model':average_precision_score(known.b5,known.score),'AP_turnover':average_precision_score(known.b5,known.turn20),
+              'AUC_model':roc_auc_score(known.b5,known.score),'AUC_turnover':roc_auc_score(known.b5,known.turn20),
+              'brier_model':brier_score_loss(known.b5,known.score)})
+              for name,beta in zip(features,model.coef_[0]):
+                  coefs.append({'year':yr,'feature':name,'standardized_coef':float(beta)})
+              pred.append(test)
+              if yr>=2021:
+                  u=zall[zall.year.eq(yr)].copy()
+                  assert u.k.min()>=first and train.k.max()+5<first
+                  u['score']=model.predict_proba(scaler.transform(u[features].to_numpy(float)))[:,1]
+                  transport.append(u[['code','date','score','cooldown10']])
+          x=pd.concat(pred,ignore_index=True)
+          report('FOLDS',pd.DataFrame(folds));report('COEFFICIENTS',pd.DataFrame(coefs),66)
+          
+          old=pd.read_parquet('original/selection_panel.parquet',columns=['code','date','score','arm'])
+          old.date=pd.to_datetime(old.date)
+          old=old[old.arm.eq('MODEL4')].copy()
+          assert len(old)==4616 and not old.duplicated(['code','date']).any()
+          chk=old.merge(x[['code','date','score']],on=['code','date'],how='left',validate='one_to_one',suffixes=('_old','_new'))
+          assert chk.score_new.notna().all()
+          err=float(np.max(np.abs(chk.score_old-chk.score_new)))
+          assert err<1e-9,err
+          u=pd.concat(transport,ignore_index=True)
+          assert not u.duplicated(['code','date']).any() and u.date.max()<=cut
+          assert np.isfinite(u.score).all()
+          # Preserve the original score, use canonical BaoStock code solely for joining.
+          import re
+          def canonical(c):
+              s=str(c).lower()
+              m=re.fullmatch(r'(?:sh[.]?|sz[.]?)?(\d{6})(?:[.]?(?:sh|sz))?',s)
+              if not m:raise ValueError('unknown code format '+s)
+              n=m.group(1)
+              return ('sh.' if n.startswith('6') else 'sz.')+n
+          u['code']=u.code.map(canonical)
+          assert not u.duplicated(['code','date']).any()
+          u[['code','date','score']].to_parquet(O/'scores.parquet',index=False)
+          emit('COMBO_SCORE_PARITY',{'original_model4_rows':len(chk),'max_abs_error':err,'scored_raw_nonboard_state7':len(u),'cooled_training_unchanged':True,'score_only_output':True,'last_date':str(u.date.max().date())})
+          PY
+          python -m py_compile out/score.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u out/score.py
+      - name: Prepare frozen account comparison
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          start=s.index("          python -u - <<'PY'\n")+len("          python -u - <<'PY'\n")
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          code=code[:code.index('# RD36: compare frozen selection rules')]
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('combo01',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('combo01/results.jsonl','w')")
+          extra=r'''
+          
+          # Direct, one-time frozen combination. No new tuning or future-label exclusion.
+          score_frame=pd.read_parquet('out/scores.parquet')
+          score_frame['date']=pd.to_datetime(score_frame.date)
+          assert score_frame.date.max()<=pd.Timestamp('2026-09-24')
+          assert not score_frame.duplicated(['code','date']).any()
+          lookup=score_frame.set_index(['code','date']).score
+          allkeys=pd.MultiIndex.from_arrays([np.array(codes,object)[S],dates[I]])
+          burst=lookup.reindex(allkeys).to_numpy(float)
+          # Keep F60 gate exact. Alternatives change rank, not candidate membership.
+          conditional['F_BURST']=('H',None,'COMBO_BURST')
+          conditional['F_BLEND']=('H',None,'COMBO_BLEND')
+          audit_rules['F_BURST']=f60
+          audit_rules['F_BLEND']=f60
+          origin=defaultdict(list)
+          for e in original_select(q,False,gg&(I>=first)&(I<last)):origin[int(I[e])].append(int(e))
+          frozen={k:conditional_pool(ids,F) for k,ids in origin.items()}
+          assert sum(map(len,origin.values()))==2651
+          assert sum(bool(v) for v in frozen.values())==311
+          assert sum(map(len,frozen.values()))==573
+          ARMS={'A_F60_ATR':F,'B_F60_BURST':'F_BURST','C_F60_BLEND':'F_BLEND','D_B02_BURST':'COMBO_B02'}
+          emit('COMBO_PROTOCOL',{'scope':'first account stage 2025-01-02..2026-09-24, reused development only; three-to-five-year extension separate if warranted','model':'original BURST02 annual expanding L2 logistic with original cooldown10 training and embargo; score raw nonboard state7 candidates with same features; F60 and B02 retain cooldown20. No refit on F60, no new feature, no tuning','arms':ARMS,'blend':'equal-weight same-day average percentile ranks of ATR and BURST; ties turnover then amount then code','missing':'if any member of relevant admitted daily pool lacks score, entire daily pool falls back to original ATR rank; no score-based removal or future-known substitute. Report full coverage and multi-name rank changes.','primary':'B versus A and C versus A 50bps fixed-notional single-slot account; 20bps and year resets sensitivity. Require positive absolute return and positive increments at both costs, nonworse MDD at primary cost and positive annual increments both years before advancing; no alternative weight scan. D explanatory only; no inferential claim from account paths.','execution':'identical original RD36 single slot 20000 CNY fixed budget, signal+1 open, STOP8, fifth close, original lot sizing and open-known proxy; prices/identity/fills not independently certified.','limits':'original training/dev data reused repeatedly; ranking may change only on multi-name days; no independent validation; no 2026-09-25+ access'})
+          def prep_ranks(beg,end):
+              by=defaultdict(list)
+              for e in original_select(q,False,gg&(I>=beg)&(I<end)):by[int(I[e])].append(int(e))
+              bs=np.full(len(A),np.nan);blend=bs.copy();b02=bs.copy()
+              qa={}
+              panels=[]
+              for name in ('F60','B02'):
+                  stats=Counter()
+                  for k,ids0 in sorted(by.items()):
+                      ids=np.asarray(conditional_pool(ids0,F) if name=='F60' else ids0,int)
+                      if not len(ids):continue
+                      sc=burst[ids];atr=volatility[ids]
+                      complete=bool(np.isfinite(sc).all())
+                      stats['dates']+=1;stats['events']+=len(ids);stats['scored_events']+=int(np.isfinite(sc).sum());stats['complete_dates']+=int(complete)
+                      stats['multi_dates']+=int(len(ids)>1);stats['complete_multi_dates']+=int(complete and len(ids)>1)
+                      if name=='F60':
+                          bs[ids]=sc if complete else atr
+                          blend[ids]=(pd.Series(sc).rank(method='average',pct=True).to_numpy()+pd.Series(atr).rank(method='average',pct=True).to_numpy())/2 if complete else atr
+                      else:b02[ids]=sc if complete else atr
+                      if name=='F60':
+                          aa=min(ids,key=lambda e:sort_key(e,'HIGH_ATR'))
+                          bb=min(ids,key=lambda e:(-bs[e],-A[e,2],-A[e,3],codes[int(S[e])]))
+                          cc=min(ids,key=lambda e:(-blend[e],-A[e,2],-A[e,3],codes[int(S[e])]))
+                          stats['B_top_diff']+=int(aa!=bb);stats['C_top_diff']+=int(aa!=cc)
+                          panels.append((k,aa,bb,cc,complete))
+                  qa[name]=dict(stats)
+              rank_scores['COMBO_BURST']=bs;rank_scores['COMBO_BLEND']=blend;rank_scores['COMBO_B02']=b02
+              return qa,panels
+          def board_label(si,entry,end):
+              # Observed closing-limit incidence, retrospective only. Unknown if path not fully observable.
+              ao,ac,op,cl,normal,upper,lower,bridge,ma5,fac=paths[si]
+              if end<entry:return None
+              sl=slice(entry,end+1)
+              valid=normal[sl]&np.isfinite(cl[sl])&np.isfinite(upper[sl])&~bridge[sl]
+              hit=valid&(cl[sl]>=upper[sl]-.005)
+              if hit.any():return 1
+              return 0 if valid.all() else None
+          code_index={c:i for i,c in enumerate(codes)}
+          def replay_combo(r,beg,end,bps):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000;budget_policy=lambda k,eq,cap:cap
+              try:return run('520',q,'COMBO01',gg,1,'STOP8',r,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          rows=[]
+          for period,beg,end in periods:
+              qa,panels=prep_ranks(beg,end)
+              emit('COMBO_COVERAGE',{'period':period,**qa})
+              # Strict paired fixed-endpoint event diagnostic, no stop, not account simulation.
+              pair=[]
+              for k,a,b,c,complete in panels:
+                  obs=[panel_value(e,50,end) for e in (a,b,c)]
+                  if any(v[0]!='ok' for v in obs):continue
+                  labels=[board_label(int(S[e]),k+1,k+5) for e in (a,b,c)]
+                  pair.append({'date':str(dates[k].date()),'k':k,'complete_scores':complete,'a':obs[0][1],'b':obs[1][1],'c':obs[2][1],'a_board':labels[0],'b_board':labels[1],'c_board':labels[2],'b_changed':a!=b,'c_changed':a!=c})
+              pf=pd.DataFrame(pair)
+              pf.to_csv(f'combo01/{period}_paired_events.csv',index=False)
+              emit('COMBO_PAIRED',{'period':period,'eligible_dates':len(panels),'endpoint_complete_dates':len(pf),'B_minus_A':stat(pf.k.tolist(),(pf.b-pf.a).tolist(),2) if len(pf) else None,'C_minus_A':stat(pf.k.tolist(),(pf.c-pf.a).tolist(),2) if len(pf) else None,'mean_board_rate':{n:float(pf[n+'_board'].mean()) if pf[n+'_board'].notna().any() else None for n in ('a','b','c')} if len(pf) else {}})
+              for bps in (50,20):
+                  base=None
+                  for arm,r in ARMS.items():
+                      z=replay_combo(r,beg,end,bps)
+                      if arm=='A_F60_ATR':
+                          base=z
+                          if period=='FULL' and bps==50:
+                              assert abs(z['return']-1.5232678550344922)<1e-8 and z['sells']==76
+                      t=pd.DataFrame(z['trades'])
+                      counts=Counter();pnl=defaultdict(float)
+                      phase={(int(l[0]),l[3]):l[1] for l in z['ledger'] if l[2] in ('SELL','WRITEOFF')}
+                      labels=[]
+                      for tr in z['trades']:
+                          si=code_index[tr['code']]
+                          end_hold=int(tr['exit'])-(phase.get((int(tr['exit']),tr['code']))!='close')
+                          label=board_label(si,int(tr['entry']),end_hold)
+                          cat='BOARD' if label==1 else 'NO_BOARD' if label==0 else 'UNKNOWN'
+                          counts[cat]+=1;pnl[cat]+=float(tr['pnl']);labels.append(cat)
+                      ret=np.array([t0['ret'] for t0 in z['trades']],float)
+                      d={k:z[k] for k in ('return','mdd','cagr252','buys','sells','avg_hold','avg_exposure','trade_win','trade_payoff','fees','ledger_hash','open_positions','stress_return','without_top_two_pnl_return','counters')}
+                      d.update(period=period,bps=bps,arm=arm,delta_return=z['return']-base['return'],delta_mdd=z['mdd']-base['mdd'],mean_trade=float(ret.mean()) if len(ret) else None,tail10=int((ret>=.1).sum()),loss8=int((ret<=-.08).sum()),held_board_counts=dict(counts),held_board_pnl=dict(pnl))
+                      rows.append(d);emit('COMBO_ACCOUNT',d)
+                      if len(t):
+                          t['board_category']=labels
+                          t['entry_date']=dates[t.entry.to_numpy(int)].strftime('%Y-%m-%d')
+                          t['exit_date']=dates[t.exit.to_numpy(int)].strftime('%Y-%m-%d')
+                      t.to_csv(f'combo01/{period}_{arm}_{bps}_trades.csv',index=False)
+                      pd.DataFrame({'date':dates[beg:end+1],'nav':z['nav'][1:],'exposure':z['daily_exposures']}).to_csv(f'combo01/{period}_{arm}_{bps}_nav.csv',index=False)
+          summary=pd.DataFrame(rows)
+          summary.to_csv('combo01/summary.csv',index=False)
+          for arm in ('B_F60_BURST','C_F60_BLEND'):
+              zz=summary[summary.arm==arm]
+              full=zz[zz.period=='FULL'];primary=full[full.bps==50].iloc[0]
+              gates={'full_positive_both_costs':bool((full['return']>0).all()),'full_increment_both_costs':bool((full.delta_return>0).all()),'nonworse_mdd_primary':bool(primary.delta_mdd>=0),'positive_year_increments_both_costs':bool((zz[zz.period!='FULL'].delta_return>0).all())}
+              emit('COMBO_GATE',{'arm':arm,'gates':gates,'advance_to_longer_development_check':all(gates.values()),'not_alpha_validated':True})
+          emit('COMBO_COMPLETE',{'runs':len(rows),'status':'development only; no tuning; no independent validation','seconds':time.monotonic()-t0})
+          out.close()
+          
+          '''
+          final=code+'\n'+extra
+          compile(final,'combo01','exec')
+          Path('combo01/experiment.py').write_text(final)
+          print('COMBO_SYNTAX_OK',hashlib.sha256(final.encode()).hexdigest())
+          PY
+      - name: Restore pinned account data
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+      - name: Replay four frozen arms
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u combo01/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-combo01
+          path: |
+            combo01/
+            out/
