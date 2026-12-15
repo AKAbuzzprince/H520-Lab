@@ -1,0 +1,114 @@
+name: H520-BURST-CAT01 S00E April document evidence
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-cat01-s00e.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-cat01-s00d
+          run-id: 49480056427
+          github-token: ${{ github.token }}
+          path: source
+      - name: Verify inventory and extract document evidence
+        run: |
+          set -euo pipefail
+          mkdir -p out/pdfs out/text
+          (cd source && sha256sum -c SHA256SUMS.txt) > out/source_verification.txt
+          python -m pip install --disable-pip-version-check requests pandas pymupdf
+          cat > out/evidence.py <<'PY'
+          import datetime as dt,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urlparse
+          import pandas as pd,requests,fitz
+          O=Path('out');S=Path('source');CUT='2026-09-24'
+          def emit(tag,d):
+              print(tag,json.dumps(d,ensure_ascii=False,default=str),flush=True)
+              (O/(tag+'.json')).write_text(json.dumps(d,ensure_ascii=False,indent=2,default=str))
+          status=json.loads((S/'CAT01D_STATUS.json').read_text())
+          assert status['status']=='METADATA_PILOT_ONLY' and status['mainboard_metadata']==137 and status['price_rows_read']==0
+          d=pd.read_csv(S/'mainboard_inventory.csv',dtype={'id':str,'code':str,'org_id':str})
+          assert len(d)==137 and not d.duplicated(['id','code']).any() and d.mainboard.eq(True).all()
+          d['source_day']=d.url_date.fillna(d.timestamp_cn.str[:10])
+          assert d.source_day.notna().all() and (d.source_day<=CUT).all()
+          assert d.source_day.str[:4].isin(['2024','2025','2026']).all() and d.source_day.str[5:7].eq('04').all()
+          d=d.sort_values(['source_day','code','id'])
+          emit('CAT01E_PROTOCOL',{'stage':'all retained April mainboard candidates document evidence census, not market census','source_run':49480056427,'source_artifact':16851866523,'documents':137,'request_budget':137,'minimum_spacing_seconds':1,'scope':'download original revision PDFs, retain extracted pages and SHA256, surface numeric and textual evidence for reviewers; no automatic semantic direction or inferred original announcement','review_definition':'same issuer, reporting period, metric and units; both interval endpoints nondecreasing with at least one strict increase for UP, converse DOWN; crossed bounds unknown; administrative errors and accounting changes separately excluded; require verified earlier original notice and independent first-public evidence before admission','co_disclosure':'flag text references to annual report or earnings flash for review, not verified simultaneous release','no_price_data':True,'no_post_cutoff_data':True,'stop_on_access_block':True})
+          s=requests.Session();s.headers.update({'User-Agent':'H520-CAT01/1.0 (bounded public disclosure evidence audit)','Accept':'application/pdf'})
+          audit=[];snips=[];cache={};halt=None;calls=0
+          for r in d.itertuples(index=False):
+              row={'id':r.id,'code':r.code,'org_id':r.org_id,'source_day':r.source_day,'title':r.title,'url':r.url}
+              try:
+                  u=urlparse(r.url)
+                  if u.scheme!='https' or u.hostname!='static.cninfo.com.cn':raise ValueError('unexpected_host')
+                  if r.url not in cache:
+                      if calls>=137:halt='request_budget';break
+                      time.sleep(1);calls+=1
+                      with s.get(r.url,timeout=(15,40),stream=True) as res:
+                          if res.status_code in (401,403,429):
+                              halt='http_'+str(res.status_code);break
+                          res.raise_for_status()
+                          if urlparse(res.url).hostname!='static.cninfo.com.cn':raise ValueError('redirect_host')
+                          chunks=[];n=0
+                          for chunk in res.iter_content(65536):
+                              n+=len(chunk)
+                              if n>20*1024*1024:raise ValueError('size_limit')
+                              chunks.append(chunk)
+                      b=b''.join(chunks)
+                      if not b.startswith(b'%PDF'):raise ValueError('not_pdf')
+                      h=hashlib.sha256(b).hexdigest();(O/'pdfs'/(h+'.pdf')).write_bytes(b)
+                      with fitz.open(stream=b,filetype='pdf') as doc:
+                          pages=[p.get_text(sort=True) for p in doc]
+                      (O/'text'/(h+'.txt')).write_text('\n'.join(f'PAGE {i+1}\n{x}' for i,x in enumerate(pages)))
+                      chars=sum(map(len,pages))
+                      cache[r.url]={'sha256':h,'pages':len(pages),'chars':chars,'status':'TEXT_EXTRACTED' if chars>100 else 'TEXT_INSUFFICIENT'}
+                  row.update(cache[r.url])
+                  # Extract page references only, without interpreting changes.
+                  pages=(O/'text'/(row['sha256']+'.txt')).read_text()
+                  parts=re.split(r'(?m)^PAGE (\d+)\n',pages)
+                  for i in range(1,len(parts),2):
+                      pg=int(parts[i]);t=parts[i+1]
+                      tags=[k for k,pat in {
+                          'prior_or_revised':r'修正前|更正前|原预计|前次|原业绩预告|修正后|更正后|本次预计',
+                          'profit_metric':r'归属于.{0,15}股东.{0,10}净利润|归母净利润|扣除非经常性损益',
+                          'reason':r'修正原因|更正原因|差异原因|业绩预告.{0,10}原因',
+                          'co_disclosure_hint':r'年度报告|业绩快报',
+                          'error_hint':r'笔误|录入错误|单位错误|计算错误|会计差错|正负号'
+                      }.items() if re.search(pat,re.sub(r'\s+','',t))]
+                      if tags:
+                          snips.append({'id':r.id,'code':r.code,'sha256':row['sha256'],'page':pg,'tags':'|'.join(tags),'page_text':t})
+              except Exception as e:
+                  row.update({'status':'FAILED','error':str(e)[:200]})
+              audit.append(row)
+          a=pd.DataFrame(audit,columns=None if audit else ['id','code','source_day','title','url','status'])
+          assert not a.duplicated(['id','code']).any()
+          a.to_csv(O/'pdf_audit.csv',index=False)
+          e=pd.DataFrame(snips,columns=['id','code','sha256','page','tags','page_text']);e.to_csv(O/'page_evidence.csv',index=False)
+          review=d[['id','code','org_id','source_day','timestamp_cn','title','url']].merge(a[['id','code','status']+[x for x in ['sha256','pages'] if x in a]],on=['id','code'],how='left',validate='one_to_one')
+          review.status=review.status.fillna('NOT_ATTEMPTED')
+          for col in ['original_id','original_pdf_sha256','original_page','original_first_public_evidence','revision_first_public_evidence','revision_page','fiscal_period','profit_metric','currency_unit','old_low','old_high','new_low','new_high','same_period_metric_verified','correction_chain','co_disclosure','direction','reason_type','exclusion_reason','review_status']:
+              review[col]=''
+          for reviewer in ['A','B']:
+              review.assign(reviewer=reviewer,review_status='NOT_REVIEWED').to_csv(O/f'review_{reviewer}.csv',index=False)
+          counts=review.groupby([review.source_day.str[:4],'status']).size().rename('count').reset_index()
+          counts.to_csv(O/'year_status.csv',index=False)
+          tags={k:int(e.loc[e.tags.str.contains(k,regex=False),['id','code']].drop_duplicates().shape[0]) for k in ['prior_or_revised','profit_metric','reason','co_disclosure_hint','error_hint']} if len(e) else {}
+          emit('CAT01E_STATUS',{'status':'DOCUMENT_EVIDENCE_ONLY' if not halt and len(a)==len(d) else 'PARTIAL_DOCUMENT_EVIDENCE','inventory':len(d),'attempted':len(a),'requests':calls,'text_extracted':int(a.status.eq('TEXT_EXTRACTED').sum()),'year_status':counts.to_dict('records'),'page_evidence_rows':len(e),'document_text_hints':tags,'halt':halt,'verified_original_pairs':0,'verified_upward':None,'verified_downward':None,'independent_review':'NOT_RUN','coverage_certified':False,'first_public_certified':False,'price_rows_read':0,'economic_test':'NOT_RUN'})
+          PY
+          python -m py_compile out/evidence.py
+          python -u out/evidence.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-cat01-s00e
+          path: out/
