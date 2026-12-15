@@ -140,7 +140,7 @@ class QA(unittest.TestCase):
         a=self.enter();a.close(quotes())
         for k in range(2,6):
             a.close_plan(no_candidates());a.open(quotes())
-            a.close({A:q(9,sell=k!=5),B:q()})
+            a.close({A:q(9 if k==5 else 10,sell=k!=5),B:q()})
         self.assertEqual(a.books['F60']['pos']['pending'],'time_delayed')
         a.close_plan(no_candidates());a.open(quotes(8.9,10))
         self.assertIsNone(a.books['F60']['pos'])
