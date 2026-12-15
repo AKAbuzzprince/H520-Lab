@@ -1,0 +1,52 @@
+name: H520 FS-R0 five-year and near-ten-year continuous replay
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-fs-long-replay.yml'
+      - 'scripts/h520_fs_long_replay.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ma-dev
+          run-id: 49109791289
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-fs01
+          run-id: 49489589684
+          github-token: ${{ github.token }}
+          path: fs1
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-fs02
+          run-id: 49491306388
+          github-token: ${{ github.token }}
+          path: fs2
+      - name: Pinned environment and replay
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+          python -m py_compile scripts/h520_fs_long_replay.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u scripts/h520_fs_long_replay.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-fs-long-replay
+          path: long_replay/
+          retention-days: 90
