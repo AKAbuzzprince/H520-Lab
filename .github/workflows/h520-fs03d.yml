@@ -217,9 +217,10 @@ jobs:
           # Re-read full artifact, not recent-only B subset inherited above.
           hist=pd.read_csv(list(Path('base_input').rglob('events.csv.gz'))[0],float_precision='round_trip')
           assert len(hist)==12558 and hist.cooled.sum()==8204 and hist.F60.sum()==1624
-          calendar=pd.DatetimeIndex(c.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+          with duckdb.connect('ashare.duckdb',read_only=True) as hist_db:
+              calendar=pd.DatetimeIndex(hist_db.execute("SELECT calendar_date FROM trade_calendar WHERE is_trading_day=1 AND calendar_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24' ORDER BY 1").df().iloc[:,0])
+              oldidx=hist_db.execute("SELECT trade_date,open,close FROM index_daily WHERE baostock_code='sh.000852' AND trade_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24' ORDER BY 1").df()
           assert calendar.is_unique and calendar.is_monotonic_increasing
-          oldidx=c.execute("SELECT trade_date,open,close FROM index_daily WHERE baostock_code='sh.000852' AND trade_date BETWEEN DATE '2016-09-01' AND DATE '2026-09-24' ORDER BY 1").df()
           assert not oldidx.trade_date.duplicated().any()
           ix=oldidx.set_index('trade_date')[['open','close']].reindex(calendar)
           # Parent recent index may have verified fallback; preserve its exact values.
