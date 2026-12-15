@@ -33,9 +33,9 @@ def rank_rows(rows):
     high=[r for r in normalized if r['turn20']>=tm and r['room60'] is not None]
     rm=median([r['room60'] for r in high]) if len(high)>=2 else None
     f=[r for r in high if rm is not None and r['room60']<rm]
-    # F60 pool membership is independent of ATR availability.
-    # Frozen parent puts missing rank scores last, not outside the pool.
-    f.sort(key=lambda r:(r['atr_rel'] is None,-r['atr_rel'] if r['atr_rel'] is not None else D(0),-r['turn20'],-r['amount20'],r['code']))
+    # Parent conditional ATR sort is not certified for NaN: fail closed rather than invent a rank.
+    if any(r['atr_rel'] is None for r in f):raise ValueError('F60 ATR unavailable')
+    f.sort(key=lambda r:(-r['atr_rel'],-r['turn20'],-r['amount20'],r['code']))
     s=sorted(normalized,key=lambda r:(r['shallow_depth'] is None,r['shallow_depth'] if r['shallow_depth'] is not None else D(0),-r['turn20'],-r['amount20'],r['code']))
     return {'F60':f,'SHALLOW':s}
 
@@ -115,6 +115,8 @@ class QA(unittest.TestCase):
     def test_reject_scope(self):
         with self.assertRaises(ValueError):synthetic_plan({'scope':'REAL','cooled_b02_complete':True,'rows':[]},empty_book())
         with self.assertRaises(ValueError):synthetic_plan({'scope':'SYNTHETIC_FIXTURE_ONLY','cooled_b02_complete':False,'rows':[]},empty_book())
+    def test_missing_F_atr_blocks(self):
+        with self.assertRaises(ValueError):rank_rows([row(1,8,.1,None,.1),row(2,8,.2,.09,.2)])
     def test_duplicate(self):
         r=row(1,8,.1,.03,.1)
         with self.assertRaises(ValueError):rank_rows([r,r])
