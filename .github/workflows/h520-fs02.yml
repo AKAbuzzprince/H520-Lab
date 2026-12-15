@@ -1,0 +1,281 @@
+name: H520-FS02 fixed and compound capital comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-fs02.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  account:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9986b8235bd00347b2a44e169b8338acbcd3c7a9
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base01
+          run-id: 48787876832
+          github-token: ${{ github.token }}
+          path: base_input
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-base04
+          run-id: 48790095009
+          github-token: ${{ github.token }}
+          path: ref04
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-fs01
+          run-id: 49489589684
+          github-token: ${{ github.token }}
+          path: fs_ref
+      - name: Prepare exact parent engine
+        run: |
+          mkdir -p fs02
+          python - <<'PY'
+          from pathlib import Path
+          import textwrap
+          s=Path('.github/workflows/h520-rd36-paired-path.yml').read_text()
+          marker="          python -u - <<'PY'\n"
+          start=s.index(marker)+len(marker)
+          end=s.index("\n          PY",start)
+          code=textwrap.dedent(s[start:end])
+          anchor="original_select=select\n"
+          assert code.count(anchor)==1
+          code=code[:code.index(anchor)+len(anchor)]
+          extra=r'''
+          # BASE04: account replay, original engine untouched, independent raw selection.
+          from pathlib import Path
+          pp=list(Path('base_input').rglob('events.csv.gz'));assert len(pp)==1
+          B=pd.read_csv(pp[0],float_precision='round_trip')
+          assert len(B)==12558 and B.cooled.sum()==8204 and B.F60.sum()==1624 and not B.duplicated(['date','code']).any()
+          raw_ids=np.flatnonzero(raw_mask(q,gg,False)&(I>=first)&(I<last))
+          K=pd.DataFrame({'eid':raw_ids,'date':[str(dates[int(I[e])].date()) for e in raw_ids],'code':[codes[int(S[e])] for e in raw_ids]})
+          assert not K.duplicated(['date','code']).any()
+          # Key representation is normalized explicitly; fail closed on missing key parity.
+          def norm(x):
+              z=str(x).lower().replace('.','')
+              if z.startswith(('sh','sz')):z=z[2:]
+              assert z.isdigit() and len(z)<=6,z
+              return z.zfill(6)
+          K['key']=K.code.map(norm);B['key']=B.code.map(norm)
+          B=B[(B.date>=str(dates[first].date()))&(B.date<str(dates[last].date()))]
+          J=K.merge(B[['date','key','N_drawdown','N_volume_ratio','turn20','atr','F60']],on=['date','key'],how='left',validate='one_to_one',indicator=True)
+          assert len(J)==len(K) and (J._merge=='both').sum()==len(B)
+          e=J.loc[J._merge=='both','eid'].to_numpy(int)
+          z=J[J._merge=='both']
+          assert np.allclose(A[e,2],z.turn20,atol=1e-10,rtol=0)
+          assert np.allclose(volatility[e],z.atr,atol=1e-10,rtol=0)
+          shallow=np.full(len(A),np.nan);volume=np.full(len(A),np.nan)
+          shallow[e]=-z.N_drawdown.to_numpy(float);volume[e]=z.N_volume_ratio.to_numpy(float)
+          assert np.isfinite(shallow[e]).all() and np.isfinite(volume[e]).all()
+          rank_scores['BASE_SHALLOW']=shallow;rank_scores['BASE_VOLUME']=volume
+          # Same FIXED20 parent pool and same conditional F60 admission function.
+          pp=list(Path('ref04').rglob('summary.json'));assert len(pp)==1
+          ref04=pd.read_json(pp[0])
+          assert len(ref04)==108
+          conditional['BASE_F_SHALLOW']=('H',None,'BASE_SHALLOW')
+          audit_rules['BASE_F_SHALLOW']=f60
+          conditional['BASE_F_VOLUME']=('H',None,'BASE_VOLUME')
+          audit_rules['BASE_F_VOLUME']=f60
+          # In conditional sort_key missing scores must not sort unpredictably.
+          # Scores are finite where known, -inf otherwise; same missing-last and tie order as BASE04.
+          rank_scores['BASE_SHALLOW']=np.where(np.isfinite(shallow),shallow,-np.inf)
+          rank_scores['BASE_VOLUME']=np.where(np.isfinite(volume),volume,-np.inf)
+          arms=[('F_ATR','F60','ALL'),('F_SHALLOW','BASE_F_SHALLOW','ALL'),('F_VOLUME','BASE_F_VOLUME','ALL'),('B_ATR_FDAY','HIGH_ATR','F_DAY'),('B_SHALLOW_FDAY','BASE_SHALLOW','F_DAY'),('B_VOLUME_FDAY','BASE_VOLUME','F_DAY'),('B_ATR_ALL','HIGH_ATR','ALL'),('B_SHALLOW_ALL','BASE_SHALLOW','ALL'),('B_VOLUME_ALL','BASE_VOLUME','ALL')]
+          def pools05(beg,end):
+              sel=original_select(q,False,gg&(I>=beg)&(I<end))
+              d=defaultdict(list)
+              for e in sel:d[int(I[e])].append(int(e))
+              gated={k:conditional_pool(v,F) for k,v in d.items()}
+              for k,v in d.items():
+                  assert conditional_pool(v,'BASE_F_SHALLOW')==gated[k]
+                  assert conditional_pool(v,'BASE_F_VOLUME')==gated[k]
+              cal=np.zeros(len(dates),bool)
+              cal[[k for k,v in gated.items() if v]]=True
+              return sel,d,gated,cal
+          def replay05(rank,gate,beg,end,bps,mode,cal):
+              global initial,cost_floor,budget_policy
+              initial=20000.;cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:
+                  z=run('BASE05',q,'BASE05',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,cal if gate=='F_DAY' else None,1,None,None,5,False,False)
+              finally:
+                  initial=20000.;cost_floor=0.;budget_policy=None
+              if gate=='F_DAY' or rank in (F,'BASE_F_SHALLOW','BASE_F_VOLUME'):
+                  assert all(cal[int(k)] for k,*_ in z['budget_log'])
+              return z
+          sel,d,gated,cal=pools05(first,last)
+          assert len(sel)==2651 and sum(cal)==311 and sum(map(len,gated.values()))==573
+          emit('BASE05_PROTOCOL',{'scope':'2025-01-02..2026-09-24 reused historical development only; fixed20 cooldown all arms; same parent engine and no new thresholds or weights','design':'3x3 rank by opportunity pool: original F60 candidate membership, full B02 candidates only on F60-admitted dates, and full B02 on all dates; ATR, shallow drawdown and volume ratio each. For F-day comparison, calendar rebuilt using original F60 on same boundary-specific cooled cohort before execution and any outcome; not actual F60 order dates. No selection based on later fills. Full pool missing score ranks last as in BASE04. Original F60 score order and other tie-breakers unchanged. Endogenous position paths remain distinct.','primary':'same 20k single-slot fixed notional, 50bps each side, next-open and STOP8, signal+5 exit, lots and min5 fees. Full and year resets, 20bps and compound sensitivities, 20 start offsets fixed50. Exact BASE04 ledger and return parity on original four overlapping fixed20 arms in all 12 period/cost/mode cells.','attribution':'paired closed-trade key code/entry, common PnL difference, strategy-only PnL, residual including terminal marks; identity only, not causal. Three step algebra: F rank change, full pool expansion on F dates, additional calendar access; path effects depend on ordering. No new strategy promotion, no independent inference.','limits':'historical post-selection, repeated offset overlap, calendar permission differs from actual order/fill times, account path and affordability endogenous; no December/prospective/holdout data.'})
+          def summary05(z):
+              tr=np.array([t['ret'] for t in z['trades']],float)
+              return {'return':z['return'],'mdd':z['mdd'],'cagr':z['cagr252'],'buys':z['buys'],'sells':z['sells'],'win':z['trade_win'],'exposure':z['avg_exposure'],'top2_removed':z['without_top_two_pnl_return'],'tail10':int((tr>=.10).sum()),'loss8':int((tr<=-.08).sum()),'ledger_hash':z['ledger_hash'],'order_dates':len(set(int(k) for k,*_ in z['budget_log']))}
+          refmap={'F_ATR':F,'B_ATR_ALL':'HIGH_ATR','B_SHALLOW_ALL':'BASE_SHALLOW','B_VOLUME_ALL':'BASE_VOLUME'}
+          def parity(z,name,period,bps,mode):
+              if name not in refmap:return
+              v=ref04[(ref04.period==period)&(ref04['mode']==mode)&(ref04.bps==bps)&(ref04.cooldown=='FIXED20')&(ref04['rank']==refmap[name])]
+              assert len(v)==1
+              assert abs(z['return']-float(v.iloc[0]['return']))<1e-9 and z['ledger_hash']==v.iloc[0].ledger_hash,(name,period,bps,mode)
+          def attribution(base,alt):
+              def trades(z):
+                  d={(t['code'],t['entry']):t['pnl'] for t in z['trades']}
+                  assert len(d)==len(z['trades'])
+                  return d
+              a=trades(base);b=trades(alt);common=set(a)&set(b)
+              common_delta=sum(b[k]-a[k] for k in common)
+              add=sum(b[k] for k in set(b)-set(a));remove=-sum(a[k] for k in set(a)-set(b))
+              residual=(alt['return']-base['return'])*20000-common_delta-add-remove
+              return {'shared_trades':len(common),'baseline_only':len(set(a)-set(b)),'alternative_only':len(set(b)-set(a)),'common_pnl_delta':common_delta,'alternative_only_pnl':add,'baseline_only_pnl_removed':remove,'terminal_residual_delta':residual,'total_pnl_delta':(alt['return']-base['return'])*20000}
+          # FS02: capital compounding only; frozen signals and parent execution.
+          import inspect
+          pp=list(Path('fs_ref').rglob('fs_summary.json'));assert len(pp)==1
+          ref_fs=pd.read_json(pp[0])
+          assert len(ref_fs)==48
+          def nav_metrics(n):
+              n=np.asarray(n,float);assert np.isfinite(n).all() and (n>0).all()
+              dr=n[1:]/n[:-1]-1;dd=n/np.maximum.accumulate(n)-1
+              mdd=float(dd.min());cagr=float((n[-1]/n[0])**(252/len(dr))-1)
+              return {'return':float(n[-1]/n[0]-1),'mdd':mdd,'cagr':cagr,'calmar':cagr/abs(mdd) if mdd<0 else None,'daily_vol_annualized':float(dr.std(ddof=1)*np.sqrt(252))}
+          def replay_fs(rank,beg,end,bps,capital,mode):
+              global initial,cost_floor,budget_policy
+              initial=float(capital);cost_floor=bps/10000
+              budget_policy=lambda k,eq,cap:cap if mode=='FIXED' else eq
+              try:return run('FS02',q,'FS02',gg,1,'STOP8',rank,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          # Clone exact parent execution and add a single close-only cash transfer point.
+          # Every change is asserted, no change to orders, fills, ranking, stops or fees.
+          src=inspect.getsource(run)
+          assert src.count('def run(')==1
+          src=src.replace('def run(','def run_sync(',1)
+          old='cash=initial; positions={}; orders=[]; equity=initial; release_at=-1'
+          assert src.count(old)==1
+          src=src.replace(old,old+'; transfer_total=0.; transfer_log=[]',1)
+          old='marks.append(float(equity));exposures.append(float(invested/equity));npos.append(len(positions))'
+          assert src.count(old)==1
+          src=src.replace(old,
+              'delta=yield (int(k),float(cash),float(invested),len(positions))\n'
+              '        assert np.isfinite(delta) and cash+delta>=-1e-7\n'
+              '        cash+=float(delta); equity=cash+invested; transfer_total+=float(delta)\n'
+              '        assert equity>0 and cash>=-1e-7\n'
+              '        if abs(delta)>1e-10:transfer_log.append((int(k),float(delta)))\n'
+              '        '+old,1)
+          old="assert abs(sum(contrib.values())-(eq[-1]-initial))<1e-5"
+          assert src.count(old)==1
+          src=src.replace(old,"assert abs(sum(contrib.values())+transfer_total-(eq[-1]-initial))<1e-5\n    result['transfer_total']=transfer_total;result['transfer_log']=transfer_log",1)
+          compile(src,'fs02_sync','exec')
+          exec(src,globals())
+          def sync_pair(beg,end,bps,balance):
+              global initial,cost_floor,budget_policy
+              initial=10000.;cost_floor=bps/10000;budget_policy=lambda k,eq,cap:eq
+              a=run_sync('FS02',q,'FS02',gg,1,'STOP8',F,5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              b=run_sync('FS02',q,'FS02',gg,1,'STOP8','BASE_SHALLOW',5.,True,True,beg,end,0,True,'original',False,False,None,1,None,None,5,False,False)
+              flows=[];path=[]
+              try:
+                  x=next(a);y=next(b)
+                  for k in range(beg,end+1):
+                      assert x[0]==y[0]==k
+                      _,cf,pf,nf=x;_,cs,ps,ns=y
+                      vf=cf+pf;vs=cs+ps;total=vf+vs;d=0.
+                      # Transfer from the overweight sleeve's available cash to the underweight
+                      # sleeve, only on a close with at least one naturally empty position slot.
+                      # Never transfer proceeds of a sale that has not happened. No forced sale,
+                      # leverage, fractional lots, external flow, or final-day cosmetic rebalance.
+                      if balance and k<end and (nf==0 or ns==0):
+                          d=float(np.clip((vs-vf)/2,-cf,cs))
+                      assert abs((vf+d)+(vs-d)-total)<1e-7
+                      assert cf+d>=-1e-7 and cs-d>=-1e-7
+                      flows.append({'k':k,'date':str(dates[k].date()),'F_cash_before':cf,'S_cash_before':cs,'F_position':pf,'S_position':ps,'F_held':nf,'S_held':ns,'F_transfer':d,'S_transfer':-d,'F_after':vf+d,'S_after':vs-d,'total':total})
+                      path.append(total)
+                      if k==end:
+                          try:a.send(d);raise AssertionError('F extra day')
+                          except StopIteration as exc:za=exc.value
+                          try:b.send(-d);raise AssertionError('S extra day')
+                          except StopIteration as exc:zb=exc.value
+                      else:
+                          x=a.send(d);y=b.send(-d)
+                  assert abs(za['transfer_total']+zb['transfer_total'])<1e-7
+                  assert np.allclose(np.asarray(za['nav'])+np.asarray(zb['nav']),np.r_[20000.,path],rtol=0,atol=1e-7)
+                  return za,zb,flows
+              finally:initial=20000.;cost_floor=0.;budget_policy=None
+          emit('FS02_PROTOCOL',{'scope':'same historical development snapshot as FS01; 2025-01-02..2026-09-24; same period boundaries including BASE04/FS01 annual reset convention, no new date or data. No performance validation or tuning.','arms':'FIXED_MIX (10k caps); INDEPENDENT_COMPOUND (each sleeve reinvests its own entire equity); BALANCED_COMPOUND (close-only cash transfer if at least one slot naturally empty, toward half of total equity, clipped by donor cash; no forced liquidation, final-day transfer prohibited); standalone F/S 20k FIXED and COMPOUND controls.','implementation':'exact frozen rank/pool and parent run function; run_sync generator yields after actual close marks and before next-day orders; transfer is cash-neutral at combined level, both sleeve positions can own same code as FS01. Each order independent lot/min fee; no same-open sale funding. No transfer when both held. No parameter search. Zero transfer generator must match native independent compound exact ledgers and NAV.','primary':'50bp each side; 20bp sensitivity; all three FS01 periods; report terminal marked equity, CAGR, MDD, Calmar, volatility, cash transfers, allocation drift, fees, closed trades; compare each compound policy with fixed mix and compound standalone controls.','limits':'reused selected development; virtual sleeve cash bookkeeping; per-sleeve NAV after transfers is not standalone investment return; only combined NAV evaluated; FS01 annual boundary convention preserved for parity; no proof of future performance or live execution.'})
+          rows=[];nav_rows=[];flow_rows=[];trade_rows=[];checks=0
+          for period,beg,end in [('FULL',first,last),('2025',first,split),('2026',split,last)]:
+              for bps in (50,20):
+                  z={}
+                  for mode in ('FIXED','COMPOUND'):
+                      for nm,rank,capital in [('F20',F,20000),('S20','BASE_SHALLOW',20000),('F10',F,10000),('S10','BASE_SHALLOW',10000)]:
+                          key=nm+'_'+mode
+                          z[key]=replay_fs(rank,beg,end,bps,capital,mode)
+                          if nm in ('F20','S20'):
+                              parity(z[key],'F_ATR' if nm=='F20' else 'B_SHALLOW_ALL',period,bps,mode);checks+=1
+                          if mode=='FIXED':
+                              row=ref_fs[(ref_fs.period==period)&(ref_fs.bps==bps)&(ref_fs.arm==nm)]
+                              assert len(row)==1
+                              assert abs(z[key]['return']-float(row.iloc[0]['return']))<1e-9 and z[key]['ledger_hash']==row.iloc[0].ledger_hashes[0]
+                              checks+=1
+                  fa,sa,flows=sync_pair(beg,end,bps,False)
+                  for nm,w in [('F10_COMPOUND',fa),('S10_COMPOUND',sa)]:
+                      assert w['ledger_hash']==z[nm]['ledger_hash']
+                      assert np.array_equal(w['nav'],z[nm]['nav'])
+                      checks+=1
+                  fbal,sbal,fl=sync_pair(beg,end,bps,True)
+                  z['F_BALANCED']=fbal;z['S_BALANCED']=sbal
+                  for t in fl:flow_rows.append({'period':period,'bps':bps,**t})
+                  for name in z:
+                      for t in z[name]['trades']:trade_rows.append({'period':period,'bps':bps,'arm':name,**t})
+                  arms={'F20_FIXED':['F20_FIXED'],'S20_FIXED':['S20_FIXED'],'F20_COMPOUND':['F20_COMPOUND'],'S20_COMPOUND':['S20_COMPOUND'],'FIXED_MIX':['F10_FIXED','S10_FIXED'],'INDEPENDENT_COMPOUND':['F10_COMPOUND','S10_COMPOUND'],'BALANCED_COMPOUND':['F_BALANCED','S_BALANCED']}
+                  for name,keys in arms.items():
+                      n=sum(np.asarray(z[k]['nav'],float) for k in keys)
+                      assert n[0]==20000
+                      rec={'period':period,'bps':bps,'arm':name,**nav_metrics(n),'final':float(n[-1]),'fees':sum(z[k]['fees'] for k in keys),'buys':sum(z[k]['buys'] for k in keys),'sells':sum(z[k]['sells'] for k in keys),'open_positions':sum(z[k]['open_positions'] for k in keys),'final_cash':sum(z[k]['final_cash'] for k in keys),'ledger_hashes':[z[k]['ledger_hash'] for k in keys]}
+                      if len(keys)==2:
+                          av=np.asarray(z[keys[0]]['nav'],float);bv=np.asarray(z[keys[1]]['nav'],float);w=av/(av+bv)
+                          rec.update(F_weight_final=float(w[-1]),F_weight_min=float(w.min()),F_weight_max=float(w.max()),mean_abs_drift=float(np.abs(w-.5).mean()))
+                      if name=='BALANCED_COMPOUND':
+                          rec.update(transfer_days=sum(abs(t['F_transfer'])>1e-10 for t in fl),gross_internal_transfer=sum(abs(t['F_transfer']) for t in fl),net_to_F=sum(t['F_transfer'] for t in fl),max_transfer=max(abs(t['F_transfer']) for t in fl))
+                      if name=='FIXED_MIX':
+                          ref=ref_fs[(ref_fs.period==period)&(ref_fs.bps==bps)&(ref_fs.arm=='MIX10')].iloc[0]
+                          assert abs(rec['return']-float(ref['return']))<1e-9 and abs(rec['mdd']-float(ref.mdd))<1e-9
+                          checks+=1
+                      rows.append(rec);emit('FS02_ACCOUNT',rec)
+                      nav_rows.extend({'period':period,'bps':bps,'arm':name,'k':k,'date':str(dates[k].date()),'nav':float(n[i+1])} for i,k in enumerate(range(beg,end+1)))
+          R=pd.DataFrame(rows)
+          def get(p,b,a):return R[(R.period==p)&(R.bps==b)&(R.arm==a)].iloc[0]
+          for name in ('INDEPENDENT_COMPOUND','BALANCED_COMPOUND'):
+              a=get('FULL',50,name);f=get('FULL',50,'F20_COMPOUND');s=get('FULL',50,'S20_COMPOUND');fixed=get('FULL',50,'FIXED_MIX')
+              a2=get('FULL',20,name);f2=get('FULL',20,'F20_COMPOUND');s2=get('FULL',20,'S20_COMPOUND')
+              emit('FS02_COMPARE',{'arm':name,'return_delta_vs_fixed':float(a['return']-fixed['return']),'mdd_signed_delta_vs_fixed':float(a.mdd-fixed.mdd),'calmar_delta_vs_fixed':float(a.calmar-fixed.calmar),'lower_mdd_vs_compound_singles':bool(a.mdd>max(f.mdd,s.mdd)),'higher_calmar_vs_compound_singles_50':bool(a.calmar>max(f.calmar,s.calmar)),'higher_calmar_vs_compound_singles_20':bool(a2.calmar>max(f2.calmar,s2.calmar)),'both_reset_periods_positive':all(get(p,50,name)['return']>0 for p in ('2025','2026'))})
+          R.to_json('fs02/summary.json',orient='records')
+          pd.DataFrame(nav_rows).to_csv('fs02/nav.csv',index=False)
+          pd.DataFrame(flow_rows).to_csv('fs02/transfers.csv',index=False)
+          pd.DataFrame(trade_rows).to_csv('fs02/trades.csv',index=False)
+          assert checks==66,checks
+          emit('FS02_COMPLETE',{'account_views':len(rows),'parity_checks':checks,'status':'development-only compound capital diagnostic; no promotion','seconds':time.monotonic()-t0})
+          out.close()
+          '''
+          code+=textwrap.dedent(extra)
+          code=code.replace("os.makedirs('rd36',exist_ok=True)","os.makedirs('fs02',exist_ok=True)").replace("open('rd36/results.jsonl','w')","open('fs02/results.jsonl','w')")
+          compile(code,'base04_embedded','exec')
+          Path('fs02/experiment.py').write_text(code)
+          print('FS02_SYNTAX_OK')
+          PY
+      - name: Restore verified snapshot
+        run: |
+          set -euo pipefail
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          curl -fL --retry 2 --max-time 420 -o cn_data.zip https://huggingface.co/datasets/joshuaxql/qlib_data/resolve/ee0fa6b2299cb5e927d2df491888c84f6c9c027a/cn_data.zip
+          test "$(stat -c %s cn_data.zip)" = 883089271
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2 requests
+      - name: Replay exact engine
+        run: OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u fs02/experiment.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-fs02
+          path: fs02/
