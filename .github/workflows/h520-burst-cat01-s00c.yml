@@ -1,0 +1,113 @@
+name: H520-BURST-CAT01 S00C retained inventory evidence pilot
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-burst-cat01-s00c.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-burst-cat01-s00b
+          run-id: 49477387615
+          github-token: ${{ github.token }}
+          path: source
+      - name: Source verification and bounded evidence extraction
+        run: |
+          set -euo pipefail
+          mkdir -p out/pdfs out/text
+          (cd source && sha256sum -c SHA256SUMS.txt) > out/source_verification.txt
+          python -m pip install --disable-pip-version-check requests pandas pymupdf
+          cat > out/evidence.py <<'PY'
+          import datetime as dt,hashlib,json,re,time
+          from pathlib import Path
+          from urllib.parse import urlparse
+          import requests,pandas as pd,fitz
+          O=Path('out');S=Path('source');CUT=dt.date(2026,9,24)
+          def emit(tag,d):
+              print(tag,json.dumps(d,ensure_ascii=False,default=str),flush=True)
+              (O/(tag+'.json')).write_text(json.dumps(d,ensure_ascii=False,indent=2,default=str))
+          status=json.loads((S/'CAT01B_STATUS.json').read_text())
+          assert status['price_rows_read']==0 and status['metadata']==4143 and status['mainboard_metadata']==2066
+          d=pd.read_csv(S/'metadata.csv',dtype={'id':str,'code':str,'org_id':str})
+          assert len(d)==4143 and not d.duplicated(['id','code']).any()
+          d=d[d.mainboard.eq(True)].copy();assert len(d)==2066
+          d['source_day']=d.url_date.fillna(d.timestamp_cn.str[:10])
+          assert d.source_day.notna().all() and (d.source_day<='2026-09-24').all()
+          d['hint']=d.title.str.contains('修正|更正|修订|调整|变更',regex=True,na=False)
+          d['narrow']=d.terms.str.contains('业绩预告修正',regex=False,na=False)
+          # Only retrieval candidates, no semantic or direction labels.
+          h=d[d.hint|d.narrow].copy()
+          assert len(h)<=40,'unexpected pilot size; preserve inventory and stop'
+          h=h.sort_values(['source_day','code','id'])
+          h.to_csv(O/'revision_candidates.csv',index=False)
+          emit('CAT01C_PROTOCOL',{'stage':'partial inventory evidence pilot only','source_run':49477387615,'source_status':status['status'],'scope':'reuse all title-hint or narrow-query mainboard records from partial S00B, not an exhaustive or representative cohort','candidate_rule':'title hint or narrow retrieval; no direction inferred','prior_rule':'reuse earlier same-code same-org broad-retrieved notices in retained metadata, up to 3 newest per candidate, strictly earlier source date; same fiscal period/metric not assumed. Missing earlier notices unknown, no negative label.','request_budget':160,'minimum_spacing_seconds':1,'no_price_data':True,'no_new_metadata_queries':True,'no_post_cutoff_data':True,'semantic_review':'two blank independent review forms; no first-public time certified; no return linkage'})
+          pairs=[]
+          for r in h.itertuples(index=False):
+              prior=d[(d.code==r.code)&(d.org_id==r.org_id)&(d.source_day<r.source_day)].sort_values(['source_day','id'],ascending=False).head(3)
+              if prior.empty:
+                  pairs.append({'revision_id':r.id,'code':r.code,'revision_day':r.source_day,'prior_id':None,'prior_day':None,'status':'NO_EARLIER_RETRIEVED_NOTICE'})
+              for p in prior.itertuples(index=False):
+                  pairs.append({'revision_id':r.id,'code':r.code,'revision_day':r.source_day,'prior_id':p.id,'prior_day':p.source_day,'status':'POSSIBLE_PRIOR_NOT_VERIFIED'})
+          pair=pd.DataFrame(pairs,columns=['revision_id','code','revision_day','prior_id','prior_day','status'])
+          pair.to_csv(O/'possible_prior_pairs.csv',index=False)
+          keys={(r.id,r.code) for r in h.itertuples(index=False)}
+          keys|={(str(r.prior_id),r.code) for r in pair.itertuples(index=False) if pd.notna(r.prior_id)}
+          pick=d[[ (a,b) in keys for a,b in zip(d.id,d.code)]].sort_values(['source_day','code','id'])
+          assert len(pick)<=160
+          s=requests.Session();s.headers.update({'User-Agent':'H520-CAT01/1.0 (bounded public disclosure evidence audit)','Accept':'application/pdf'})
+          audit=[];cache={};halt=None;calls=0
+          for r in pick.itertuples(index=False):
+              row={'id':r.id,'code':r.code,'source_day':r.source_day,'title':r.title,'url':r.url}
+              try:
+                  if r.source_day>str(CUT):raise ValueError('post_cutoff')
+                  u=urlparse(r.url)
+                  if u.scheme!='https' or u.hostname!='static.cninfo.com.cn':raise ValueError('unexpected_host')
+                  if r.url not in cache:
+                      if calls>=160:halt='request_budget';break
+                      time.sleep(1);calls+=1
+                      with s.get(r.url,timeout=(15,45),stream=True) as res:
+                          if res.status_code in (401,403,429):
+                              halt='http_'+str(res.status_code);break
+                          res.raise_for_status()
+                          if urlparse(res.url).hostname!='static.cninfo.com.cn':raise ValueError('redirect_host')
+                          chunks=[];n=0
+                          for chunk in res.iter_content(65536):
+                              n+=len(chunk)
+                              if n>20*1024*1024:raise ValueError('size_limit')
+                              chunks.append(chunk)
+                      b=b''.join(chunks)
+                      if not b.startswith(b'%PDF'):raise ValueError('not_pdf')
+                      sha=hashlib.sha256(b).hexdigest();(O/'pdfs'/(sha+'.pdf')).write_bytes(b)
+                      with fitz.open(stream=b,filetype='pdf') as doc:pages=[p.get_text() for p in doc]
+                      (O/'text'/(sha+'.txt')).write_text('\n'.join(f'PAGE {i+1}\n{x}' for i,x in enumerate(pages)))
+                      chars=sum(map(len,pages))
+                      cache[r.url]={'sha256':sha,'pages':len(pages),'chars':chars,'status':'TEXT_EXTRACTED' if chars>100 else 'TEXT_INSUFFICIENT'}
+                  row.update(cache[r.url])
+              except Exception as e:
+                  row.update({'status':'FAILED','error':str(e)[:200]})
+              audit.append(row)
+          a=pd.DataFrame(audit,columns=None if audit else ['id','code','source_day','title','url','status'])
+          a.to_csv(O/'pdf_audit.csv',index=False)
+          review=h[['id','code','org_id','source_day','timestamp_cn','title','url']].copy()
+          for col in ['original_id','original_pdf_sha256','original_page','revision_pdf_sha256','revision_page','fiscal_period','profit_metric','currency_unit','old_low','old_high','new_low','new_high','first_public_time_evidence','correction_chain','same_period_metric_verified','direction','other_material_announcements','exclusion_reason','review_status']:
+              review[col]=''
+          for reviewer in ('A','B'):
+              review.assign(reviewer=reviewer,review_status='NOT_REVIEWED').to_csv(O/f'review_{reviewer}.csv',index=False)
+          emit('CAT01C_STATUS',{'status':'EVIDENCE_PILOT_ONLY' if not halt else 'PARTIAL_PILOT','candidate_title_records':len(h),'possible_prior_pairs':int(pair.prior_id.notna().sum()),'candidates_with_prior':int(pair.loc[pair.prior_id.notna(),'revision_id'].nunique()),'selected_pdfs':len(pick),'attempted_pdfs':len(a),'text_extracted':int(a.status.eq('TEXT_EXTRACTED').sum()),'candidate_ids':h[['id','code','source_day','title']].to_dict('records'),'halt':halt,'verified_upward':None,'verified_downward':None,'first_public_certified':False,'coverage_certified':False,'price_rows_read':0,'economic_test':'NOT_RUN'})
+          PY
+          python -m py_compile out/evidence.py
+          python -u out/evidence.py
+          rm -rf out/__pycache__
+          (cd out && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-burst-cat01-s00c
+          path: out/
