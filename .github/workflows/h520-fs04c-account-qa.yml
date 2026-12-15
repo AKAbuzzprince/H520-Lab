@@ -1,0 +1,28 @@
+name: H520-FS04C account lifecycle QA
+on:
+  push:
+    paths:
+      - 'scripts/h520_fs_r0_account_qa.py'
+      - 'scripts/h520_fs_r0_order_plan.py'
+      - 'scripts/h520_fs_r0_shadow_journal.py'
+      - '.github/workflows/h520-fs04c-account-qa.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Lifecycle and existing component tests
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/h520_fs_r0_account_qa.py
+          python scripts/h520_fs_r0_shadow_journal.py --self-test
+          python scripts/h520_fs_r0_order_plan.py
+          python scripts/h520_fs_r0_account_qa.py
+          echo 'FS04C_QA_ONLY: synthetic lifecycle checks; no market access, actual fills, or admitted observations'
