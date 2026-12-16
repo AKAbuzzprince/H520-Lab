@@ -1,0 +1,69 @@
+name: H520 GLOBAL GATE ROBUST01 matched architecture perturbations
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-global-gate-robust01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load frozen market snapshot
+        uses: actions/download-artifact@v4
+        with:
+          name: gain-repair01-ma-dev
+          run-id: 49853793502
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-exec01
+          run-id: 49579494378
+          github-token: ${{ github.token }}
+          path: exec_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-capacity07
+          run-id: 49736508065
+          github-token: ${{ github.token }}
+          path: cap7_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-exec-repair01-NEAR10Y
+          run-id: 49838678501
+          github-token: ${{ github.token }}
+          path: exec_repair_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-gain-mechanism01-NEAR10Y
+          run-id: 49855406060
+          github-token: ${{ github.token }}
+          path: event_ref
+      - name: Load simplification parity reference
+        uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-simplify01-NEAR10Y
+          run-id: 49857473128
+          github-token: ${{ github.token }}
+          path: simplify_ref
+      - name: Install dependencies and compile
+        run: |
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+          python -m py_compile scripts/h520_global_gate_robust01.py
+      - name: Replay 560 matched account paths with progress
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: python -u scripts/h520_global_gate_robust01.py
+      - name: Publish research results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-global-gate-robust01-NEAR10Y
+          path: global_gate_robust01/
+          retention-days: 90
