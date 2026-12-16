@@ -1,10 +1,10 @@
 {
   "name": "h520-consensus-s25",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
   "scripts": {
-    "build": "node --check app.js && node --check api/h520.js && node test.js && node build.js",
-    "test": "node test.js"
+    "build": "node --check research.js && node --check app.js && node --check api/h520.js && node test.js && node research-test.js && node build.js",
+    "test": "node test.js && node research-test.js"
   },
   "dependencies": {
     "tesseract.js": "5.1.1",
