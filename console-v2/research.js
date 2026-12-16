@@ -59,7 +59,7 @@ function budget(cash,close,upper,w,bps=50){
  while(qty>0&&qty*limit+fee(qty*limit)>cap+1e-8)qty-=100;
  return {qty,limit,weight:w,cash,estimatedCost:qty?qty*limit+fee(qty*limit):0,bps};
 }
-let state=null,current=null,clock=null,broken=false;
+let state=null,current=null,clock=null,broken=false,onUpdate=null;
 const el=id=>document.getElementById(id),out=(id,s)=>{if(el(id))el(id).textContent=s},show=(id,x)=>{if(el(id))el(id).hidden=!x};
 function save(next){
  // Detect another tab's write; fail closed rather than replace a newer journal.
@@ -68,50 +68,28 @@ function save(next){
  localStorage.setItem(KEY,JSON.stringify(next));state=next;
 }
 function currentObservation(){return observation(current,clock?clock():null)}
-function init(now){
- clock=now;try{state=load(localStorage.getItem(KEY))}catch(e){broken=true;state=fresh();out("researchMsg","研究账本损坏；保留原始数据，暂停记录")}
+function init(now,updated){
+ clock=now;onUpdate=updated;try{state=load(localStorage.getItem(KEY))}catch(e){broken=true;state=fresh();out("researchMsg","研究账本损坏；保留原始数据，暂停记录")}
  el("researchRecord").onclick=()=>{try{const o=currentObservation();if(!o)throw Error("请重新运行当日在线筛选");const last=state.observations.at(-1),missing=last&&o.date>last.date&&o.date!==last.next;
  if(missing&&!confirm("有交易日未记录。保留旧记录，另开研究段并重新预热？"))return;
- save(append(state,o,!!missing));render(current)}catch(e){out("researchMsg",e.message)}};
- for(const id of ["researchCashA","researchCashG","researchHeldA","researchHeldG","researchUpper"])el(id).addEventListener("input",renderPlans);
- el("researchLock").onclick=()=>{try{
- const o=currentObservation(),m=metrics(state,o);
- if(!o||!m)throw Error("先记录当日观察");
- if(clock()>=o.next+"T09:25:00")throw Error("竞价已结束");
- const v=plans(o,m);if(!v)throw Error("核对合法涨停价、各研究账户可用资金及持仓状态");
- if(state.plans.some(x=>x.date===o.date))throw Error("当日计划已记录，不覆盖");
- save({...state,plans:[...state.plans,{date:o.date,next:o.next,code:o.code,metrics:m,arms:v,observedAt:clock(),scope:"MANUAL_COHORT_RESEARCH_ONLY"}]});
- render(current);out("researchMsg","仓位计划已记录。")
- }catch(e){out("researchMsg",e.message)}};
+ save(append(state,o,!!missing));render(current);if(onUpdate)onUpdate()}catch(e){out("researchMsg",e.message)}};
  el("researchExport").onclick=()=>{const raw=broken?localStorage.getItem(KEY):JSON.stringify({...state,scope:"MANUAL_COHORT_RESEARCH_ONLY",formal_prospective_credit:false},null,2);if(!raw)return;const u=URL.createObjectURL(new Blob([raw],{type:"application/json"}));const a=document.createElement("a");a.href=u;a.download="H520-ADV-observations.json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
  render(null);
 }
-function plans(o,m){
- const upper=Number(el("researchUpper").value),a=Number(el("researchCashA").value),g=Number(el("researchCashG").value);
- if(!el("researchUpper").value||!el("researchCashA").value||!el("researchCashG").value)return null;
- const A=budget(a,o.close,upper,m.adv),G=budget(g,o.close,upper,m.combo);
- if(!A||!G)return null;
- return {ADV:{...A,held:el("researchHeldA").checked,qty:el("researchHeldA").checked?0:A.qty,estimatedCost:el("researchHeldA").checked?0:A.estimatedCost},ADV_GAP:{...G,held:el("researchHeldG").checked,qty:el("researchHeldG").checked?0:G.qty,estimatedCost:el("researchHeldG").checked?0:G.estimatedCost}};
-}
-function renderPlans(){
- const o=currentObservation(),m=metrics(state||fresh(),o);let v=m?plans(o,m):null;
- const locked=o&&state?.plans.find(x=>x.date===o.date);
- if(locked)v=locked.arms;
- for(const [id,key] of [["researchQtyA","ADV"],["researchQtyG","ADV_GAP"]]){
- const q=v?.[key];out(id,q?(q.held?"已有持仓":q.qty?q.qty+" 股":"不足一手"):"—");
- }
- el("researchLock").disabled=broken||!m||!v||!!locked;
- if(locked)out("researchPlanMsg","当日计划已记录。");
- else out("researchPlanMsg",m?"填写现金、持仓及涨停价。":"待有效共振。");
+function metricsForReport(p){
+ if(broken||!state||!p||!clock)return null;
+ const last=state.observations.at(-1);
+ if(!last||last.date!==p.date||clock()>=last.next+"T09:25:00")return null;
+ const o=observation(p,last.observedAt);
+ return metrics(state,o);
 }
 function render(p){
- if(current?.request_id!==p?.request_id||!p){for(const id of ["researchCashA","researchCashG","researchUpper"])if(el(id))el(id).value="";for(const id of ["researchHeldA","researchHeldG"])if(el(id))el(id).checked=false;if(el("researchDetails"))el("researchDetails").open=false}
  current=p; if(!state||!el("researchRecord"))return;
  const o=currentObservation(),last=state.observations.at(-1);
  const same=!!o&&!!last&&o.date===last.date&&o.fingerprint===last.fingerprint;
  const conflict=!!o&&!!last&&o.date<=last.date&&!same;
  const missing=!!o&&!!last&&o.date>last.date&&o.date!==last.next;
- const m=same?metrics(state,o):null;
+ const m=metricsForReport(p);
  el("researchRecord").disabled=broken||!o||same||conflict;
  el("researchRecord").textContent=missing?"缺日：新开观察段":"记录本日观察";
  out("researchHistory",state.observations.length+" 个观察日");
@@ -119,9 +97,7 @@ function render(p){
  out("researchRank",m?(m.warmup?"预热 P50 · ":"P"+(m.p*100).toFixed(1)+" · ")+m.count+"/60":"—");
  out("researchGap",m?(m.gap===null?"本段首次信号":m.gap+" 个交易日"):"—");
  out("researchWeightA",m?pct(m.adv):"—");out("researchWeightG",m?pct(m.combo):"—");
- show("researchDetails",!!m);
  out("researchMsg",broken?"研究记录异常，暂停":conflict?"当日记录已存在或日期倒退；禁止覆盖":missing?"存在缺失交易日，需新开观察段":same?(o.code?"已记录共振":"已记录无共振"):o?"记录本日信号。":"请运行当日筛选。");
- renderPlans();
 }
-return {load,fresh,observation,append,metrics,budget,init,render};
+return {load,fresh,observation,append,metrics,budget,init,render,metricsForReport};
 });
