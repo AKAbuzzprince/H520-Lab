@@ -391,8 +391,8 @@ def study(label,y,start):
     for hold in (5,10):collect(k,bb,dd,ff,quart,hold,name,clock,'FULL')
     near=bb[np.abs(dd)<2]
     if len(near)>=4:
-     fn,sn,qn=fixed_rank(k,near);dn=m[j,near]/widths[j];dn=np.where((dn==0)&~cond[j,near],-1e-12,dn)
-     for hold in (5,10):collect(k,near,dn,fn,qn,hold,name,clock,'LOCAL_NEIGHBOR')
+     fn,sn,qn=fixed_rank(k,near);near_margin=m[j,near]/widths[j];near_margin=np.where((near_margin==0)&~cond[j,near],-1e-12,near_margin)
+     for hold in (5,10):collect(k,near,near_margin,fn,qn,hold,name,clock,'LOCAL_NEIGHBOR')
  assert len(original)==428
  assert {(str(D[k].date()),str(C[n])) for k,n in original.items()}==set(zip(old.date,old.code))
  assert len(consensus)==354
@@ -436,6 +436,9 @@ def study(label,y,start):
    v=Q.ret.dropna()
    row=dict(family=name,band=band,signals=len(Q),observed=len(v),mean=float(v.mean()) if len(v) else None)
    toprows.append(row);print('CORE03_ORIGINAL '+json.dumps(row,allow_nan=False),flush=True)
+ for name,tab in [('boundary_cells',DF),('daily_contrasts',CF),('contrast_stats',pd.DataFrame(stats)),('band_stats',pd.DataFrame(bands)),('original_signals',OF),('original_bands',pd.DataFrame(toprows))]:tab.to_csv(OUT/(name+'.csv.gz'),index=False,compression='gzip')
+ print('PROGRESS diagnostic artifacts saved before parity',flush=True)
+ assert dn.shape==c.shape==up.shape,(dn.shape,c.shape,up.shape)
  # Exact original baseline replay on the same eight parity paths only.
  # No account for a new boundary rule and no selection by historical return.
  for name,st in [('BASE',consensus),('GLOBAL_GATE',original)]:
@@ -447,7 +450,6 @@ def study(label,y,start):
     err=float(np.max(abs(pn.nav.to_numpy()-A.nav.to_numpy())))
     assert err<1e-5
     parity.append(err);print('PROGRESS parity '+str(len(parity))+'/8 '+name+' '+scenario+' '+mode,flush=True)
- for name,tab in [('boundary_cells',DF),('daily_contrasts',CF),('contrast_stats',pd.DataFrame(stats)),('band_stats',pd.DataFrame(bands)),('original_signals',OF),('original_bands',pd.DataFrame(toprows))]:tab.to_csv(OUT/(name+'.csv.gz'),index=False,compression='gzip')
  assert len(parity)==8
  print('CORE03_COMPLETE '+json.dumps(dict(families=len(names),boundary_cells=len(DF),contrasts=len(CF),original_signals=len(original),parent_parity=len(parity),max_parent_error=max(parity))),flush=True)
 print('PROTOCOL diagnostic only, six signed inequalities, +/- one/two frozen widths, other five conditions held fixed, full reference F and shallow quartile plus common neighborhood reference, shared relaxed C20 clock, five-day primary six-family Bonferroni interaction, ten-day secondary, clipped sensitivity, conditional observed marks not executable returns, no threshold search, no new model, no sealed data, S25 unchanged',flush=True)
