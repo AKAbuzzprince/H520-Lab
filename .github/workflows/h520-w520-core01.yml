@@ -1,4 +1,4 @@
-name: H520 W520-CORE01 weekly repair mechanism
+name: H520 W520-CORE01 weekly repair mechanism (parquet export fix)
 on:
   push:
     paths:
