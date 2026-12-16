@@ -1,12 +1,32 @@
 "use strict";
 const $=id=>document.getElementById(id),val=id=>$(id).value,num=id=>$(id).value===""?NaN:Number($(id).value),put=(id,s)=>$(id).textContent=s,show=(id,v)=>$(id).hidden=!v;
-const KEY="H520_CONSENSUS_S25_LEDGER_V1",ORDERKEY="H520_CONSENSUS_S25_INTENT_V1",CACHEKEY="H520_S25_VERIFIED_SCAN_V1";
+const CACHEKEY="H520_S25_VERIFIED_SCAN_V1";
+let arm="S25";const armName=a=>({S25:"S25",ADV:"R25-ADV",ADV_GAP:"R25-ADV-GAP"}[a]||a);
+const ledgerKey=a=>"H520_CONSENSUS_"+a+"_LEDGER_V1",orderKey=a=>"H520_CONSENSUS_"+a+"_INTENT_V1";
 let ledger,intent=null,codes=[],report=null,plan=null,revision=0,job=null,authorized=false,busy=false,ocrBusy=false,storageOK=true,factorBusy=false;
-try{ledger=S25.load(localStorage.getItem(KEY));intent=JSON.parse(localStorage.getItem(ORDERKEY)||"null");if(intent&&(!S25.valid(intent.code)||!["BUY","SELL"].includes(intent.side)||!Number.isFinite(intent.created)))throw Error("委托记录损坏");localStorage.setItem(KEY,JSON.stringify(ledger));}catch(e){storageOK=false;ledger=S25.newLedger();put("holdingMsg","本地账本无法安全读取／保存，暂停委托。")}
+function readArm(a){
+ const l=S25.load(localStorage.getItem(ledgerKey(a))),i=JSON.parse(localStorage.getItem(orderKey(a))||"null");
+ if(i&&(!S25.valid(i.code)||!["BUY","SELL"].includes(i.side)||!Number.isFinite(i.created)||i.side==="BUY"&&S25.intentWeight(i,a)===null||i.side==="SELL"&&(i.arm&&i.arm!==a||a!=="S25"&&!i.arm)))throw Error("委托记录损坏");
+ return {ledger:l,intent:i,ok:true};
+}
+function loadArm(a){try{const x=readArm(a);ledger=x.ledger;intent=x.intent;storageOK=true}catch(e){storageOK=false;ledger=S25.newLedger();intent=null;put("holdingMsg","本地账本无法安全读取，暂停委托。")}}
+loadArm(arm);
 const short=s=>String(s||"").replace(/^(sh|sz)\./,""),dateTime=()=>{let x=new Intl.DateTimeFormat("sv-SE",{timeZone:"Asia/Shanghai",year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23"}).format(new Date());return x.replace(" ","T")},today=()=>dateTime().slice(0,10),iso=s=>/^\d{4}-\d{2}-\d{2}$/.test(s),same=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());
-function persist(){try{localStorage.setItem(KEY,JSON.stringify(ledger));localStorage.setItem(ORDERKEY,JSON.stringify(intent));return true}catch(e){storageOK=false;put("holdingMsg","保存失败，已暂停新委托。请导出备份。");return false}}
+function persist(){try{localStorage.setItem(ledgerKey(arm),JSON.stringify(ledger));localStorage.setItem(orderKey(arm),JSON.stringify(intent));return true}catch(e){storageOK=false;put("holdingMsg","保存失败，已暂停新委托。请导出备份。");return false}}
 function evt(kind,extra={}){ledger.events.push({kind,observedAt:new Date().toISOString(),...extra})}
-function controls(){$("scan").disabled=!authorized||busy||factorBusy||ocrBusy||!iso(val("date"))||!$("complete").checked||codes.length>80;$("lock").disabled=!storageOK||factorBusy||ledger.paused||!!intent||!plan||!plan.qty;$("confirmBuy").disabled=!storageOK||factorBusy||busy||ocrBusy||!intent||intent.side!=="BUY";$("cancelBuy").disabled=factorBusy;$("confirmSell").disabled=!storageOK}
+function controls(){$("strategy").disabled=busy||factorBusy||ocrBusy;$("scan").disabled=!authorized||busy||factorBusy||ocrBusy||!iso(val("date"))||!$("complete").checked||codes.length>80;$("lock").disabled=!storageOK||factorBusy||ledger.paused||!!intent||!plan||!plan.qty;$("confirmBuy").disabled=!storageOK||factorBusy||busy||ocrBusy||!intent||intent.side!=="BUY";$("cancelBuy").disabled=factorBusy;$("confirmSell").disabled=!storageOK||factorBusy;renderArmSummary()}
+function weightFor(a,p){if(a==="S25")return .25;try{const m=globalThis.H520Research?.metricsForReport(p);return m?(a==="ADV"?m.adv:m.combo):null}catch(e){return null}}
+function renderArmSummary(){
+ if(!$("summaryS25"))return;
+ const p=report,c=short(p?.consensus_code),row=p?.stocks?.find(x=>short(x.code)===c),upper=num("upper");
+ for(const a of S25.arms){let v;try{v=a===arm?{ledger,intent,ok:storageOK}:readArm(a)}catch(e){v={ok:false}}
+ const w=weightFor(a,p),id="summary"+a;put(id+"Weight",w===null?"—":(w*100).toFixed(2)+"%");
+ if(!v.ok){put(id,"账本异常");put(id+"Qty","—");continue}
+ const l=v.ledger,o=v.intent;put(id,l.position?l.position.code+" · "+l.position.qty+"股":o?o.code+" · "+(o.pendingFill?"待核验":"待成交"):l.paused?"暂停":"空仓");
+ const q=row&&w!==null&&iso(p.next_session)&&dateTime()<p.next_session+"T09:25:00"&&!o&&!l.position&&!l.paused?S25.planArm(l.cash,row.raw_close,upper,a,w):null;
+ put(id+"Qty",o?.side==="BUY"?o.qty+"股":q?q.qty?q.qty+"股":"不足一手":"—");
+ }
+}
 function researchHook(p){try{globalThis.H520Research?.render(p)}catch(e){console.error("Research display unavailable");put("researchMsg","研究模块不可用；S25保持独立")}}
 function clearResults(){revision++;report=null;plan=null;researchHook(null);for(const id of ["f","s","target","when","cap","qty"])put(id,"—");put("signal","待计算");$("signal").className="tag";show("planControls",false);put("planMsg","候选或日期已变更，请重新计算");put("scope","手动候选观察 · 非全市场认证信号");$("complete").checked=false;renderHolding();controls()}
 function renderCodes(){let box=$("chips");box.replaceChildren();codes.forEach(c=>{let b=document.createElement("button");b.className="chip";b.type="button";b.append(document.createTextNode(c+" "));let x=document.createElement("span");x.textContent="×";b.append(x);b.setAttribute("aria-label","移除 "+c);b.onclick=()=>{codes=codes.filter(y=>y!==c);renderCodes();clearResults()};box.append(b)});put("count",codes.length+" 只")}
@@ -28,10 +48,37 @@ $("scan").onclick=async()=>{if(busy||factorBusy)return;let date=val("date");if(!
 async function poll(j){let start=Date.now(),errs=0;while(Date.now()-start<12*60000){if(j.rev!==revision)return;let x;try{x=await api(null,{action:"status",id:j.id});errs=0}catch(e){if(++errs>=4)throw e;put("status","暂时无法取结果，重试中");await new Promise(r=>setTimeout(r,5000));continue}if(j.rev!==revision)return;if(x.status==="failed")throw Error(x.error||"行情校验失败");if(x.status==="completed"){let p=x.report;if(!p||p.date!==j.date||p.request_id!==j.id||!p.evaluated||!p.ranking_available||!Array.isArray(p.input_codes)||!same(p.input_codes,j.input)||String(p.holding_code||"")!==j.holding)throw Error("结果与本次输入不一致");if(!S25.verifiedCache(p,j.date,j.input,j.holding))throw Error("行情完整性或数据源校验失败");report=p;try{localStorage.setItem(CACHEKEY,JSON.stringify(p))}catch(e){}renderReport();return}put("status",x.status==="packaging"?"正在校验报告…":"行情与排序计算中…");await new Promise(r=>setTimeout(r,5000))}throw Error("请求超时，请稍后重新计算")}
 function showVerifiedCache(date,input,holding){let p=null;try{p=S25.verifiedCache(JSON.parse(localStorage.getItem(CACHEKEY)||"null"),date,input,holding)}catch(e){}if(!p)return false;report=null;plan=null;show("planControls",false);put("f",short(p.ranked_shadow_candidates?.[0])||"无");put("s",short(p.shallow_ranked_shadow_candidates?.[0])||"无");put("signal","缓存 · "+(short(p.consensus_code)||"不共振"));$("signal").className="tag";put("scope","同日同名单已核验缓存 · 只读");put("status","行情暂不可用，已显示此前核验结果；不生成新委托");put("planMsg","缓存只供参考，恢复在线校验后才生成执行计划");controls();return true}
 function renderReport(){let p=report;researchHook(p);let f=short(p.ranked_shadow_candidates?.[0]),s=short(p.shallow_ranked_shadow_candidates?.[0]),c=short(p.consensus_code);put("f",f||"无");put("s",s||"无");put("signal",c?"共振 · "+c:"不共振");$("signal").className="tag"+(c?" ok":"");put("scope","手动候选 "+p.input_codes.length+" 只 · "+p.date+" · 非正式前瞻");put("status","计算完成 · "+p.date+" · "+({PRIMARY:"主端口",RETRY:"主端口恢复",BACKUP:"备用端口"}[p.provider_mode]||"来源待核验"));$("upper").value="";renderHolding();renderPlan()}
-function renderPlan(){plan=null;let p=report,c=short(p?.consensus_code),row=p?.stocks?.find(x=>short(x.code)===c);for(const x of ["target","when","cap","qty"])put(x,"—");show("planControls",false);if(!p){put("planMsg","待完成扫描");return}if(!c){put("planMsg","无共识，不建仓");return}if(ledger.position||intent||ledger.paused||!storageOK){put("planMsg",ledger.paused?"风险暂停":ledger.position?"已有持仓，不新增":intent?"存在未结委托":"账本异常");return}put("target",c);put("when",p.next_session?p.next_session+" 开盘竞价":"下一交易日待核验");if(!row||!(row.raw_close>0)){put("planMsg","行情未核验");return}if(!iso(p.next_session)||dateTime()>=p.next_session+"T09:25:00"){put("planMsg","未核验下个交易日或已错过竞价；不补录委托");return}show("planControls",true);let v=S25.plan(ledger.cash,row.raw_close,num("upper"));if(v){plan={...v,code:c,date:p.next_session,signalDate:p.date};put("cap",v.limit.toFixed(2));put("qty",v.qty+" 股");put("planMsg",v.qty?"仅影子委托，竞价成交需要另行记录":"不足一手，不建仓")}else{put("cap",(Math.floor(row.raw_close*110+.50000001)/100).toFixed(2)+"（策略上限）");put("planMsg","填入已核验的次日合法涨停价后计算股数")}controls()}
+function renderPlan(){
+ plan=null;const p=report,c=short(p?.consensus_code),row=p?.stocks?.find(x=>short(x.code)===c),w=weightFor(arm,p);
+ for(const x of ["target","when","cap","qty"])put(x,"—");put("targetWeight",w===null?"—":(100*w).toFixed(2)+"%");show("planControls",false);
+ try{
+ if(!p)return put("planMsg","待完成扫描");
+ if(!c)return put("planMsg","无共识，不建仓");
+ put("target",c);put("when",p.next_session?p.next_session+" 开盘竞价":"下一交易日待核验");
+ if(!row||!(row.raw_close>0))return put("planMsg","行情未核验");
+ if(!iso(p.next_session)||dateTime()>=p.next_session+"T09:25:00")return put("planMsg","未核验下个交易日或已错过竞价");
+ // Common legal price remains available for the three-arm comparison even if this account is occupied.
+ show("planControls",true);
+ if(ledger.position||intent||ledger.paused||!storageOK)return put("planMsg",ledger.paused?"风险暂停":ledger.position?"已有持仓，不新增":intent?"存在未结委托":"账本异常");
+ if(w===null)return put("planMsg","先记录本日观察以计算ADV仓位");
+ const v=S25.planArm(ledger.cash,row.raw_close,num("upper"),arm,w);
+ if(v){plan={...v,arm,weight:w,code:c,date:p.next_session,signalDate:p.date};put("cap",v.limit.toFixed(2));put("qty",v.qty+" 股");put("planMsg",v.qty?"核对计划后锁定":"不足一手，不建仓")}
+ else{put("cap",(Math.floor(row.raw_close*110+.50000001)/100).toFixed(2)+"（策略上限）");put("planMsg","填写次日合法涨停价")}
+ }finally{controls()}
+}
+$("strategy").onchange=()=>{
+ const next=val("strategy");if(!S25.arms.includes(next)||busy||factorBusy||ocrBusy){$("strategy").value=arm;return}
+ arm=next;loadArm(arm);put("activeArm",armName(arm));put("holdingArm",armName(arm));
+ $("buyPrice").value="";$("buyQty").value="";$("buyProof").checked=false;$("sellPrice").value="";$("sellProof").checked=false;
+ put("holdingMsg","独立模拟账本 · "+armName(arm));
+ // Shared candidate data may be reused; missing holding quote requires another scan.
+ if(report&&ledger.position&&!holdingRow(report,ledger.position.code)){clearResults();put("status","切换账户后请扫描持仓行情")}
+ else{renderHolding();renderPlan()}
+};
+function holdingRow(p,code){if(!p||!code)return null;return short(p.holding_data?.code)===code?p.holding_data:p.stocks?.find(x=>short(x.code)===code)||null}
 $("upper").oninput=renderPlan;
-$("lock").onclick=()=>{renderPlan();if(!plan||!plan.qty||!storageOK||factorBusy||ledger.position||intent||ledger.paused||dateTime()>=plan.date+"T09:25:00")return;intent={side:"BUY",code:plan.code,date:plan.date,signalDate:plan.signalDate,limit:plan.limit,qty:plan.qty,created:Date.now()};evt("BUY_INTENT",{...intent});$("buyQty").value=intent.qty;$("buyPrice").value="";$("buyProof").checked=false;persist();renderHolding();renderPlan()};
-function renderHolding(){let p=ledger.position,h=report?.holding_data,dates=[...new Set([...(report?.session_dates||[]),...(report?.future_sessions||[])])].sort();put("holding",p?p.code+" · "+p.qty+" 股":"空仓");put("risk",ledger.paused?"回撤暂停":"正常");$("risk").className=ledger.paused?"warn":"";for(const x of ["ret","days","stop","expiry","exit"])put(x,x==="days"?"— / 5":"—");show("buy",!!intent&&intent.side==="BUY");show("sell",!!p);show("sellRecord",!!intent&&intent.side==="SELL");if(intent?.side==="BUY"){
+$("lock").onclick=()=>{renderPlan();if(!plan||!plan.qty||!storageOK||factorBusy||ledger.position||intent||ledger.paused||dateTime()>=plan.date+"T09:25:00")return;intent={side:"BUY",arm,weight:plan.weight,code:plan.code,date:plan.date,signalDate:plan.signalDate,limit:plan.limit,qty:plan.qty,created:Date.now()};evt("BUY_INTENT",{...intent});$("buyQty").value=intent.qty;$("buyPrice").value="";$("buyProof").checked=false;persist();renderHolding();renderPlan()};
+function renderHolding(){let p=ledger.position,h=holdingRow(report,p?.code),dates=[...new Set([...(report?.session_dates||[]),...(report?.future_sessions||[])])].sort();put("holding",p?p.code+" · "+p.qty+" 股":"空仓");put("risk",ledger.paused?"回撤暂停":"正常");$("risk").className=ledger.paused?"warn":"";for(const x of ["ret","days","stop","expiry","exit"])put(x,x==="days"?"— / 5":"—");show("buy",!!intent&&intent.side==="BUY");show("sell",!!p);show("sellRecord",!!intent&&intent.side==="SELL");if(intent?.side==="BUY"){
  put("intentText",intent.code+" · "+intent.date+" · ≤ "+intent.limit.toFixed(2)+" · "+intent.qty+" 股");
  const pending=intent.pendingFill;
  if(pending){$("buyPrice").value=pending.price;$("buyQty").value=pending.qty;$("buyProof").checked=true}
@@ -62,7 +109,7 @@ $("confirmBuy").onclick=async()=>{
  if(!i||i.side!=="BUY"||!storageOK||ledger.position||factorBusy||busy)return;
  if(!i.pendingFill){
   const price=num("buyPrice"),qty=num("buyQty");
-  const err=S25.fillError(i,ledger.cash,price,qty,$("buyProof").checked,dateTime());
+  const err=S25.fillError(i,ledger.cash,price,qty,$("buyProof").checked,dateTime(),arm);
   if(err){put("planMsg",err);return put("factorStatus",err)}
   i.pendingFill={price,qty,proof:true,capturedAt:new Date().toISOString(),capturedLocal:dateTime()};
   evt("BUY_FILL_PENDING",{code:i.code,date:i.date,...i.pendingFill});
@@ -73,7 +120,7 @@ $("confirmBuy").onclick=async()=>{
  if(today()===i.date&&dateTime()<i.date+"T16:00:00"){put("factorStatus","成交已保存，16:00后点击核验并入账");return}
  if(!authorized){put("factorStatus","成交已保存，请登录后核验");return}
  if(today()<i.date||(Date.parse(today())-Date.parse(i.date)>7*86400000)){put("factorStatus","超出行情核验日期范围，保留记录，请人工核对");return}
- const v=i.pendingFill,err=S25.fillError(i,ledger.cash,v.price,v.qty,v.proof,v.capturedLocal);
+ const v=i.pendingFill,err=S25.fillError(i,ledger.cash,v.price,v.qty,v.proof,v.capturedLocal,arm);
  if(err)return put("factorStatus",err);
  factorBusy=true;let failure=null;controls();put("factorStatus","正在核验成交日行情…");
  try{
@@ -82,7 +129,7 @@ $("confirmBuy").onclick=async()=>{
   if(!ev)throw Error("复权数据未通过校验，成交记录已保留");
   if(intent!==i||ledger.position||!storageOK)throw Error("账本状态变化，请重新核对");
   const cost=v.price*v.qty,fee=S25.fee(cost);
-  if(cost+fee>ledger.cash*.25+1e-8)throw Error("成交超出S25预算");
+  const w=S25.intentWeight(i,arm);if(w===null||cost+fee>ledger.cash*w+1e-8)throw Error("成交超出已锁定预算");
   ledger.cash-=cost+fee;ledger.position={code:i.code,date:i.date,qty:v.qty,price:v.price,factor:ev.factor,entryAdj:v.price*ev.factor,cost,pending:null};ledger.nav=ledger.cash+cost;ledger.peak=Math.max(ledger.peak,ledger.nav);
   evt("BUY_SIMULATED",{code:i.code,date:i.date,qty:v.qty,price:v.price,factor:ev.factor,intent:i,factorEvidence:{date:ev.date,provider:ev.provider,request_id:ev.request_id,raw_sha256:ev.raw_sha256,factor_sha256:ev.factor_sha256}});
   // A delayed reconciliation must not silently skip prior holding-day decisions.
@@ -96,9 +143,9 @@ $("confirmBuy").onclick=async()=>{
  finally{factorBusy=false;renderHolding();controls();if(failure)put("factorStatus",failure)}
 };
 $("cancelBuy").onclick=()=>{if(intent?.side!=="BUY"||factorBusy)return;if(intent.pendingFill){if(!confirm("撤销已保存的待核验成交记录？原委托仍保留。"))return;evt("BUY_FILL_PENDING_REVOKED",{intent:{...intent}});delete intent.pendingFill;persist();$("buyProof").checked=false;renderHolding();return}if(!confirm("确认记录为未成交或撤销？"))return;evt("BUY_CANCELLED",{intent});intent=null;$("buyPrice").value="";$("buyQty").value="";$("buyProof").checked=false;persist();clearResults()};
-$("lockSell").onclick=()=>{let p=ledger.position;if(!p||intent||!storageOK)return;let reason=p.pending||"TIME5",date,auction;if(reason==="TIME5"&&!p.pending){if(p.lastN!==4)return put("sellIntent","第四个持仓日收盘后再锁定第五日退出");date=p.expiry;auction="收盘竞价"}else{date=report?.next_session;auction="开盘竞价";if(!iso(date)||report?.date!==p.lastDate)return put("sellIntent","待最新持仓行情和交易日历核验")}let cutoff=auction==="收盘竞价"?"T14:57:00":"T09:25:00";if(!iso(date)||dateTime()>=date+cutoff)return put("sellIntent","未核验或已错过竞价，按后续交易日顺延");intent={side:"SELL",code:p.code,date,auction,reason,qty:p.qty,created:Date.now()};evt("SELL_INTENT",{...intent});persist();renderHolding()};
+$("lockSell").onclick=()=>{let p=ledger.position;if(!p||intent||!storageOK)return;let reason=p.pending||"TIME5",date,auction;if(reason==="TIME5"&&!p.pending){if(p.lastN!==4)return put("sellIntent","第四个持仓日收盘后再锁定第五日退出");date=p.expiry;auction="收盘竞价"}else{date=report?.next_session;auction="开盘竞价";if(!iso(date)||report?.date!==p.lastDate)return put("sellIntent","待最新持仓行情和交易日历核验")}let cutoff=auction==="收盘竞价"?"T14:57:00":"T09:25:00";if(!iso(date)||dateTime()>=date+cutoff)return put("sellIntent","未核验或已错过竞价，按后续交易日顺延");intent={side:"SELL",arm,code:p.code,date,auction,reason,qty:p.qty,created:Date.now()};evt("SELL_INTENT",{...intent});persist();renderHolding()};
 $("confirmSell").onclick=()=>{let i=intent,p=ledger.position,price=num("sellPrice");if(!i||i.side!=="SELL"||!p||p.corpActionBlocked||!storageOK||!$("sellProof").checked||i.date!==today()||dateTime()<i.date+(i.auction==="收盘竞价"?"T15:00:00":"T09:25:00")||!(price>0))return put("sellIntent","退出日期、价格或成交证据未核验");let proceeds=p.qty*price;ledger.cash+=proceeds-S25.fee(proceeds,true);ledger.nav=ledger.cash;ledger.peak=Math.max(ledger.peak,ledger.nav);if(1-ledger.nav/ledger.peak>=.1-1e-12)ledger.paused=true;evt("SELL_SIMULATED",{code:p.code,date:i.date,qty:p.qty,price,intent:i});ledger.position=null;intent=null;$("sellProof").checked=false;persist();clearResults();put("status","模拟退出已记录")};
 $("failSell").onclick=()=>{if(intent?.side!=="SELL"||!ledger.position||!confirm("确认未成交，保留持仓并顺延？"))return;ledger.position.pending=intent.reason;evt("SELL_UNFILLED",{intent});intent=null;persist();clearResults()};
-$("export").onclick=()=>{let b=new Blob([JSON.stringify({version:1,ledger,intent},null,2)],{type:"application/json"}),url=URL.createObjectURL(b),a=document.createElement("a");a.href=url;a.download="h520-s25-shadow-"+today()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)};
-$("restore").onchange=async()=>{let f=$("restore").files[0];$("restore").value="";if(!f||f.size>2e6||factorBusy)return;try{let v=JSON.parse(await f.text());if(v.version!==1)throw Error("版本不匹配");let l=S25.load(JSON.stringify(v.ledger)),i=v.intent;if(i&&(!S25.valid(i.code)||!iso(i.date)||!Number.isFinite(i.created)||!["BUY","SELL"].includes(i.side)))throw Error("委托无效");if(!confirm("恢复将替换本机S25影子账本。确认？"))return;ledger=l;intent=i||null;storageOK=true;persist();clearResults();put("holdingMsg","已恢复本机影子账本")}catch(e){put("holdingMsg","恢复失败："+e.message)}};
-try{globalThis.H520Research?.init(dateTime)}catch(e){console.error('Research module unavailable');put('researchMsg','研究模块不可用；S25保持独立')}renderCodes();renderHolding();session();controls();
+$("export").onclick=()=>{let b=new Blob([JSON.stringify({version:1,arm,ledger,intent},null,2)],{type:"application/json"}),url=URL.createObjectURL(b),a=document.createElement("a");a.href=url;a.download="h520-"+arm.toLowerCase()+"-"+today()+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000)};
+$("restore").onchange=async()=>{let f=$("restore").files[0];$("restore").value="";if(!f||f.size>2e6||factorBusy)return;try{let v=JSON.parse(await f.text());if(v.version!==1||(v.arm||"S25")!==arm)throw Error("备份与当前策略不匹配");let l=S25.load(JSON.stringify(v.ledger)),i=v.intent;if(i&&(!S25.valid(i.code)||!iso(i.date)||!Number.isFinite(i.created)||!["BUY","SELL"].includes(i.side)))throw Error("委托无效");if(i&&i.side==="BUY"&&S25.intentWeight(i,arm)===null)throw Error("备份仓位不匹配");if(!confirm("恢复将替换 "+armName(arm)+" 账本。确认？"))return;ledger=l;intent=i||null;storageOK=true;persist();clearResults();put("holdingMsg","已恢复本机影子账本")}catch(e){put("holdingMsg","恢复失败："+e.message)}};
+try{globalThis.H520Research?.init(dateTime,renderPlan)}catch(e){console.error('Research module unavailable');put('researchMsg','研究模块不可用；S25保持独立')}renderCodes();renderHolding();session();controls();
