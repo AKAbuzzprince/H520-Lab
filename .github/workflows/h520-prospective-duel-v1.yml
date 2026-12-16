@@ -1,0 +1,45 @@
+name: H520 prospective duel v1 decision ledger
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-prospective-duel-v1.yml'
+      - 'scripts/h520_prospective_duel_v1.py'
+  workflow_dispatch:
+    inputs:
+      snapshot_json:
+        description: 'Current Beijing decision-day complete raw candidate snapshot JSON; no historical backfill'
+        type: string
+        required: true
+permissions:
+  contents: write
+concurrency:
+  group: h520-prospective-duel-v1
+  cancel-in-progress: false
+jobs:
+  validate-and-record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Verify recorder logic with synthetic fixtures
+        run: |
+          python -m py_compile scripts/h520_prospective_duel_v1.py
+          python -u scripts/h520_prospective_duel_v1.py --selftest
+      - name: Record current decision day (manual snapshot only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SNAPSHOT_JSON: ${{ inputs.snapshot_json }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$SNAPSHOT_JSON" > "$RUNNER_TEMP/snapshot.json"
+          python -u scripts/h520_prospective_duel_v1.py --input "$RUNNER_TEMP/snapshot.json"
+          git config user.name "h520-shadow-recorder"
+          git config user.email "h520-shadow-recorder@users.noreply.github.com"
+          git add prospective/duel_v1/
+          git diff --cached --stat
+          git commit -m "Append prospective decision snapshot [shadow only]"
+          git push origin HEAD:main
+      - name: Report scope
+        run: echo 'Decision recorder only; no automatic market feed, no order submission, no NAV.'
