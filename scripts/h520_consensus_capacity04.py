@@ -14,6 +14,7 @@ reference=pd.read_csv(findone('cap2_ref','accounts.csv'))
 frozen=pd.read_csv(findone('exec_ref','signals.csv'),dtype={'F_top':str,'S_top':str})
 MODES=('FULL','CORE90','CORE80','CORE70','ADD2','ADDATR','WEAK_SPLIT','GAP','RELAY','ADV01','ADV05','ADV10')
 SEEDS=(20000,50000,100000,200000,500000,1000000)
+LARGE_SEEDS=(2000000,5000000,10000000)
 SCENARIOS={'BASE50':(50,False,False),'COMBINED75':(75,True,True)}
 EPS=0.
 POLICIES=['BASE','T3','T10','STOP4','BE8','TRAIL8_4','TP8','MA5','STALL3','ATR_TRAIL','EXTEND5']
@@ -195,10 +196,12 @@ def study(label,y,start):
     continue
    if relay is not None:
     n,cap,t=relay
-    # B signal may be executed at t+2 only, after A's confirmed exit at t+1.
-    if k==t+1 and not positions and not has:
+    # Original signal valid through t+3 open; no reuse of unconfirmed cash.
+    # Newer signal supersedes stored one, never select with future prices.
+    if has or k>t+2:relay_expired+=1;relay=None
+    elif not positions and 1<=k-t<=2:
      relay_used+=int(submit(n,cash,cap,'FULL'));relay=None;continue
-    if k>=t+1:relay_expired+=1;relay=None
+    elif k>=t+2:relay_expired+=1;relay=None
    if mode in ('ADD2','ADDATR') and len(positions)==1:
     A=positions[0];an=A['n'];age=k-A['e']+1
     threshold=.02 if mode=='ADD2' else A['signal_atr']
@@ -228,7 +231,7 @@ def study(label,y,start):
     if tq and quantity(min(target,cash+max(0.,est-fee(est,1))),cap):
      order=(n,0,cap,'TRIM',an,tq,target);planned+=1
     else:unaffordable+=1
-   elif mode=='RELAY' and age==4 and not delay:
+   elif mode=='RELAY' and age==4:
     relay=(n,cap,k)
    else:slot_blocked+=1
   A=pd.DataFrame(rows,columns=['date','nav','cash','exposure','holdings'])
@@ -239,7 +242,7 @@ def study(label,y,start):
   mdd=float(dd.max());years=(D[-1]-D[a]).days/365.2425;cagr=float((equity/seed)**(1/years)-1)
   pp=np.array(participation,float);assert np.isfinite(pp).all()
   result=dict(period=label,seed=seed,scenario=scenario,mode=mode,final=float(equity),total_return=float(equity/seed-1),cagr=cagr,mdd=mdd,calmar=cagr/mdd if mdd else None,mean_exposure=float(A.exposure.mean()),closed=closed,open=len(positions),buys=buys,signals=signal_count,planned=planned,blocked=blocked,unaffordable=unaffordable,slot_blocked=slot_blocked,duplicate=duplicate,adds=adds,trims=trims,trim_blocked=trim_blocked,relay_used=relay_used,relay_expired=relay_expired,fees=float(fees),max_overlap=max_overlap,overlap_days=int((A.holdings>=2).sum()),adv_part_p90=float(np.quantile(pp,.9)) if len(pp) else None,adv_part_max=float(pp.max()) if len(pp) else None)
-  if mode=='FULL':
+  if mode=='FULL' and seed in SEEDS:
    q=reference[(reference.period==label)&(reference.seed==seed)&(reference.scenario==scenario)&(reference.slots==1)&(reference.total_budget==1.)]
    assert len(q)==1
    parent=pd.read_csv(findone('cap2_ref',f'{label}_{seed}_{scenario}_N1_B100_nav.csv.gz'))
@@ -252,15 +255,17 @@ def study(label,y,start):
   T.to_csv(OUT/(name+'_trades.csv.gz'),index=False,compression='gzip')
   pd.DataFrame(events).to_csv(OUT/(name+'_events.csv.gz'),index=False,compression='gzip')
   all_results.append(result)
-  if seed in (20000,100000,1000000):print('CAP4_ACCOUNT '+json.dumps(result,allow_nan=False),flush=True)
+  if seed in (20000,100000,1000000,2000000,5000000,10000000):print('CAP4_ACCOUNT '+json.dumps(result,allow_nan=False),flush=True)
  for scenario in SCENARIOS:
   for seed in SEEDS:
    for mode in MODES:run(scenario,mode,seed)
+  for seed in LARGE_SEEDS:
+   for mode in ('FULL','ADV01','ADV05','ADV10'):run(scenario,mode,seed)
  return
-print('CAP4_PROTOCOL '+json.dumps({'scope':'six experimental families, frozen historical consensus dates, repaired STOP4 and TIME5; no sealed data, no live changes','modes':MODES,'seeds':SEEDS,'scenarios':SCENARIOS,'core':'first position 90/80/70%; opportunity 10/20/30% only while original core alive; no trim, no survivor topup','add':'initial 50%; once close gain >=2% or signal ATR on holding days 1-3, next open cash add, first entry anchor and original TIME5; no same-day sell of add','weak':'full first, trim half only if first leg gross loss and holding day <=3 without pending exit; buy B next session after sale confirmation, retain original cap; no repeated trim or survivor refill','gap':'all signal gaps including missed dates; >=5 full, 3-4 half, 1-2 quarter; first observed full','relay':'day4 B, next day confirmed A exit, buy t+2 using original cap only if no newer signal; disabled when time-cap delay stress prevents planned day5 close exit','adv':'single full target limited to .1/.5/1 percent of decision-date trailing ADV, buy cap includes fees; no size-dependent market impact','limits':'all fills remain daily bar proxies, adjusted-value accounting, no governance pause; historical exploratory comparisons'}),flush=True)
+print('CAP4_PROTOCOL '+json.dumps({'scope':'six experimental families, frozen historical consensus dates, repaired STOP4 and TIME5; no sealed data, no live changes','modes':MODES,'seeds':SEEDS,'large_seeds_adv_only':LARGE_SEEDS,'scenarios':SCENARIOS,'core':'first position 90/80/70%; opportunity 10/20/30% only while original core alive; no trim, no survivor topup','add':'initial 50%; once close gain >=2% or signal ATR on holding days 1-3, next open cash add, first entry anchor and original TIME5; no same-day sell of add','weak':'full first, trim half only if first leg gross loss and holding day <=3 without pending exit; buy B next session after sale confirmation, retain original cap; no repeated trim or survivor refill','gap':'all signal gaps including missed dates; >=5 full, 3-4 half, 1-2 quarter; first observed full','relay':'day4 B; after confirmed A exit, buy t+2 or t+3 open with original cap; no newer signal; expire after t+3; delay stress may require t+3','adv':'single full target limited to .1/.5/1 percent of decision-date trailing ADV, buy cap includes fees; no size-dependent market impact','limits':'all fills remain daily bar proxies, adjusted-value accounting, no governance pause; historical exploratory comparisons'}),flush=True)
 for label,y,start in [('RECENT',2025,'2025-01-01'),('FIVEY',2021,'2021-09-24'),('NEAR10Y',2017,'2017-01-01')]:
  study(label,y,start)
  gc.collect()
 pd.DataFrame(all_results).to_csv(OUT/'accounts.csv',index=False)
-assert len(all_results)==432 and sum('parent_nav_error' in q for q in all_results)==36
+assert len(all_results)==504 and sum('parent_nav_error' in q for q in all_results)==36
 print('CAP4_COMPLETE '+json.dumps({'accounts':len(all_results),'parent_parity':36,'max_parent_error':max(q.get('parent_nav_error',0) for q in all_results),'no_sealed_data':True}),flush=True)
