@@ -90,10 +90,10 @@ def study(label,y,start):
   vals=dict(ADV=adv[k,n],RELADV=relative[k,n],FLOAT=floatproxy[k,n],TURN=turn20[k,n],ATR=atr[k,n],PRICE=c[k,n])
   ft=dict(date=str(pd.Timestamp(D[k]).date()),code=C[n],k=k,n=n,gap=gap,market20=market20[k],breadth20=breadth20[k],**vals)
   ranks0={}
-  for f,v0 in vals.items():
-   past=np.array(history[f][-60:],float);past=past[np.isfinite(past)]
-   ranks0[f]=float((np.sum(past<v0)+.5*np.sum(past==v0))/len(past)) if len(past)>=20 and np.isfinite(v0) else .5
-   history[f].append(float(v0))
+  for fac_name,v0 in vals.items():
+   past=np.array(history[fac_name][-60:],float);past=past[np.isfinite(past)]
+   ranks0[fac_name]=float((np.sum(past<v0)+.5*np.sum(past==v0))/len(past)) if len(past)>=20 and np.isfinite(v0) else .5
+   history[fac_name].append(float(v0))
   assert all(0<=p0<=1 for p0 in ranks0.values())
   ft.update({f+'_rank':v0 for f,v0 in ranks0.items()});features[k]=ft;weights[k]=ranks0
  del h,l,v,t,u,prev,turn20,relative,floatproxy
