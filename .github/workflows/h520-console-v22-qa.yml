@@ -1,0 +1,31 @@
+name: H520 console V2.2 regression QA
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-console-v22-qa.yml'
+      - 'console-v2/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: console-v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+      - name: Assert original S25 controls and research UI assets
+        run: |
+          node --check public/research.js
+          node --check public/app.js
+          test -f public/ocr/tesseract.min.js
+          grep -q 'V2.2' public/index.html
+          grep -q 'researchRecord' public/index.html
+          grep -q 'H520_CONSENSUS_S25_LEDGER_V1' public/app.js
