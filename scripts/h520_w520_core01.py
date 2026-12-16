@@ -46,7 +46,13 @@ for w,e in enumerate(ends):
  if D[e]<pd.Timestamp('2016-01-01'):continue
  valid_idx=np.flatnonzero(valid[w])
  state.append(pd.DataFrame({'date':str(D[e].date()),'code':C[valid_idx],'ordinary':ordinary[w,valid_idx],'w520':w520[w,valid_idx],'ma5':ma5[w,valid_idx],'ma20':ma20[w,valid_idx],'volume_ratio':vr[w,valid_idx]}))
-pd.concat(state,ignore_index=True).to_parquet(OUT/'weekly_state.parquet',index=False)
+weekly_state=pd.concat(state,ignore_index=True)
+con=duckdb.connect()
+con.register('weekly_state_df',weekly_state)
+con.execute("COPY weekly_state_df TO 'w520_core01/weekly_state.parquet' (FORMAT PARQUET, COMPRESSION ZSTD)")
+assert con.execute("SELECT count(*) FROM read_parquet('w520_core01/weekly_state.parquet')").fetchone()[0]==len(weekly_state)
+con.close()
+del weekly_state
 del state,ma5,ma20,vr,wc,wv,valid,clean,br,prev,h,l,v,t,u
 gc.collect()
 # Cooldown applied to common ordinary repair universe before assigning labels.
