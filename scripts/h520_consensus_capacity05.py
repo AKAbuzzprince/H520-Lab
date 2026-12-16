@@ -208,8 +208,10 @@ def study(label,y,start):
    for mode in MODES:
     result,A,T=run(scenario,mode,seed)
     name=f'{label}_{seed}_{scenario}_{mode}'
-    q=reference[(reference.period==label)&(reference.seed==seed)&(reference.scenario==scenario)&(reference.mode==mode)]
-    if len(q):
+    q=reference[(reference.period==label)&(reference.seed==seed)&(reference.scenario==scenario)&(reference['mode']==mode)]
+    expected_parent=mode in ('FULL','ADV01','ADV05','ADV10') or (mode=='GAP' and seed in (20000,100000,1000000))
+    assert len(q)==int(expected_parent),(label,seed,scenario,mode,len(q),expected_parent)
+    if expected_parent:
      assert len(q)==1
      parent=pd.read_csv(findone('cap4_ref',name+'_nav.csv.gz'))
      assert list(pd.to_datetime(parent.date))==list(A.date)
@@ -230,5 +232,5 @@ for label,y,start in [('RECENT',2025,'2025-01-01'),('FIVEY',2021,'2021-09-24'),(
  gc.collect()
 pd.DataFrame(all_results).to_csv(OUT/'accounts.csv',index=False)
 pd.DataFrame(pair_rows).to_csv(OUT/'attribution.csv',index=False)
-assert len(all_results)==540 and sum('parent_nav_error' in q for q in all_results)==162
+assert len(all_results)==540 and len(pair_rows)==252 and sum('parent_nav_error' in q for q in all_results)==162,(len(all_results),len(pair_rows),sum('parent_nav_error' in q for q in all_results))
 print('CAP5_COMPLETE '+json.dumps({'accounts':len(all_results),'attribution_pairs':len(pair_rows),'parent_parity':162,'max_parent_error':max(q.get('parent_nav_error',0) for q in all_results),'no_sealed_data':True}),flush=True)
