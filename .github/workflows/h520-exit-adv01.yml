@@ -1,0 +1,45 @@
+name: H520 EXIT-ADV01 frozen exit comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-exit-adv01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ma-dev
+          run-id: 49109791289
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-exec01
+          run-id: 49579494378
+          github-token: ${{ github.token }}
+          path: exec_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-capacity07
+          run-id: 49736508065
+          github-token: ${{ github.token }}
+          path: cap7_ref
+      - name: Replay 180 account paths and paired exit counterfactuals
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+          python -m py_compile scripts/h520_exit_adv01.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u scripts/h520_exit_adv01.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-exit-adv01
+          path: consensus_exit_adv01/
+          retention-days: 90
