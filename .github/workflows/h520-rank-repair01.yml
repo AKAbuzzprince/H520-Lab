@@ -1,0 +1,82 @@
+name: H520 RANK REPAIR01 frozen near-consensus boundary repair
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-rank-repair01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Rebuild exact frozen data snapshot
+        run: |
+          set -eu
+          pip install duckdb==2.0.1
+          curl -fsSL --retry 2 https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb -o a.db
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  a.db' | sha256sum -c -
+          python - <<'PY'
+          import duckdb
+          c=duckdb.connect('a.db',read_only=True)
+          c.execute("set threads=2;set memory_limit='4GB'")
+          c.execute("""copy (with g as (select b.security_id,baostock_code code,trade_date d,b.volume vol,b.high hi,b.low lo,b.open op,b.close cl,b.preclose pc,b.amount amt,b.turn tr,b.tradestatus ts,b.isST st,coalesce(f.back_factor,1) fac from bars b join security_master m using(security_id)
+          asof left join adj_factors f on f.security_id=b.security_id and b.trade_date>=f.ex_date
+          where trade_date between '2011-01-01' and '2026-09-24' and trade_date>=m.list_date and (m.delist_date is null or trade_date<=m.delist_date) and regexp_full_match(baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}'))
+          select g.*,i.industry sector from g asof left join industry i on g.security_id=i.security_id and i.snap_date<g.d order by code,d) to 'dev.parquet' (format parquet,compression zstd)""")
+          print(c.sql("describe index_daily").fetchall())
+          print(c.sql("select min(d),max(d),count(*) from 'dev.parquet'"))
+          if c.execute("select count(*) from information_schema.columns where table_name='index_daily' and column_name='trade_date'").fetchone()[0]:
+              c.execute("copy (select * from index_daily where trade_date between '2011-01-01' and '2026-09-24') to 'ix.parquet'")
+          PY
+          sha256sum dev.parquet
+          echo '46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0  dev.parquet' | sha256sum -c -
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rank-repair01-ma-dev
+          path: dev.parquet
+          retention-days: 90
+  replay:
+    needs: data
+    strategy:
+      fail-fast: false
+      matrix:
+        period: [NEAR10Y]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: rank-repair01-ma-dev
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-exec01
+          run-id: 49579494378
+          github-token: ${{ github.token }}
+          path: exec_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-capacity07
+          run-id: 49736508065
+          github-token: ${{ github.token }}
+          path: cap7_ref
+      - name: Replay rank-gradient and frozen TOP3 repair with TOP2/TOP4 perturbations
+        env:
+          ROBUST_PERIOD: ${{ matrix.period }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+          python -m py_compile scripts/h520_rank_repair01.py
+          python -u scripts/h520_rank_repair01.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-rank-repair01-${{ matrix.period }}
+          path: consensus_rank_repair01/
+          retention-days: 90
