@@ -1,7 +1,7 @@
 import numpy as np,pandas as pd,duckdb,zipfile,hashlib,math
 np.seterr(all="ignore")
 from pathlib import Path
-import json, gc
+import json, gc, os
 OUT=Path('consensus_robust01');OUT.mkdir(exist_ok=True)
 def findone(root,name):
  p=list(Path(root).rglob(name));assert len(p)==1,(root,name,p);return p[0]
@@ -37,6 +37,7 @@ EXEC['GAP_HARD']=(5,.04,.25,60,20,(3,5),(.125,.375))
 EXEC['JOINT_A']=(4,.03,.20,40,15,(2,4),(.375,.625))
 EXEC['JOINT_B']=(6,.05,.30,80,25,(4,6),(.125,.375))
 assert len(SEL)==31 and len(EXEC)==23
+assert BASE['peak_a']>BASE['peak_b']>BASE['trough']
 signal_audit=[];annual=[];tails=[];overlap=[];era_rows=[];paired=[];parity=[]
 def roll(x,n,func='mean'):
  return getattr(pd.DataFrame(x).rolling(n),func)().values
@@ -171,7 +172,7 @@ def study(label,y,start):
    history.append(float(adv0))
    if pos is not None:slot_blocked+=1;dispositions.append((k,'OCCUPIED'));continue
    cap=math.floor(c[k,n]*110+.50000001)/100
-   w=.25 if mode=='FIX25' else .25+policy[2]*(p0-.5)
+   w=.25 if mode=='FIX25' else (.125+.25*p0 if policy[2]==.25 else .25+policy[2]*(p0-.5))
    if mode=='R25_ADV_GAP':w*=1. if gap>=policy[5][1] else policy[6][1] if gap>=policy[5][0] else policy[6][0]
    budget=cash*w
    adv0=adv[k,n]
@@ -239,8 +240,12 @@ def study(label,y,start):
      v,A,T,_,_=run(scenario,mode,20000,EXEC['BASE'],base,lo,hi);v.update(era=era,first=str(D[lo].date()),last=str(D[hi-1].date()));era_rows.append(v);print('ROBUST_ERA '+json.dumps(v,allow_nan=False),flush=True)
  return
 print('ROBUST_PROTOCOL '+json.dumps(dict(selection=SEL,base=BASE,execution=EXEC,scope='one-factor and frozen joint sensitivity audit, no winner promotion, development data only; not independent validation',era='independent accounts reset within canonical causal signal stream',cost=SCENARIOS,limitations='same historical parent model, no auction queue depth, no governance pause; repeated historical testing is not out-of-sample; rank ablations are structural controls not local perturbations')),flush=True)
-for label,y,start in [('RECENT',2025,'2025-01-01'),('FIVEY',2021,'2021-09-24'),('NEAR10Y',2017,'2017-01-01')]:
+periods=[('RECENT',2025,'2025-01-01'),('FIVEY',2021,'2021-09-24'),('NEAR10Y',2017,'2017-01-01')]
+chosen=os.environ.get('ROBUST_PERIOD','ALL')
+periods=[p for p in periods if chosen in ('ALL',p[0])]
+assert periods
+for label,y,start in periods:
  study(label,y,start);gc.collect()
 for name,rows in [('accounts',all_results),('signal_audit',signal_audit),('tail',tails),('annual',annual),('common_entry',paired),('era_reset',era_rows)]:pd.DataFrame(rows).to_csv(OUT/(name+'.csv'),index=False)
-assert len(all_results)==18*(len(SEL)+len(EXEC)-1) and len(parity)==18 and len(era_rows)==18
+assert len(all_results)==6*len(periods)*(len(SEL)+len(EXEC)-1) and len(parity)==6*len(periods) and len(era_rows)==18*int(any(p[0]=='NEAR10Y' for p in periods))
 print('ROBUST_COMPLETE '+json.dumps(dict(accounts=len(all_results),parent_parity=len(parity),max_parent_error=max(parity),selection_variants=len(SEL),execution_variants=len(EXEC),tail=len(tails),common_entry=len(paired),era_accounts=len(era_rows))),flush=True)
