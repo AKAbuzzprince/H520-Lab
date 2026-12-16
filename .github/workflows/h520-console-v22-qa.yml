@@ -1,4 +1,4 @@
-name: H520 console V2.2 regression QA
+name: H520 console V2.3 regression QA
 on:
   push:
     paths:
@@ -26,6 +26,10 @@ jobs:
           node --check public/research.js
           node --check public/app.js
           test -f public/ocr/tesseract.min.js
-          grep -q 'V2.2' public/index.html
+          grep -q 'V2.3' public/index.html
+          ! grep -q 'id="buyFactor"' public/index.html
+          grep -q 'id="factorStatus"' public/index.html
+          ! grep -q 'B级 · 仅研究' public/index.html
+          grep -q 'version:"S25-2.3"' api/h520.js
           grep -q 'researchRecord' public/index.html
           grep -q 'H520_CONSENSUS_S25_LEDGER_V1' public/app.js
