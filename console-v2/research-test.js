@@ -1,0 +1,14 @@
+const assert=require("node:assert/strict"),R=require("./research.js"),S=require("./core.js");
+const d=i=>new Date(Date.UTC(2027,0,1+i)).toISOString().slice(0,10);
+const p=(i,adv=100,code="002703")=>({date:d(i),next_session:d(i+1),future_sessions:[d(i+1)],session_dates:[d(i)],evaluated:true,ranking_available:true,data_freshness:"REQUESTED_SESSION",provider_mode:"PRIMARY",available_count:1,input_codes:["002703"],stocks:[{code:"sz.002703",amount20_proxy:adv,raw_close:20,raw_sha256:"r",factor_sha256:"f"}],consensus_code:code});
+const o=(i,adv,code)=>R.observation(p(i,adv,code),d(i)+"T16:30:00");
+let state=R.fresh();state=R.append(state,o(0,100));assert.deepEqual(R.metrics(state,o(0,100)),{p:.5,g:1,gap:null,count:0,adv:.25,combo:.25,base:.25,segment:1,warmup:true});
+state=R.append(state,o(1,100,null));assert.equal(R.metrics(state,o(1,100,null)),null);
+state=R.append(state,o(2,100));assert.equal(R.metrics(state,o(2,100)).gap,2);assert.equal(R.metrics(state,o(2,100)).combo,.0625);
+assert.equal(R.append(state,o(2,100)),state);assert.throws(()=>R.append(state,o(2,101)));assert.throws(()=>R.append(state,o(1,100)));
+assert.throws(()=>R.append(state,o(4,100)));state=R.append(state,o(4,100),true);assert.equal(R.metrics(state,o(4,100)).count,0);assert.equal(R.metrics(state,o(4,100)).gap,null);
+assert.equal(R.observation(p(4),d(4)+"T15:00:00"),null);assert.equal(R.observation(p(4),d(5)+"T16:00:00"),null);assert.equal(R.observation({...p(4),provider_mode:"BLOCKED"},d(4)+"T16:00:00"),null);assert.equal(R.observation({...p(4),available_count:0},d(4)+"T16:00:00"),null);
+let hist=R.fresh();for(let i=0;i<20;i++)hist=R.append(hist,o(i,100));hist=R.append(hist,o(20,100));assert.equal(R.metrics(hist,o(20,100)).p,.5);assert.equal(R.metrics(hist,o(20,100)).warmup,false);hist=R.append(hist,o(21,101));assert.equal(R.metrics(hist,o(21,101)).p,1);assert.equal(R.metrics(hist,o(21,101)).adv,.375);
+for(let i=22;i<86;i++)hist=R.append(hist,o(i,100));assert.equal(R.metrics(hist,o(85,100)).count,60);assert.deepEqual(R.load(JSON.stringify(hist)),hist);
+assert.equal(R.budget(20000,50,49.75,.25).qty,S.plan(20000,50,49.75).qty);assert.equal(R.budget(20000,50,49.76,.25).qty,0);assert.equal(R.budget(20000,20,22,.03125).qty,0);assert.equal(R.budget(20000,20,22,.25).qty,200);assert.equal(R.budget(20000,20,22.001,.25),null);
+assert.throws(()=>R.load("{bad"));console.log("ADV research causal sequence, warmup, ties, missing sessions, no-signal, duplicates and lot tests passed");
