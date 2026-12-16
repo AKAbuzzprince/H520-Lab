@@ -1,0 +1,65 @@
+name: H520 FORWARD V2 automatic shadow accounts
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-forward-v2.yml'
+      - 'scripts/h520_forward_feed_v2.py'
+      - 'scripts/h520_forward_v2.py'
+      - 'scripts/test_h520_forward_v2.py'
+  schedule:
+    - cron: '30 10,12,14 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'smoke = source connectivity, live = current Beijing trading session only'
+        type: choice
+        options: [smoke, live]
+        default: smoke
+permissions:
+  contents: write
+concurrency:
+  group: h520-forward-v2
+  cancel-in-progress: false
+jobs:
+  shadow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies and deterministic tests
+        run: |
+          python -m pip install --disable-pip-version-check baostock numpy pandas
+          python -m py_compile scripts/h520_forward_feed_v2.py scripts/h520_forward_v2.py scripts/test_h520_forward_v2.py
+          python -u scripts/test_h520_forward_v2.py
+          python -m pip freeze > /tmp/h520-forward-dependencies.txt
+      - name: Live market connectivity smoke test (no past decisions)
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'smoke')
+        run: python -u scripts/h520_forward_v2.py --smoke
+      - name: Current decision day full market scan and shadow execution
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'live')
+        run: python -u scripts/h520_forward_v2.py --live
+      - name: Preserve source audit and dependencies
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-forward-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            forward_v2_output/
+            /tmp/h520-forward-dependencies.txt
+          retention-days: 90
+      - name: Append current-day ledger and dashboard only after audit upload
+        if: success() && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'live'))
+        run: |
+          set -euo pipefail
+          git add prospective/duel_v2/
+          if git diff --cached --quiet; then echo 'No new decision'; exit 0; fi
+          git config user.name "h520-shadow-v2"
+          git config user.email "h520-shadow-v2@users.noreply.github.com"
+          git commit -m "Append current H520 V2 shadow session"
+          git pull --rebase origin main
+          git push origin HEAD:main
