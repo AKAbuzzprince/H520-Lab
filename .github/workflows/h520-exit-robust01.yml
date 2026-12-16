@@ -1,0 +1,53 @@
+name: H520 EXIT ROBUST01 frozen exit mechanism comparison
+on:
+  push:
+    paths:
+      - '.github/workflows/h520-exit-robust01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    strategy:
+      fail-fast: false
+      matrix:
+        period: [RECENT, FIVEY, NEAR10Y]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ma-dev
+          run-id: 49109791289
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-exec01
+          run-id: 49579494378
+          github-token: ${{ github.token }}
+          path: exec_ref
+      - uses: actions/download-artifact@v4
+        with:
+          name: h520-consensus-capacity07
+          run-id: 49736508065
+          github-token: ${{ github.token }}
+          path: cap7_ref
+      - name: Replay frozen exit mechanisms
+        env:
+          ROBUST_PERIOD: ${{ matrix.period }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check duckdb==2.0.1 numpy==2.5.5 pandas==3.1.2
+          python -m py_compile scripts/h520_exit_robust01.py
+          python -u scripts/h520_exit_robust01.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h520-exit-robust01-${{ matrix.period }}
+          path: consensus_exit_robust01/
+          retention-days: 90
