@@ -2,3 +2,5 @@
 #researchDetails{margin-top:10px;border-top:1px solid #eef0f3;padding-top:12px}#researchDetails summary{font-size:13px;color:#5b6471;cursor:pointer}#researchDetails .fields{grid-template-columns:1fr 1fr}#researchExport{margin-top:6px}
 
 #buy .fields label:last-child{grid-column:auto}#factorStatus{margin-top:6px}
+
+.arms{border-collapse:collapse;width:100%;font-size:12px;table-layout:fixed;font-variant-numeric:tabular-nums}.arms th,.arms td{text-align:left;border-bottom:1px solid #eef0f3;padding:9px 4px;overflow-wrap:anywhere}.arms thead th{font-weight:500;color:#66707f}.arms td:last-child,.arms th:last-child{width:32%}.armSelect{margin-top:14px}.armSelect select{font:inherit;padding:9px 10px;border:1px solid #dfe3e9;border-radius:9px;background:#fafbfc;color:#18202b;max-width:72%}
