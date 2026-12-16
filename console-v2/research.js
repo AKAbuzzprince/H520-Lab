@@ -79,9 +79,9 @@ function init(now){
  if(!o||!m)throw Error("先记录当日观察");
  if(clock()>=o.next+"T09:25:00")throw Error("竞价已结束");
  const v=plans(o,m);if(!v)throw Error("核对合法涨停价、各研究账户可用资金及持仓状态");
- if(state.plans.some(x=>x.date===o.date))throw Error("当日研究计划已锁定，不覆盖");
+ if(state.plans.some(x=>x.date===o.date))throw Error("当日计划已记录，不覆盖");
  save({...state,plans:[...state.plans,{date:o.date,next:o.next,code:o.code,metrics:m,arms:v,observedAt:clock(),scope:"MANUAL_COHORT_RESEARCH_ONLY"}]});
- render(current);out("researchMsg","研究计划已记录；不发送委托、不改变S25。")
+ render(current);out("researchMsg","仓位计划已记录。")
  }catch(e){out("researchMsg",e.message)}};
  el("researchExport").onclick=()=>{const raw=broken?localStorage.getItem(KEY):JSON.stringify({...state,scope:"MANUAL_COHORT_RESEARCH_ONLY",formal_prospective_credit:false},null,2);if(!raw)return;const u=URL.createObjectURL(new Blob([raw],{type:"application/json"}));const a=document.createElement("a");a.href=u;a.download="H520-ADV-observations.json";a.click();setTimeout(()=>URL.revokeObjectURL(u),1000)};
  render(null);
@@ -101,8 +101,8 @@ function renderPlans(){
  const q=v?.[key];out(id,q?(q.held?"已有持仓":q.qty?q.qty+" 股":"不足一手"):"—");
  }
  el("researchLock").disabled=broken||!m||!v||!!locked;
- if(locked)out("researchPlanMsg","已锁定当日研究计划；后续成交需要独立记录。");
- else out("researchPlanMsg",m?"输入独立账户状态及核验涨停价后计算，非真实委托。":"当日未记录有效共振，不生成研究计划。");
+ if(locked)out("researchPlanMsg","当日计划已记录。");
+ else out("researchPlanMsg",m?"填写现金、持仓及涨停价。":"待有效共振。");
 }
 function render(p){
  if(current?.request_id!==p?.request_id||!p){for(const id of ["researchCashA","researchCashG","researchUpper"])if(el(id))el(id).value="";for(const id of ["researchHeldA","researchHeldG"])if(el(id))el(id).checked=false;if(el("researchDetails"))el("researchDetails").open=false}
@@ -120,7 +120,7 @@ function render(p){
  out("researchGap",m?(m.gap===null?"本段首次信号":m.gap+" 个交易日"):"—");
  out("researchWeightA",m?pct(m.adv):"—");out("researchWeightG",m?pct(m.combo):"—");
  show("researchDetails",!!m);
- out("researchMsg",broken?"研究记录异常，暂停":conflict?"当日记录已存在或日期倒退；禁止覆盖":missing?"存在缺失交易日，需新开观察段":same?(o.code?"已记录 · 手动候选研究":"已记录无共振 · 手动候选研究"):o?"本日在线扫描可记录，包括无信号日。":"仅当日新鲜完整扫描；缓存和历史扫描不计入。");
+ out("researchMsg",broken?"研究记录异常，暂停":conflict?"当日记录已存在或日期倒退；禁止覆盖":missing?"存在缺失交易日，需新开观察段":same?(o.code?"已记录共振":"已记录无共振"):o?"记录本日信号。":"请运行当日筛选。");
  renderPlans();
 }
 return {load,fresh,observation,append,metrics,budget,init,render};
