@@ -91,7 +91,7 @@ function plans(o,m){
  if(!el("researchUpper").value||!el("researchCashA").value||!el("researchCashG").value)return null;
  const A=budget(a,o.close,upper,m.adv),G=budget(g,o.close,upper,m.combo);
  if(!A||!G)return null;
- return {ADV:{...A,held:el("researchHeldA").checked,qty:el("researchHeldA").checked?0:A.qty},ADV_GAP:{...G,held:el("researchHeldG").checked,qty:el("researchHeldG").checked?0:G.qty}};
+ return {ADV:{...A,held:el("researchHeldA").checked,qty:el("researchHeldA").checked?0:A.qty,estimatedCost:el("researchHeldA").checked?0:A.estimatedCost},ADV_GAP:{...G,held:el("researchHeldG").checked,qty:el("researchHeldG").checked?0:G.qty,estimatedCost:el("researchHeldG").checked?0:G.estimatedCost}};
 }
 function renderPlans(){
  const o=currentObservation(),m=metrics(state||fresh(),o);let v=m?plans(o,m):null;
@@ -105,6 +105,7 @@ function renderPlans(){
  else out("researchPlanMsg",m?"输入独立账户状态及核验涨停价后计算，非真实委托。":"当日未记录有效共振，不生成研究计划。");
 }
 function render(p){
+ if(current?.request_id!==p?.request_id||!p){for(const id of ["researchCashA","researchCashG","researchUpper"])if(el(id))el(id).value="";for(const id of ["researchHeldA","researchHeldG"])if(el(id))el(id).checked=false;if(el("researchDetails"))el("researchDetails").open=false}
  current=p; if(!state||!el("researchRecord"))return;
  const o=currentObservation(),last=state.observations.at(-1);
  const same=!!o&&!!last&&o.date===last.date&&o.fingerprint===last.fingerprint;
