@@ -1,0 +1,44 @@
+name: CXQ-09 turnover concentration
+on:
+  push:
+    branches: ['research/cxq-seat-09']
+    paths:
+      - 'research/cxq_seat_09/**'
+      - '.github/workflows/cxq-seat-09.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  concentration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cxq-seat-08-evidence
+          run-id: 50105552529
+          github-token: ${{ github.token }}
+          path: CXQ08
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - run: python -m pip install --disable-pip-version-check numpy pandas duckdb
+      - run: |
+          set -euo pipefail
+          python -m py_compile research/cxq_seat_09/pilot.py
+          python -u research/cxq_seat_09/pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cxq-seat-09-evidence
+          path: cxq_09_output/
+          if-no-files-found: warn
+          retention-days: 90
