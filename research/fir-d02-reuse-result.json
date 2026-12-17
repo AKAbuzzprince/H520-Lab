@@ -1,0 +1,68 @@
+{
+  "artifacts_verified": 16,
+  "read_stock_days": 655,
+  "core_pass_stock_days": 637,
+  "vwap_pass_dates": 13,
+  "moment_dates": 13,
+  "train_dates": 7,
+  "test_dates": 6,
+  "train_windows": 299,
+  "test_windows": 261,
+  "train_flow_coef": 2.8900339611566186,
+  "contemporaneous_positive_dates": 13,
+  "contemporaneous_median_corr": 0.6025087066058914,
+  "test_mean_mse_base": 472.8616608346959,
+  "test_mean_mse_flow": 472.9616081348451,
+  "test_positive_dates": 3,
+  "test_median_delta": 0.35749238016996543,
+  "test_daily": [
+    {
+      "date": "20250320",
+      "n": 44,
+      "contemporaneous_corr": 0.5284883130254666,
+      "base_mse": 111.750830381686,
+      "flow_mse": 111.99037204966758,
+      "delta": -0.23954166798158383
+    },
+    {
+      "date": "20250410",
+      "n": 44,
+      "contemporaneous_corr": 0.7044525627904457,
+      "base_mse": 315.1324608254651,
+      "flow_mse": 318.91829083947715,
+      "delta": -3.785830014012049
+    },
+    {
+      "date": "20250701",
+      "n": 44,
+      "contemporaneous_corr": 0.5143612074262756,
+      "base_mse": 568.3538607411284,
+      "flow_mse": 562.0916441885539,
+      "delta": 6.2622165525745
+    },
+    {
+      "date": "20250908",
+      "n": 44,
+      "contemporaneous_corr": 0.4553423963789333,
+      "base_mse": 385.9287005445944,
+      "flow_mse": 384.9741741162729,
+      "delta": 0.9545264283215147
+    },
+    {
+      "date": "20260615",
+      "n": 41,
+      "contemporaneous_corr": 0.6639313449957323,
+      "base_mse": 292.74672293962783,
+      "flow_mse": 307.5335669107633,
+      "delta": -14.786843971135454
+    },
+    {
+      "date": "20260717",
+      "n": 44,
+      "contemporaneous_corr": 0.6025087066058914,
+      "base_mse": 1163.2573895756734,
+      "flow_mse": 1152.2616007043357,
+      "delta": 10.995788871337709
+    }
+  ]
+}
