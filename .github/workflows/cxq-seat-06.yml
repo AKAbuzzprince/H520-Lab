@@ -1,0 +1,41 @@
+name: CXQ-06 peer premium attribution
+on:
+  push:
+    branches: ['research/cxq-seat-06']
+    paths:
+      - 'research/cxq_seat_06/**'
+      - '.github/workflows/cxq-seat-06.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  attribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: cxq-seat-05-evidence
+          run-id: 50062907115
+          github-token: ${{ github.token }}
+          path: CXQ05
+      - name: Install dependencies
+        run: python -m pip install numpy pandas
+      - name: Run frozen attribution diagnostic
+        run: |
+          set -euo pipefail
+          python -m py_compile research/cxq_seat_06/pilot.py
+          python -u research/cxq_seat_06/pilot.py
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxq-seat-06-evidence
+          path: cxq_06_output/
+          if-no-files-found: warn
+          retention-days: 90
