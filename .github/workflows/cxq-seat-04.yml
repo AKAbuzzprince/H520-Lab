@@ -1,0 +1,49 @@
+name: CXQ-04 price-anchor decomposition
+on:
+  push:
+    branches: ['research/cxq-seat-04']
+    paths:
+      - 'research/cxq_seat_04/**'
+      - '.github/workflows/cxq-seat-04.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  decomposition:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: cxq-seat-01-evidence
+          run-id: 50044102288
+          github-token: ${{ github.token }}
+          path: CXQ
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check duckdb numpy pandas scikit-learn
+      - name: Run frozen price decomposition
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -m py_compile research/cxq_seat_04/pilot.py
+          python -u research/cxq_seat_04/pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cxq-seat-04-evidence
+          path: cxq_04_output/
+          if-no-files-found: warn
+          retention-days: 90
