@@ -12,7 +12,7 @@ from sklearn.metrics import roc_auc_score,average_precision_score
 OUT=Path("cxq_seat_01_output");OUT.mkdir(exist_ok=True)
 NAME="中国银河证券股份有限公司大连黄河路证券营业部"
 URL="https://datacenter-web.eastmoney.com/api/data/v1/get"
-START="2025-06-01";END="2026-06-30"
+START="2023-01-01";END="2026-09-24";SPLIT="2025-07-01"
 CODE=re.compile(r"^(?:00[0-3]|60[0135])\d{3}$")
 LAG=["lhb5","lhb20","seat5","seat20"]
 NOW=["ret","price","turnover","logamount","logcap"]
@@ -79,7 +79,7 @@ def seats():
     print("SEAT_COUNTS",dict(raw=len(raw),clean=len(t),net_buy=int((t.net>0).sum()),conflicts=conflicts),flush=True)
     return t,known,dict(seat_id=ident,raw_seat_rows=len(raw),clean_seat_events=len(t),seat_conflicts=conflicts)
 def market():
-    chunks=[("20250601","20250630"),("20250701","20250930"),("20251001","20251231"),("20260101","20260331"),("20260401","20260630")]
+    chunks=[(max(pd.Timestamp(START),p.start_time).strftime("%Y%m%d"),min(pd.Timestamp(END),p.end_time).strftime("%Y%m%d")) for p in pd.period_range(START,END,freq="Q")]
     parts=[]
     for a,b in chunks:
         for attempt in range(2):
@@ -134,7 +134,7 @@ def features(m,t,known,dates):
     q[LAG]=pd.DataFrame(nums,index=q.index)
     q["label"]=[int((d,c) in hit) for d,c in zip(q.date,q.code)]
     q=q[[y==1 or (d,c) not in known for d,c,y in zip(q.date,q.code,q.label)]]
-    q=q[q.date.ge("2025-07-01")&q.date.map(idx).ge(20)]
+    q=q[q.date.map(idx).ge(20)]
     q=q[q.groupby("date").label.transform("nunique").eq(2)].copy()
     q.sort_values(["date","code"],inplace=True)
     q.to_csv(OUT/"features.csv",index=False)
@@ -152,10 +152,11 @@ def ci(v):
     a=np.asarray(v,dtype=float);rng=np.random.default_rng(20261217)
     return np.quantile(rng.choice(a,size=(4000,len(a)),replace=True).mean(axis=1),[.025,.975]).tolist()
 def evaluate(q):
-    tr=q[q.date.lt("2026-01-01")];te=q[q.date.ge("2026-01-01")]
+    tr=q[q.date.lt(SPLIT)];te=q[q.date.ge(SPLIT)]
     out={}
     for typ,d in [("train",tr),("test",te)]:
         out[typ]={"rows":len(d),"positive":int(d.label.sum()),"dates":d.date.nunique(),"prevalence":float(d.label.mean())}
+        print("WINDOW_SAMPLE",typ,out[typ],flush=True)
         if d.label.sum()<30 or d.date.nunique()<15:raise RuntimeError(f"sample gate {typ}: {out[typ]}")
         # same-day average differences, avoid pooling day composition
         differences=[]
@@ -176,6 +177,9 @@ def evaluate(q):
         z=summarize(daily)
         a=daily.set_index("date").auc-base.set_index("date").auc
         z.update(delta_auc_vs_return=float(a.mean()),delta_auc_ci=ci(a),coef=dict(zip(fs,model[-1].coef_[0])))
+        z["holdout_subperiods"]={}
+        for period,sub in [("2025H2",daily[daily.date.lt("2026-01-01")]),("2026YTD",daily[daily.date.ge("2026-01-01")])]:
+            if len(sub):z["holdout_subperiods"][period]={"days":len(sub),"positive":int(sub.pos.sum()),**summarize(sub)}
         out[key]=z
     a=out["lagged"];b=out["diagnostic"]
     out["lagged_candidate"]=bool(a["auc"]>.55 and a["auc_ci"][0]>.5)
@@ -185,8 +189,13 @@ def run():
     s={"status":"DATA_GATE_PENDING","scope":"public seat proxy; postclose conditional behavior; no trading alpha"}
     try:
         t,k,si=seats();s.update(si)
+        positive=t[t.net.gt(0)]
+        s["seat_precheck"]={typ:{"positive":len(g),"days":g.date.nunique()} for typ,g in [("train",positive[positive.date.lt(SPLIT)]),("test",positive[positive.date.ge(SPLIT)])]}
+        print("SEAT_PRECHECK",s["seat_precheck"],flush=True)
+        if any(v["positive"]<30 or v["days"]<15 for v in s["seat_precheck"].values()):raise RuntimeError("seat-only precheck failed; market retrieval skipped")
         m,ds,mi=market();s.update(mi)
         q,ji=features(m,t,k,ds);s.update(ji)
+        s["usable_window_counts"]={typ:{"rows":len(g),"positive":int(g.label.sum()),"days":g.date.nunique()} for typ,g in [("train",q[q.date.lt(SPLIT)]),("test",q[q.date.ge(SPLIT)])]}
         result=evaluate(q);s.update(result);s["status"]="PROFILE_COMPLETE"
     except Exception as e:
         s["status"]="DATA_OR_SAMPLE_GATE_FAILED";s["error"]=str(e);traceback.print_exc()
