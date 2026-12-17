@@ -1,0 +1,49 @@
+name: FIR-L2-01 signed flow persistence pilot
+on:
+  push:
+    branches: ['research/fir-l2-01']
+    paths: ['.github/workflows/fir-l2-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  pilot:
+    timeout-minutes: 55
+    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix:
+        period: ['2025', '2026']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install pinned research dependencies
+        run: python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+      - name: Verify frozen measurement logic
+        run: python research/fir-l2-01/flow_core.py
+      - name: Authorized bounded L2 measurement
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp research/fir-l2-01/manifest.csv out/manifest.csv
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET","market_rows_read":0,"alpha_tested":false}' > out/summary.json
+          else
+            python -u research/fir-l2-01/runner.py "${{ matrix.period }}"
+          fi
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p out
+          (cd out && find . -maxdepth 1 -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fir-l2-01-${{ matrix.period }}
+          path: out/
+          retention-days: 30
