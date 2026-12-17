@@ -1,0 +1,55 @@
+name: CXQ-05 peer breadth mechanism
+on:
+  push:
+    branches: ['research/cxq-seat-05']
+    paths:
+      - 'research/cxq_seat_05/**'
+      - '.github/workflows/cxq-seat-05.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  peer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: cxq-seat-01-evidence
+          run-id: 50044102288
+          github-token: ${{ github.token }}
+          path: CXQ
+      - uses: actions/download-artifact@v4
+        with:
+          name: cxq-seat-04-evidence
+          run-id: 50060295733
+          github-token: ${{ github.token }}
+          path: CXQ04
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check duckdb numpy pandas scikit-learn
+      - name: Run frozen peer breadth test
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -euo pipefail
+          python -m py_compile research/cxq_seat_05/pilot.py
+          python -u research/cxq_seat_05/pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cxq-seat-05-evidence
+          path: cxq_05_output/
+          if-no-files-found: warn
+          retention-days: 90
