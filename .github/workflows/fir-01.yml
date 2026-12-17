@@ -1,0 +1,38 @@
+name: FIR-01 market flow preference
+on:
+  push:
+    branches: ['research/fir-01']
+    paths:
+      - 'research/fir_01/**'
+      - '.github/workflows/fir-01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - run: python -m pip install --disable-pip-version-check numpy pandas duckdb
+      - run: |
+          set -euo pipefail
+          python -m py_compile research/fir_01/pilot.py
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 python -u research/fir_01/pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fir-01-evidence
+          path: fir_01_output/
+          if-no-files-found: warn
+          retention-days: 90
