@@ -1,0 +1,31 @@
+"""FIR-L2-02: deterministic, outcome-blind selection, same 20+5 design."""
+import datetime as dt, hashlib,json
+from pathlib import Path
+import duckdb,numpy as np,pandas as pd
+MA=Path('MA/dev.parquet')
+with MA.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()=='46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0'
+con=duckdb.connect()
+dates=[str(x[0])[:10] for x in con.execute("select distinct d from read_parquet(?) where d between '2022-10-01' and '2026-09-24' order by d",[str(MA)]).fetchall()]
+planned=[];chosen={'sz.002233','sh.603790'}
+# Alternate predetermined liquidity quartiles; not used to estimate a quartile effect.
+for y in range(2023,2027):
+ for m,tag in [(6,'JUN'),(8,'AUG')]:
+    anchor=f'{y}-{m:02d}-15'
+    j=int(np.searchsorted(dates,anchor))
+    assert j>=40 and j+5<=len(dates) and dates[j][:7]==anchor[:7]
+    hist=dates[j-40:j-20];base=dates[j-20:j];target=dates[j:j+5]
+    assert len(hist)==len(base)==20 and len(target)==5 and target[-1]<='2026-09-24'
+    p=con.execute("""select code,avg(amt) adv from read_parquet(?) where d between ? and ?
+    and ts=1 and st=0 and op>0 and cl>0 and pc>0 and hi>=greatest(op,cl) and lo<=least(op,cl) and lo>0 and vol>0 and amt>0 and tr>=0 and tr<=100 and fac>0
+    and regexp_full_match(code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}') group by code having count(*)=20 order by adv,code""",[str(MA),hist[0],hist[-1]]).df()
+    assert len(p)>1000 and p.code.is_unique
+    block=f'{y}-{tag}'
+    quartile=((y-2023)*2+(m==8))%4+1
+    g=p.iloc[np.array_split(np.arange(len(p)),4)[quartile-1]]
+    eligible=[c for c in g.code if c not in chosen]
+    code=min(eligible,key=lambda c:hashlib.sha256(('FIR_L2_02:'+block+':'+c).encode()).hexdigest())
+    chosen.add(code)
+    for d in base+target:planned.append({'period':block,'quartile':quartile,'code':code,'date':d,'role':'BASELINE' if d in base else 'TARGET'})
+assert len(planned)==200 and len(chosen)==10
+p=Path('plan');p.mkdir(exist_ok=True)
+pd.DataFrame(planned).to_csv(p/'manifest.csv',index=False)
