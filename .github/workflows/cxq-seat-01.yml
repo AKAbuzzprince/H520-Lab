@@ -1,0 +1,32 @@
+name: CXQ seat proxy pilot
+on:
+  push:
+    branches: ['research/cxq-seat-01']
+    paths:
+      - 'research/cxq_seat_01/**'
+      - '.github/workflows/cxq-seat-01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: pip install akshare==1.20.81 numpy pandas scikit-learn requests
+      - name: Run frozen behavioral profile
+        run: |
+          python -m py_compile research/cxq_seat_01/pilot.py
+          python -u research/cxq_seat_01/pilot.py
+      - name: Save evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cxq-seat-01-evidence
+          path: cxq_seat_01_output/
+          if-no-files-found: warn
