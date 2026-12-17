@@ -1,0 +1,38 @@
+name: FIR-D01 minute data admission
+on:
+  push:
+    branches: ['research/fir-d01']
+    paths:
+      - 'research/fir_d01/**'
+      - '.github/workflows/fir-d01.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - run: python -m pip install --disable-pip-version-check numpy pandas duckdb zzshare==0.4.19 baostock==0.9.4
+      - run: |
+          set -euo pipefail
+          python -m py_compile research/fir_d01/pilot.py
+          python -u research/fir_d01/pilot.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fir-d01-evidence
+          path: fir_d01_output/
+          if-no-files-found: warn
+          retention-days: 90
