@@ -1,0 +1,67 @@
+name: FIR-L2-03 direction-matched flow persistence
+on:
+  push:
+    branches: ['research/fir-l2-03']
+    paths: ['.github/workflows/fir-l2-03.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replicate:
+    timeout-minutes: 150
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - name: Dependencies and frozen manifest
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6 duckdb pandas
+          python research/fir-l2-01/flow_core_matched.py
+          python research/fir-l2-01/boundary.py
+          python research/fir-l2-01/select_matched.py
+          mkdir -p evidence
+          cp plan/manifest.csv evidence/
+      - name: Sequential authorized bounded reads
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET","market_rows_read":0}' > evidence/status.json
+            exit 0
+          fi
+          for block in 2023-MAR 2023-JUL 2024-MAR 2024-JUL 2025-MAR 2025-JUL 2026-MAR 2026-JUL; do
+            mkdir -p out
+            if timeout 1050s python -u research/fir-l2-01/runner_matched.py "$block"; then
+              mv out "evidence/$block"
+            else
+              printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > out/status.json
+              mv out "evidence/$block"
+              break
+            fi
+            if grep -Eq '"reason": "(HTTP_|TREE_HTTP_)(401|403|429)"' "evidence/$block/qa.json"; then
+              printf '%s\n' '{"status":"STOPPED_ACCESS_OR_RATE_LIMIT","remaining_blocks_not_attempted":true}' > evidence/status.json
+              break
+            fi
+          done
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fir-l2-03-replication
+          path: evidence/
+          retention-days: 30
