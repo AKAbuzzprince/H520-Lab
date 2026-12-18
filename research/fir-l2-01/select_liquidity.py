@@ -1,0 +1,45 @@
+"""FIR-LIQ-01: deterministic, outcome-blind selection, past-only ADV selection; five target dates."""
+import datetime as dt, hashlib,json
+from pathlib import Path
+import duckdb,numpy as np,pandas as pd
+MA=Path('MA/dev.parquet')
+with MA.open('rb') as f:assert hashlib.file_digest(f,'sha256').hexdigest()=='46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0'
+con=duckdb.connect()
+dates=[str(x[0])[:10] for x in con.execute("select distinct d from read_parquet(?) where d between '2022-10-01' and '2026-09-24' order by d",[str(MA)]).fetchall()]
+old=pd.read_csv('prior/manifest.csv',dtype=str)
+assert len(old)==300 and old.code.nunique()==12
+receipt=Path('prior/SHA256SUMS.txt').read_text().splitlines()
+expected=[x.split()[0] for x in receipt if x.split()[-1] in ('./manifest.csv','manifest.csv')]
+assert len(expected)==1
+assert hashlib.sha256(Path('prior/manifest.csv').read_bytes()).hexdigest()==expected[0]
+new=pd.read_csv('prior05/manifest.csv',dtype=str)
+assert len(new)==300 and new.code.nunique()==12
+receipt=Path('prior05/SHA256SUMS.txt').read_text().splitlines()
+expected=[x.split()[0] for x in receipt if x.split()[-1] in ('./manifest.csv','manifest.csv')]
+assert len(expected)==1 and hashlib.sha256(Path('prior05/manifest.csv').read_bytes()).hexdigest()==expected[0]
+planned=[];chosen=set(old.code)|set(new.code)|{'sz.002233','sh.603790','sh.600970','sh.601616','sh.603005','sh.605399','sz.001306','sz.002131','sz.002267','sz.002773','sh.600326','sh.600327','sh.600826','sh.601600','sh.601606','sh.603506','sz.002004','sz.002507'}
+assert len(chosen)==42
+# Alternate predetermined liquidity quartiles; not used to estimate a quartile effect.
+for y in range(2023,2027):
+ for m,tag in [(3,'MAR'),(6,'JUN'),(9,'SEP')]:
+    anchor=f'{y}-{m:02d}-{8:02d}'
+    j=int(np.searchsorted(dates,anchor))
+    assert j>=40 and j+5<=len(dates) and dates[j][:7]==anchor[:7]
+    hist=dates[j-20:j];base=[];target=dates[j:j+5]
+    assert len(hist)==20 and len(base)==0 and len(target)==5 and target[-1]<='2026-09-24'
+    p=con.execute("""select code,avg(amt) adv from read_parquet(?) where d between ? and ?
+    and ts=1 and st=0 and op>0 and cl>0 and pc>0 and hi>=greatest(op,cl) and lo<=least(op,cl) and lo>0 and vol>0 and amt>0 and tr>=0 and tr<=100 and fac>0
+    and regexp_full_match(code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}') group by code having count(*)=20 order by adv,code""",[str(MA),hist[0],hist[-1]]).df()
+    assert len(p)>1000 and p.code.is_unique
+    block=f'{y}-{tag}'
+    quartile=((y-2023)*3+{3:0,6:1,9:2}[m])%4+1
+    g=p.iloc[np.array_split(np.arange(len(p)),4)[quartile-1]]
+    eligible=[c for c in g.code if c not in chosen]
+    code=min(eligible,key=lambda c:hashlib.sha256(('FIR_LIQ_01:'+block+':'+c).encode()).hexdigest())
+    chosen.add(code)
+    for d in base+target:planned.append({'period':block,'quartile':quartile,'code':code,'date':d,'role':'BASELINE' if d in base else 'TARGET'})
+assert len(planned)==60 and len(chosen)==54
+p=Path('plan');p.mkdir(exist_ok=True)
+pd.DataFrame(planned).to_csv(p/'manifest.csv',index=False)
+
+
