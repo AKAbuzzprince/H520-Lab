@@ -1,0 +1,63 @@
+name: FDT-H04-SYNCQA-01 synchronous signed-flow measurement support
+on:
+  push:
+    branches: ['research/fdt-h04-syncqa']
+    paths: ['.github/workflows/fdt-h04-syncqa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-panelqa-01
+          run-id: 50468740575
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Freeze exact qualified manifests and dependencies
+        run: |
+          set -euo pipefail
+          (cd prior && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python research/fir-l2-01/flow_core_matched.py
+          python research/fir-l2-01/boundary.py
+          python research/fir-l2-01/fdt_h04_syncqa_manifest.py
+      - name: Sequential bounded signed-flow qualification
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET"}' > evidence/access_status.json
+            exit 1
+          fi
+          for anchor in 2023-04-03 2024-08-01 2025-05-06 2026-04-01; do
+            for shard in 0 1 2; do
+              if [ -e evidence/ACCESS_STOP.json ]; then exit 0; fi
+              if ! timeout 1400s python -u research/fir-l2-01/fdt_h04_syncqa_runner.py "$anchor" "$shard"; then
+                printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > "evidence/${anchor}_s${shard}_timeout.json"
+              fi
+            done
+          done
+      - name: Evaluate predeclared synchronized support gate
+        if: always()
+        run: python research/fir-l2-01/fdt_h04_syncqa_aggregate.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-syncqa-01
+          path: evidence/
+          retention-days: 30
