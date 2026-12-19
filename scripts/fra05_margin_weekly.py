@@ -59,6 +59,34 @@ def get_weeks(db):
     weeks=list(groups.values())
     assert len(weeks)<=420
     return days,weeks
+def restore_seed(master,probes):
+    root=Path("fra05_seed")
+    # Immutable prior data-only run; original artifact was verified by sha256sum -c.
+    pins=json.loads('{"2019-01-11":["3d85c29fe0223abf6b9ead72aa7a90233bc00b955d7728e978cd739a0704c57b","f0a72855613beb72ac20fd28b9d59eae7cd4d1e06671caef000e1de9c8f084d2",373],"2021-01-08":["b2625bb72b4ac43791aa5f5d668c7c92b80d46f3e66a1b6d0f0f769d0c6d3a0d","4c8767997d36053309f4155f342fecd238df2c5394dc76cd2d85e2b7d62315c6",602],"2021-01-15":["676a0e0979a06a5d881d2da62f5ee4da57023fdcd1bc60af2feee9426517b79c","6f2a0c5a00854c7acff98679e2a3e969c6546f14b9e54c0bc9cedeabd5a166d7",602],"2023-01-06":["f66a5a5e5241b1e0727c1b3860dd65a2cfc51474cd68343139bb6dc68b3951c9","0c7433ce9e484f4dc3c14f1f285c1c9256b74aef89e1c1c999dcfe23e0dbe19d",857],"2023-01-13":["644bc9f6f39c6d298618f549bc18c2d6f424e5bf9c3740936ce628069693637c","76933ee30431d04716c19e3da96f4d1bbd45977fa8930385d01fb989e94e6fb0",857],"2025-01-03":["94f89c5ca4851a2aea9da791b76c50a33e43d62ded7a61632c737caa89a87505","5757c7f2549b66b3d969d537a8a0e690c72dced5f09af9208e9feff94a3c4a6e",857],"2025-01-10":["48950e84273d03af25e1aa7d02bf83990fe0ade02a4d5c55b675869184496ef9","aa14baac9ab2221a7b25fbf39ca0dd8925cc400a8acd495c02dc0b8352ba6633",857],"2026-01-09":["8f103778bba6f5b7ba4e9f24a46e7ae1cf76a71a5b3e050ba6c3805e7e5c539c","6e23f62904d89d3c772658aade5e5a5343058873a538e1dcdb7039c31756bcda",875],"2026-01-16":["114a51170480a4934407dcf344773d21e42254591e121e88b468f1b7c27515c9","a908abdfb43103f27b03326b9f62f7021d33242f560e0c1f1bc4f98f5d1224da",876]}')
+    old=json.loads((root/"source_records.json").read_text(encoding="utf8"))
+    old_report=json.loads((root/"report.json").read_text(encoding="utf8"))
+    assert old_report["gate"]=="BLOCK_DATA_COVERAGE"
+    assert old_report["source"]["expected"]==395 and old_report["source"]["requested"]==10 and old_report["source"]["probe_valid"]==9
+    assert len(old)==10 and set(pins)==set(probes)-{"2019-01-04"}
+    failed=[r for r in old if not r["valid"]]
+    assert len(failed)==1 and failed[0]["day"]=="2019-01-04" and "ConnectionResetError" in failed[0]["error"]
+    assert all(r["day"]<=END for r in old)
+    records={}; snapshots={}; seen={}
+    for r in old:
+        if not r["valid"]:continue
+        day=r["day"]; body=(root/"snapshots"/(day+".xlsx")).read_bytes()
+        x,h,coverage=parse(body,day,master)
+        assert [sha(body),h,len(x)]==pins[day]
+        assert r["xlsx_sha256"]==sha(body) and r["canonical_sha256"]==h and coverage==1.0
+        assert h not in seen
+        records[day]=dict(r,origin="prior_run_50516678540_reverified")
+        snapshots[day]=x;seen[h]=day
+        (RAW/(day+".xlsx")).write_bytes(body)
+    assert set(snapshots)==set(pins)
+    save("prior_source_records.json",old)
+    print("FRA05R_REUSED",json.dumps({"run":50516678540,"artifact":17320978413,"snapshots":len(snapshots),"rows":sum(len(x) for x in snapshots.values()),"retry_date":"2019-01-04"}),flush=True)
+    return records,snapshots,seen
+
 def acquire(db,weeks):
     master=db.execute("""SELECT right(baostock_code,6) code,CAST(list_date AS VARCHAR) listed
     FROM security_master WHERE regexp_full_match(baostock_code,'sz[.](000|001|002|003)[0-9]{3}')
@@ -73,15 +101,17 @@ def acquire(db,weeks):
     session=requests.Session()
     session.headers.update({"Referer":"https://www.szse.cn/disclosure/margin/margin/index.html",
                             "User-Agent":"FRA05 historical academic research/1.0","Accept":"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, */*"})
-    records={}; snapshots={}; seen={}; t0=time.monotonic(); halted=None
+    records,snapshots,seen=restore_seed(master,probes)
+    reused=len(records); requested_now=0; t0=time.monotonic(); halted=None
     for i,day in enumerate(order):
         if day>END:raise AssertionError("sealed_date")
+        if day in snapshots:continue
         if time.monotonic()-t0>18*60:
             halted="wall_budget"; break
         if i==10 and not all(p in snapshots for p in probes):
             halted="pilot_failed"; break
-        rec={"day":day,"valid":False,"probe":day in probes}
-        records[day]=rec
+        rec={"day":day,"valid":False,"probe":day in probes,"origin":"authorized_single_retry" if day=="2019-01-04" else "first_request"}
+        records[day]=rec; requested_now+=1
         try:
             r=session.get(URL,params={"SHOWTYPE":"xlsx","CATALOGID":"1837_xxpl","txtDate":day,
                        "tab2PAGENO":"1","TABKEY":"tab2"},timeout=(8,15),allow_redirects=False)
@@ -105,13 +135,15 @@ def acquire(db,weeks):
         finally:
             if (i<10 or i%20==0):print("FRA05_SOURCE",json.dumps(rec,ensure_ascii=False),flush=True)
             time.sleep(1.25)
+        if day=="2019-01-04" and day not in snapshots:
+            halted=halted or "authorized_retry_failed";break
     session.close()
     counts={}
     for day in days:
         a=counts.setdefault(day[:4],{"expected":0,"valid":0})
         a["expected"]+=1; a["valid"]+=int(day in snapshots)
     for a in counts.values():a["coverage"]=a["valid"]/a["expected"]
-    report={"requested":len(records),"expected":len(days),"valid":len(snapshots),"probes":probes,
+    report={"requested":len(records),"requested_this_run":requested_now,"reused":reused,"expected":len(days),"valid":len(snapshots),"probes":probes,
             "probe_valid":sum(p in snapshots for p in probes),"yearly":counts,"halted":halted,
             "source":"SZSE official requested-date XLSX, historical response dates not independently vintage-certified"}
     save("source_records.json",list(records.values()));save("source_report.json",report)

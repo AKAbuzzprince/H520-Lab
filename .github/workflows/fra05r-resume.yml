@@ -1,0 +1,53 @@
+name: FRA-05R authorized single network recovery
+on:
+  push:
+    branches: ['research/fra-05r-resume']
+    paths:
+      - 'scripts/fra05_margin_weekly.py'
+      - '.github/workflows/fra05r-resume.yml'
+      - 'research/FRA-05R-repair-card.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Restore immutable FRA05 source-only artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: FRA05-weekly-margin-frozen
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: '50516678540'
+          path: fra05_seed
+      - name: Verify source artifact hashes
+        run: |
+          set -euo pipefail
+          cd fra05_seed
+          sha256sum -c SHA256SUMS.txt
+      - name: Install and verify pinned development source
+        run: |
+          set -euo pipefail
+          python -m pip install duckdb==1.4.2 numpy==2.2.6 pandas==2.2.3 openpyxl==3.1.5 requests==2.32.5
+          curl --fail --location --retry 2 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Verify nine old snapshots, retry only failed date, then unchanged frozen test
+        run: python scripts/fra05_margin_weekly.py ashare_pit.duckdb
+      - name: Hash actual artifacts
+        if: always()
+        run: |
+          if [ -d fra05_results ]; then
+            (cd fra05_results && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA05R-authorized-resume
+          path: fra05_results/
