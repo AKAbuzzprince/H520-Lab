@@ -1,0 +1,34 @@
+{
+  "receipt_source": "User-provided console output; underlying market data and failing security/date not obtained or independently reproduced",
+  "date_beijing": "2026-12-20",
+  "script_commit": "34fdf17e9b28673255f9abf9d11aedb7a9816b95",
+  "receipt": {
+    "alpha_tested": false,
+    "calls": 3,
+    "combined_determined": 1,
+    "cutoff": "2026-09-24",
+    "daily_determined": 1,
+    "error_type": "ValueError",
+    "expected_days": 30,
+    "grid": "END_LABEL",
+    "independent_truth_validated": false,
+    "mean_interval_shrink": null,
+    "newly_determined": 0,
+    "probe": "FDT-SM04",
+    "raw_exported": false,
+    "reason": "CONSERVATION",
+    "status": "BLOCK_MEASUREMENT",
+    "unresolved": 24,
+    "valid_days": 25
+  },
+  "interpretation": {
+    "expected_days": 30,
+    "completed_valid_days": 25,
+    "failed_or_unassessed_days": 5,
+    "increment_identified_on_completed_days": 0,
+    "conservation_failure": "At least one minimum active-side subtotal exceeds turnover plus frozen tolerance; receipt does not distinguish daily vs intraday calculation or establish root cause.",
+    "disposition": "CLOSE_AGGREGATION_REPAIR_NO_RETRY",
+    "full_sample_increment_assessed": false
+  },
+  "experiment_budget_used": 5
+}
