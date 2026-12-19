@@ -69,7 +69,7 @@ def evaluate(train,test,names):
 def selftest():
     # Synthetic orthogonal controls, positive peer slope, chronological fixed moments.
     x=np.tile([-1.,-1.,1.,1.],10);p=np.tile([-1.,1.,-1.,1.],10)
-    z=np.column_stack([np.ones(len(x)),x,p,0.2*x+0.3*p])
+    z=np.column_stack([np.ones(len(x)),x,p,0.2*x+0.3*p+0.1*x*p])
     Q=z.T@z/len(z)
     d=evaluate(Q,Q,["intercept","own_flow","peer_residual","next_own_flow"])
     assert d["qualified"] and abs(d["trained_peer_coefficient"]-.3)<1e-9 and abs(d["heldout_partial_coefficient"]-.3)<1e-9

@@ -1,0 +1,2 @@
+# Reporting replay fixture correction
+Run 50479990603 job 155759757366 stopped before real comparison because its exact-fit synthetic sample had tiny negative floating-point MSE on this runner (ValueError DEGENERATE_SUPPORT). Original source moment files unchanged. Add fixed orthogonal residual 0.1*x*p to the synthetic test fixture only: keeps expected peer coefficient 0.3 while true residual MSE is positive. No change to real-data fit, evaluation, gate, source sample or thresholds. Replay original archived statistics again without any L2 requests.

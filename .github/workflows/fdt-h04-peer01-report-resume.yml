@@ -1,4 +1,4 @@
-name: FDT-H04-PEER01 report-only resume
+name: FDT-H04-PEER01 report-only resume (stable synthetic fixture)
 on:
   push:
     branches: ['research/fdt-h04-peer01-report-resume']
