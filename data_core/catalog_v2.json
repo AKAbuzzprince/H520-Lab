@@ -1,0 +1,623 @@
+{
+  "schema_version": "2.0",
+  "project": "H520-Lab",
+  "as_of": "2026-12-20",
+  "development_cutoff": "2026-09-24",
+  "seal": "No read of outcomes or feature observations after cutoff, including warmup. No live orders.",
+  "experiment_budget": "5/50 remains consumed; infrastructure only",
+  "source": {
+    "type": "pinned_release",
+    "repo": "noblechang/a-share-data",
+    "tag": "FREE_DATA_v0",
+    "file": "ashare_pit.duckdb",
+    "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+    "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+    "access": "public learning/research snapshot, no broad redistribution permission asserted"
+  },
+  "assets": [
+    {
+      "id": "daily.raw",
+      "label": "主板原始日线",
+      "status": "VERIFIED_PROXY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "security_id",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "preclose",
+        "volume",
+        "amount",
+        "turn",
+        "tradestatus",
+        "isST",
+        "adjustflag",
+        "pctChg"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "quote_features",
+        "execution_proxy"
+      ],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "job": 151126540024,
+          "result": "2011–2026: 10,285,356 rows; 3,419 stocks; 3,822 trading dates; unique keys"
+        },
+        {
+          "run": 50507248071,
+          "job": 155843439757,
+          "result": "2019–2026: 5,814,814 raw rows; 5,406,878 basic valid mature normal trading rows; 3,351 stocks; zero duplicate/calendar mismatch"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Raw price for execution proxy only; source independence incomplete; ordinary limit assumed, not official order/fill data."
+    },
+    {
+      "id": "daily.clean_v12",
+      "label": "分段清洗分析数据",
+      "status": "VERIFIED_CANDIDATE",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "security_id",
+        "code",
+        "trade_date",
+        "raw_open",
+        "raw_high",
+        "raw_low",
+        "raw_close",
+        "raw_reference_close",
+        "volume",
+        "amount",
+        "turn",
+        "tradestatus",
+        "isST",
+        "strict_ok",
+        "provisional_link",
+        "clean_seg",
+        "seg_start",
+        "seg_age",
+        "research_scale",
+        "research_open",
+        "research_high",
+        "research_low",
+        "research_close",
+        "quote_return",
+        "linked_return",
+        "ready_ma5",
+        "ready_ma20",
+        "ready_return60",
+        "ready_ma200",
+        "warmup_only"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "quote_features"
+      ],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "job": 151126540024,
+          "result": "10,715,663 rows including warmup; 10,366,434 strict; 10,333,823 links; technical checks zero failures"
+        },
+        {
+          "run": 49129613344,
+          "job": 151131162082,
+          "result": "paired historical replay diagnostic; not certified"
+        }
+      ],
+      "storage": {
+        "type": "actions_artifact",
+        "run": 49128732303,
+        "artifact": 16682277244,
+        "name": "data-core-v12-clean-candidate",
+        "bytes": 670560570,
+        "digest": "sha256:e29ef8b7df00839871170d039fa73fcaffe448bf19556f73ca8b277d7cd8e7b7",
+        "expires_utc": "2027-01-12T15:38:21Z",
+        "backup": "renew exact existing artifact (not release); renewal link pending runtime verification",
+        "rebuild_commit": "c927c1ca9d52cf6fe692bd8460a9851460e0bd05",
+        "rebuild_file": "scripts/data_core_v12_rebuild.py"
+      },
+      "limitations": "Not certified economic total-return series. Compare analytical prices only within security/clean_seg; null linked_return at break; warmup rows not eligible for labels; do not use as execution nominal price."
+    },
+    {
+      "id": "calendar",
+      "label": "冻结交易日历",
+      "status": "VERIFIED_PROXY",
+      "scope": {
+        "start": "2010-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "calendar_date",
+        "is_trading_day"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "quote_features",
+        "execution_proxy"
+      ],
+      "evidence": [
+        {
+          "run": 50507248071,
+          "result": "0 calendar mismatch in FRA01; key audit passed V12"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Decision and legal holding clocks use exchange sessions, not civil days."
+    },
+    {
+      "id": "security.universe",
+      "label": "证券主表/历史上市筛选",
+      "status": "VERIFIED_PROXY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "security_id",
+        "baostock_code",
+        "exchange",
+        "symbol",
+        "list_date",
+        "delist_date"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "quote_features",
+        "execution_proxy"
+      ],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "result": "0 duplicate security IDs; historical listed universe joined"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Static current name/status does not identify PIT special regimes. Do not use present-day status as historical filter; no PIT history of terminal restrictions."
+    },
+    {
+      "id": "adjustment.proxy",
+      "label": "历史复权因子",
+      "status": "VERIFIED_PROXY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "security_id",
+        "ex_date",
+        "back_factor"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "quote_features"
+      ],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "result": "0 duplicate factor keys; unresolved bridges quarantined in V12"
+        },
+        {
+          "run": 50507248071,
+          "result": "31,603 effective adjustment records (2019+ scope)"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Adjustment factor is not corporate action cash/rights settlement. V12 segment contract applies."
+    },
+    {
+      "id": "industry.snapshot",
+      "label": "历史行业快照",
+      "status": "PROFILE_ONLY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "security_id",
+        "snap_date",
+        "industry"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 49129613344,
+          "result": "Earlier-than-trade-day ASOF proxy used; historic publication/vintage not certified"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Profile coverage and key only. Specific point-in-time regime must be audited before admission."
+    },
+    {
+      "id": "index.price",
+      "label": "指数历史日线",
+      "status": "PROFILE_ONLY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "baostock_code",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "preclose",
+        "volume",
+        "amount",
+        "pctChg"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "result": "Pinned source includes index daily table; specific target coverage unqualified"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "Profile only; not index membership/weights."
+    },
+    {
+      "id": "etf.price",
+      "label": "ETF历史日线",
+      "status": "PROFILE_ONLY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "symbol",
+        "trade_date",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 49128732303,
+          "result": "Pinned release includes ETF price table"
+        }
+      ],
+      "storage": {
+        "type": "pinned_release",
+        "repo": "noblechang/a-share-data",
+        "tag": "FREE_DATA_v0",
+        "file": "ashare_pit.duckdb",
+        "url": "https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb",
+        "sha256": "95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778",
+        "access": "public learning/research snapshot, no broad redistribution permission asserted"
+      },
+      "limitations": "ETF prices/volume do not give ETF shares or creation and redemption."
+    },
+    {
+      "id": "execution.fra01",
+      "label": "整数手T+1撮合代理",
+      "status": "VERIFIED_PROXY",
+      "scope": {
+        "start": "2019-01-01",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "integer_lot",
+        "T_plus_one",
+        "minimum_commission",
+        "historical_fee_schedule",
+        "limit_queue_proxy",
+        "unresolved_exit"
+      ],
+      "allowed_uses": [
+        "mechanism_proxy",
+        "execution_proxy"
+      ],
+      "evidence": [
+        {
+          "run": 50507248071,
+          "job": 155843439757,
+          "result": "30/30 fixtures; PASS_PROXY_MECHANISM_ONLY; actual limits/auction evidence/corporate action cash missing"
+        }
+      ],
+      "storage": {
+        "type": "repository_code",
+        "commit": "93c47848c87d7ce5babd25376d517436d28d23ea",
+        "file": "scripts/fra01_engine_audit.py"
+      },
+      "limitations": "Not actual execution; no account certification; fees/slippage assumptions; no real trade."
+    },
+    {
+      "id": "minute.history",
+      "label": "分钟级历史行情",
+      "status": "TOOLING_ONLY",
+      "scope": {
+        "start": "2025-01-01",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "5m_OHLCVA"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 48359300570,
+          "job": 148501100899,
+          "result": "300 events, 299 grids, 14,352 rows, 286 strict, 295 admitted; daily_gate HOLD; intraday REVIEW_REQUIRED; raw_persisted=false"
+        },
+        {
+          "run": 48353523590,
+          "result": "48 stock-days, 2,304 rows; raw_persisted=false"
+        },
+        {
+          "run": 48357769680,
+          "result": "cross-provider bar discrepancies"
+        }
+      ],
+      "storage": {
+        "type": "evidence_only",
+        "run": 48359300570,
+        "artifact": 16314450293,
+        "expires_utc": "2027-03-09T17:15:08Z"
+      },
+      "limitations": "No retained raw full-universe warehouse. No new minute extraction under this task; source-specific QA required."
+    },
+    {
+      "id": "l2.history",
+      "label": "逐笔/订单簿授权取样",
+      "status": "TOOLING_ONLY",
+      "scope": {
+        "start": "2026-08-28",
+        "end": "2026-08-28"
+      },
+      "fields": [
+        "vendor_order_execution_quote"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 48909323958,
+          "result": "3 sample streams; 53,994 matched rows"
+        },
+        {
+          "run": 48910074872,
+          "result": "two stocks one date; 287,264 rows; not independent completeness"
+        }
+      ],
+      "storage": {
+        "type": "restricted_tooling_only",
+        "revision": "b7038bf903882e086f214ee3210af9a685d16e77",
+        "access": "research authorization required; no raw redistribution",
+        "file": "research/H520-L2-PROBE-QA-M-BRIDGE-closure-2026-12-12.md"
+      },
+      "limitations": "Prior strategy direction terminated; execution-filter research only under fresh approval. No downloads, copies or promotion."
+    },
+    {
+      "id": "index.csi500_members",
+      "label": "中证500历史成分代理",
+      "status": "PARTIAL_PROXY",
+      "scope": {
+        "start": "2022-01-01",
+        "end": "2026-08-07"
+      },
+      "fields": [
+        "member_code",
+        "archive_effective_interval"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50510767006,
+          "result": "1,113/1,113 dates membership; 11 distinct sets; four official transitions 400/400; PCF/vintage unverified"
+        }
+      ],
+      "storage": {
+        "type": "actions_artifact",
+        "run": 50510767006,
+        "artifact": 17320247198,
+        "name": "FRA04R2-merged",
+        "expires_utc": "2027-03-19T16:24:34Z",
+        "archive_commit": "dd1604c5176176f6cf6418c2a4bab0277b51d4ff",
+        "archive_csv_sha256": "05461ebd14508eac6bb84ab30bd9f49b1f4fa26698eee2dc49b630309c72366b"
+      },
+      "limitations": "No exact historic PCF or weights; incomplete independent PIT vintage. Not a new trade signal or permitted workaround."
+    },
+    {
+      "id": "etf.shares",
+      "label": "ETF份额时间序列",
+      "status": "BLOCKED_SOURCE",
+      "scope": {
+        "start": "2022-01-01",
+        "end": "2026-08-07"
+      },
+      "fields": [
+        "shares"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50510767006,
+          "result": "626/1,113 valid dates, 1,878 fund rows; 2022/23 blocked; BLOCK_DATA_COVERAGE"
+        }
+      ],
+      "storage": {
+        "type": "actions_artifact",
+        "run": 50510767006,
+        "artifact": 17319877588,
+        "name": "FRA04R2-shares-late",
+        "expires_utc": "2027-03-19T16:24:34Z"
+      },
+      "limitations": "Previously frozen repair exhausted; do not retry or lower data gate. ETF hypothesis not empirically falsified."
+    },
+    {
+      "id": "margin.weekly",
+      "label": "深圳主板融资余额",
+      "status": "BLOCKED_SOURCE",
+      "scope": {
+        "start": "2019-01-01",
+        "end": "2026-09-24"
+      },
+      "fields": [
+        "financing_balance",
+        "financing_buy"
+      ],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50516678540,
+          "result": "9/10 source probes"
+        },
+        {
+          "run": 50517688690,
+          "result": "same failed date connection reset; 9/395 snapshots, 6,756 stock rows; no alpha test"
+        }
+      ],
+      "storage": {
+        "type": "actions_artifact",
+        "run": 50517688690,
+        "artifact": 17321776544,
+        "name": "FRA05R-authorized-resume",
+        "expires_utc": "2027-03-19T17:31:11Z"
+      },
+      "limitations": "No additional request or relaxed gate; finance hypothesis remains untested; financing balance change not forced selling."
+    },
+    {
+      "id": "official.limit",
+      "label": "历史逐日官方涨跌停价与例外制度",
+      "status": "MISSING",
+      "scope": null,
+      "fields": [],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50507248071,
+          "result": "actual_daily_limit_fields=false"
+        }
+      ],
+      "storage": {
+        "type": "not_available"
+      },
+      "limitations": "Computed normal 10% proxy not official. No account-grade certification."
+    },
+    {
+      "id": "auction.fill",
+      "label": "集合竞价队列及实际成交证明",
+      "status": "MISSING",
+      "scope": null,
+      "fields": [],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50507248071,
+          "result": "auction_fill_evidence=false"
+        }
+      ],
+      "storage": {
+        "type": "not_available"
+      },
+      "limitations": "Daily open proxy cannot establish real fills."
+    },
+    {
+      "id": "corporate.cash",
+      "label": "公司行为现金与权利结算",
+      "status": "MISSING",
+      "scope": null,
+      "fields": [],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 50507248071,
+          "result": "corporate_action_cash_ledger=false"
+        }
+      ],
+      "storage": {
+        "type": "not_available"
+      },
+      "limitations": "Do not substitute adjusted-price return as actual cash holding-period return."
+    },
+    {
+      "id": "replay.v13",
+      "label": "V1.3配对回放证据",
+      "status": "EVIDENCE_ONLY",
+      "scope": {
+        "start": "2011-01-04",
+        "end": "2026-09-24"
+      },
+      "fields": [],
+      "allowed_uses": [],
+      "evidence": [
+        {
+          "run": 49129613344,
+          "job": 151131162082,
+          "result": "3,541,095 common rows; new 3,558,700; old 3,545,417; not certified"
+        }
+      ],
+      "storage": {
+        "type": "actions_artifact",
+        "run": 49129613344,
+        "artifact": 16683420175,
+        "name": "data-core-v13-summary",
+        "expires_utc": "2027-03-13T15:44:52Z"
+      },
+      "limitations": "Past outcomes are reused development data; not independent holdout or generic data source."
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "purpose": "mechanism_proxy",
+  "start": "2019-01-01",
+  "end": "2026-09-24",
+  "requires": [
+    {
+      "asset": "daily.raw",
+      "fields": [
+        "open",
+        "close",
+        "preclose",
+        "volume",
+        "amount",
+        "isST",
+        "tradestatus"
+      ]
+    },
+    {
+      "asset": "daily.clean_v12",
+      "fields": [
+        "clean_seg",
+        "research_close",
+        "linked_return",
+        "strict_ok"
+      ]
+    },
+    {
+      "asset": "calendar",
+      "fields": [
+        "calendar_date",
+        "is_trading_day"
+      ]
+    },
+    {
+      "asset": "security.universe",
+      "fields": [
+        "security_id",
+        "list_date",
+        "baostock_code"
+      ]
+    },
+    {
+      "asset": "execution.fra01",
+      "fields": [
+        "integer_lot",
+        "T_plus_one",
+        "minimum_commission",
+        "limit_queue_proxy",
+        "unresolved_exit"
+      ]
+    }
+  ]
+}

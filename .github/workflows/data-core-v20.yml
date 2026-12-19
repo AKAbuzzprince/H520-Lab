@@ -1,0 +1,60 @@
+name: DATA-CORE V2.0 restore, catalog and preflight
+on:
+  push:
+    branches: ['infra/data-core-v2']
+    paths:
+      - 'data_core/**'
+      - 'scripts/data_core_v2.py'
+      - 'scripts/data_core_v12_rebuild.py'
+      - '.github/workflows/data-core-v20.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  restore_and_verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate registry and closed-gate fixtures
+        run: python scripts/data_core_v2.py selftest
+      - name: Restore existing V12 verified candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: data-core-v12-clean-candidate
+          run-id: '49128732303'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          path: data-core-v12
+      - name: Install query engine and restore frozen upstream source
+        run: |
+          set -euo pipefail
+          python -m pip install duckdb==1.4.2
+          curl -fL --retry 2 --max-time 600 -o ashare_pit.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Independently reverify original bytes and analytical coverage
+        run: python scripts/data_core_v2.py verify --raw ashare_pit.duckdb --clean data-core-v12 --out data-core-v2-reports
+      - name: Verify declared proxy requirement against actual restored files
+        run: python scripts/data_core_v2.py preflight --plan data_core/example_proxy_requirement.json --report data-core-v2-reports/DATA_ASSET_REPORT.json --raw ashare_pit.duckdb --clean data-core-v12
+      - name: Preserve exact previous V12 files in same existing repo artifact scope
+        uses: actions/upload-artifact@v4
+        with:
+          name: DATA-CORE-V2-recovered-V12
+          path: data-core-v12/
+          retention-days: 90
+          compression-level: 0
+          if-no-files-found: error
+      - name: Save non-sensitive inventory and verification evidence
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: DATA-CORE-V2-inventory
+          path: |
+            data_core/catalog_v2.json
+            data_core/POLICY.md
+            data-core-v2-reports/
+          retention-days: 90
