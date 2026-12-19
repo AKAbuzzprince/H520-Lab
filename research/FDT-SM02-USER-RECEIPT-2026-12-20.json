@@ -1,0 +1,71 @@
+{
+  "receipt_source": "User-provided SM02 console log; no underlying data or independent reproduction",
+  "date_beijing": "2026-12-20",
+  "script_commit": "f16e11064ac73d5afea3bcad338de9f41c9bb1cb",
+  "receipt": {
+    "alpha_tested": false,
+    "blocks": [
+      {
+        "ambiguous_bound": 23,
+        "end": "20190621",
+        "expected": 30,
+        "negative_bound": 0,
+        "positive_bound": 7,
+        "start": "20190617",
+        "status": "PASS_CONDITIONAL_BOUNDS_ONLY",
+        "zero_turnover": 0
+      },
+      {
+        "ambiguous_bound": 23,
+        "end": "20220624",
+        "expected": 30,
+        "negative_bound": 5,
+        "positive_bound": 2,
+        "start": "20220620",
+        "status": "PASS_CONDITIONAL_BOUNDS_ONLY",
+        "zero_turnover": 0
+      },
+      {
+        "ambiguous_bound": 24,
+        "end": "20240621",
+        "expected": 30,
+        "negative_bound": 6,
+        "positive_bound": 0,
+        "start": "20240617",
+        "status": "PASS_CONDITIONAL_BOUNDS_ONLY",
+        "zero_turnover": 0
+      },
+      {
+        "ambiguous_bound": 24,
+        "end": "20260918",
+        "expected": 30,
+        "negative_bound": 5,
+        "positive_bound": 1,
+        "start": "20260914",
+        "status": "PASS_CONDITIONAL_BOUNDS_ONLY",
+        "zero_turnover": 0
+      }
+    ],
+    "calls": 12,
+    "cutoff": "2026-09-24",
+    "full_active_flow_measured": false,
+    "identity_validated": false,
+    "independent_truth_validated": false,
+    "probe": "FDT-SM02",
+    "raw_exported": false,
+    "status": "PASS_CONDITIONAL_BOUNDS_ONLY"
+  },
+  "summary": {
+    "expected": 120,
+    "positive_bound": 10,
+    "negative_bound": 16,
+    "identified": 26,
+    "ambiguous": 94,
+    "conditional_identification_rate": 0.21666666666666667,
+    "ambiguous_rate": 0.7833333333333333,
+    "blocks_passed": 4,
+    "experiment_budget_used": 5,
+    "measurement_status": "PARTIAL_CONDITIONAL_OBSERVABILITY_ONLY",
+    "cohort_flow_status": "BLOCK_DATA_OBSERVABILITY"
+  }
+}
