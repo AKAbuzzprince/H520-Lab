@@ -1,0 +1,70 @@
+{
+  "version": "DATA_CORE_V2_RESTORE_RECEIPT_1",
+  "verified_on": "2026-12-20",
+  "commit": "d994fd9639055a34602cdccc4cdf1c06b0d7c00f",
+  "run_id": 50520476798,
+  "job_id": 155884508651,
+  "gate": "PASS_RESEARCH_PROXY_ONLY",
+  "account_certified": false,
+  "alpha_tested": false,
+  "cutoff": "2026-09-24",
+  "catalog": "data_core/catalog_v2.json",
+  "clean_artifact": {
+    "run": 50520476798,
+    "artifact": 17323240167,
+    "name": "DATA-CORE-V2-recovered-V12",
+    "bytes": 674684623,
+    "digest": "sha256:73839cca1f5b9e2e8de0816bde05423ba1dffd07ec4ee7515f7df18fe1cafaee",
+    "expires_at": "2027-03-19T17:58:22Z",
+    "original_run": 49128732303,
+    "original_artifact": 16682277244,
+    "integrity": "Original internal file manifest all verified; new transport ZIP differs because packaging/compression differs. No claim of identical outer ZIP."
+  },
+  "report_artifact": {
+    "run": 50520476798,
+    "artifact": 17323330042,
+    "name": "DATA-CORE-V2-inventory",
+    "expires_at": "2027-03-19T17:58:22Z",
+    "digest": "sha256:876275da1175b917e0f6c89dd0e7ce083b9c4600c4ec707f086a29a2a4719cc2"
+  },
+  "verified_assets": [
+    "daily.raw",
+    "daily.clean_v12",
+    "calendar",
+    "security.universe",
+    "adjustment.proxy",
+    "execution.fra01"
+  ],
+  "counts": {
+    "clean_development_rows": 10285356,
+    "clean_strict_including_warmup": 10366434,
+    "basic_valid_raw_2019_plus": 5406878,
+    "preflight_tests_passed": 10,
+    "preflight_tests_total": 10
+  },
+  "profiles": {
+    "industry": {
+      "rows": 744113,
+      "distinct_ids": 5558,
+      "dates": 201,
+      "duplicate_keys": 0,
+      "status": "PROFILE_ONLY"
+    },
+    "index_daily": {
+      "rows": 28106,
+      "distinct_ids": 7,
+      "dates": 4064,
+      "duplicate_keys": 0,
+      "status": "PROFILE_ONLY"
+    },
+    "etf_daily": {
+      "rows": 41342,
+      "distinct_ids": 14,
+      "dates": 4064,
+      "duplicate_keys": 0,
+      "status": "PROFILE_ONLY"
+    }
+  },
+  "permanent_private_backup": "NOT_COMPLETED",
+  "experiment_budget_used": 5
+}
