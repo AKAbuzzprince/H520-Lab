@@ -1,0 +1,67 @@
+name: FDT-H04-PEER01 chronological exploratory mechanism test
+on:
+  push:
+    branches: ['research/fdt-h04-peer01']
+    paths: ['.github/workflows/fdt-h04-peer01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-panelqa-01
+          run-id: 50468740575
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-syncqa-01
+          run-id: 50469647820
+          github-token: ${{ github.token }}
+          path: prior_sync
+      - name: Verify source receipts and frozen protocol
+        run: |
+          set -euo pipefail
+          (cd prior && sha256sum -c SHA256SUMS.txt)
+          (cd prior_sync && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python research/fir-l2-01/fdt_h04_syncqa_manifest.py
+          python research/fir-l2-01/fdt_h04_peer_core.py
+      - name: Bounded sequential per-date sufficient statistics
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET"}' > evidence/access_status.json
+            exit 1
+          fi
+          for anchor in 2023-04-03 2024-08-01 2025-05-06 2026-04-01; do
+            if ! timeout 4200s python -u research/fir-l2-01/fdt_h04_peer_runner.py "$anchor"; then
+              printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > "evidence/${anchor}_failure.json"
+              break
+            fi
+          done
+      - name: Chronological model comparison (fixed gate)
+        if: always()
+        run: python research/fir-l2-01/fdt_h04_peer_aggregate.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-peer01
+          path: evidence/
+          retention-days: 30
