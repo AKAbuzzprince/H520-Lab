@@ -43,7 +43,7 @@ def audit(ts,notional,flag,bid,ask,trade,orders):
     for s,refs in (('B',bid),('S',ask)):
         keys=[k for k in cnt if k[0]==s]
         res[s]={'unique_references':len(keys),'repeated_references':sum(cnt[k]>1 for k in keys),
-           'multi_minute_references':sum(first[k]<last[k] for k in keys),
+           'multi_minute_references':sum(int(first[k]<last[k]) for k in keys),
            'all':one(s,refs,np.ones(n,dtype=bool)),
            'active':one(s,refs,flag==s),
            'passive':one(s,refs,np.isin(flag,['B','S'])&(flag!=s))}
@@ -57,6 +57,8 @@ def selftest():
     idx,dups=order_index(np.array(['B','S','B','S','S']),[1,3,2,4,5],np.array([1,1,34260001,34260003,34320001]),np.ones(5,dtype=bool))
     assert dups==0
     g=audit(times,n,flag,bid,ask,trade,{'order_id':idx})
+    import json
+    assert json.loads(json.dumps(g,allow_nan=False))==g
     assert g['B']['multi_minute_references']==1 and g['S']['multi_minute_references']==1
     assert g['B']['active']['prior_minute_reference_notional_share']==0
     assert g['B']['passive']['prior_minute_reference_notional_share']==.5
