@@ -1,0 +1,46 @@
+name: FDT-H04-BAOSTOCK-SOURCEQA-01 resume remaining two dates
+on:
+  push:
+    branches: ['research/fdt-h04-baostock-resume']
+    paths: ['.github/workflows/fdt-h04-baostock-resume.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sourceqa:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-baostock-sourceqa-01
+          run-id: 50463815074
+          github-token: ${{ github.token }}
+          path: prior
+      - name: Verify partial evidence and complete two frozen dates
+        run: |
+          set -euo pipefail
+          (cd prior && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check baostock==0.9.1
+          mkdir -p evidence
+          timeout 600s python -u research/fir-l2-01/fdt_h04_baostock_resume.py run
+      - name: Aggregate unchanged gate even if timeout
+        if: always()
+        run: |
+          python research/fir-l2-01/fdt_h04_baostock_resume.py aggregate
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-baostock-sourceqa-01-resume
+          path: evidence/
+          retention-days: 30
