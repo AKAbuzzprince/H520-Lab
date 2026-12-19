@@ -1,10 +1,10 @@
-name: FRA-04R pinned archive and ETF history
+name: FRA-04R2 recent validated ETF history
 on:
   push:
-    branches: ['research/fra-04r-archive-history']
+    branches: ['research/fra-04r2-recent-history']
     paths:
       - 'scripts/fra04r_archive_history.py'
-      - 'research/FRA-04R-repair-card.md'
+      - 'research/FRA-04R2-recent-card.md'
       - 'research/official_csi500_checks.json'
       - '.github/workflows/fra04r-archive-history.yml'
   workflow_dispatch:
@@ -32,8 +32,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: FRA04R-archive
-          path: fra04r_results/
+          name: FRA04R2-archive
+          path: fra04r2_results/
           retention-days: 90
   shares:
     needs: archive
@@ -60,8 +60,8 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: FRA04R-shares-${{ matrix.part }}
-          path: fra04r_results/
+          name: FRA04R2-shares-${{ matrix.part }}
+          path: fra04r2_results/
           retention-days: 90
   merge:
     needs: [archive, shares]
@@ -80,13 +80,13 @@ jobs:
           echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
       - uses: actions/download-artifact@v4
         with:
-          pattern: FRA04R-*
+          pattern: FRA04R2-*
           path: collected
       - name: Merge QA and manifest
         run: python scripts/fra04r_archive_history.py merge ashare_pit.duckdb collected
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: FRA04R-merged
-          path: fra04r_results/
+          name: FRA04R2-merged
+          path: fra04r2_results/
           retention-days: 90
