@@ -1,0 +1,62 @@
+name: FDT-H04-PEER02 independent measured peer-flow replication
+on:
+  push:
+    branches: ['research/fdt-h04-peer02-test']
+    paths: ['.github/workflows/fdt-h04-peer02-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-peer02-panel
+          run-id: 50480383659
+          github-token: ${{ github.token }}
+          path: fresh
+      - name: Verify fixed independent sample and unchanged core
+        run: |
+          set -euo pipefail
+          (cd fresh && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6
+          python research/fir-l2-01/flow_core_matched.py
+          python research/fir-l2-01/boundary.py
+          python research/fir-l2-01/fdt_h04_peer_core.py
+          python research/fir-l2-01/fdt_h04_peer02_manifest.py
+      - name: Sequential bounded actual measurement with fresh support gate
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET"}' > evidence/access_status.json
+            exit 1
+          fi
+          for anchor in 2023-08-15 2024-08-15 2025-08-15 2026-08-17; do
+            if [ -e evidence/ACCESS_STOP.json ]; then break; fi
+            if ! timeout 4200s python -u research/fir-l2-01/fdt_h04_peer02_runner.py "$anchor"; then
+              printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > "evidence/${anchor}_failure.json"
+            fi
+          done
+      - name: Frozen chronological independent replication gate
+        if: always()
+        run: python research/fir-l2-01/fdt_h04_peer02_test_aggregate.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-peer02-test
+          path: evidence/
+          retention-days: 30
