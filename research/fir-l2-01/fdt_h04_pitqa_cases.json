@@ -1,0 +1,59 @@
+[
+  {
+    "code": "sz.002741",
+    "name": "光华科技",
+    "notice": "2024-07-25",
+    "source": "https://static.cninfo.com.cn/finalpage/2024-07-25/1220719609.PDF",
+    "before": "2023-04-03",
+    "after": "2024-08-01",
+    "old": "C26",
+    "new": "C39",
+    "basis": "2023H2 results published by issuer notice date; exact publication not claimed"
+  },
+  {
+    "code": "sh.601028",
+    "name": "玉龙股份",
+    "notice": "2024-10-16",
+    "source": "https://static.cninfo.com.cn/finalpage/2024-10-16/1221395732.PDF",
+    "before": "2024-08-01",
+    "after": "2024-11-04",
+    "old": "F51",
+    "new": "B09",
+    "basis": "2024H1 results published 2024-09-30; prior before period release; post after notice"
+  },
+  {
+    "code": "sz.002299",
+    "name": "圣农发展",
+    "notice": "2025-04-29",
+    "source": "https://static.cninfo.com.cn/finalpage/2025-04-29/1223360681.PDF",
+    "before": "2024-08-01",
+    "after": "2025-05-06",
+    "old": "A03",
+    "new": "C13",
+    "basis": "2024H2 results published by issuer notice date; CA13 normalized to C13"
+  },
+  {
+    "code": "sz.000720",
+    "name": "新能泰山",
+    "notice": "2026-04-29",
+    "source": "https://static.cninfo.com.cn/finalpage/2026-04-29/1225242358.PDF",
+    "before": "2025-05-06",
+    "after": "2026-04-01",
+    "old": "K70",
+    "new": "C38",
+    "published": "2025-09-30",
+    "basis": "annual report explicitly confirms 2025-09-30 CAPCO release, CH38 normalized to C38; retrospective auditor evidence only"
+  },
+  {
+    "code": "sz.002919",
+    "name": "名臣健康",
+    "notice": "2026-04-28",
+    "source": "https://static.cninfo.com.cn/finalpage/2026-04-28/1225203632.PDF",
+    "before": "2025-05-06",
+    "after": "2026-04-01",
+    "old": "C26",
+    "new": "I64",
+    "published": "2025-09-30",
+    "basis": "notice identifies 2025H1 CAPCO results; association announcement 2025-09-30; retrospective auditor evidence only"
+  }
+]

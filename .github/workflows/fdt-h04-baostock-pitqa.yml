@@ -1,0 +1,38 @@
+name: FDT-H04-BAOSTOCK-PITQA-01 independent classification change audit
+on:
+  push:
+    branches: ['research/fdt-h04-baostock-pitqa']
+    paths: ['.github/workflows/fdt-h04-baostock-pitqa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sourceqa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Independent classification change sentinels
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check baostock==0.9.1
+          mkdir -p evidence
+          cp research/fir-l2-01/fdt_h04_pitqa_cases.json evidence/cases.json
+          timeout 900s python -u research/fir-l2-01/fdt_h04_pitqa.py run
+      - name: Evaluate fixed gate
+        if: always()
+        run: python research/fir-l2-01/fdt_h04_pitqa.py aggregate
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-baostock-pitqa-01
+          path: evidence/
+          retention-days: 30
