@@ -1,0 +1,34 @@
+name: FDT-H04-BAOSTOCK-SOURCEQA-01 historical source pilot
+on:
+  push:
+    branches: ['research/fdt-h04-baostock-sourceqa']
+    paths: ['.github/workflows/fdt-h04-baostock-sourceqa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sourceqa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Public data API source pilot
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check baostock==0.9.1
+          mkdir -p evidence
+          timeout 180s python -u research/fir-l2-01/fdt_h04_baostock_sourceqa.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-baostock-sourceqa-01
+          path: evidence/
+          retention-days: 30
