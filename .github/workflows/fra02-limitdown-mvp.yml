@@ -1,0 +1,32 @@
+name: FRA-02 frozen limit-down cross-day MVP
+on:
+  push:
+    branches: ['research/fra-02-limitdown-mvp']
+    paths:
+      - 'scripts/fra02_limitdown_mvp.py'
+      - '.github/workflows/fra02-limitdown-mvp.yml'
+      - 'research/FRA-02-frozen-card.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mvp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install and verify pinned source
+        run: |
+          python -m pip install duckdb==1.4.2 numpy==2.2.6
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Frozen event test
+        run: python scripts/fra02_limitdown_mvp.py ashare_pit.duckdb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA02-frozen-event-test
+          path: fra02_results/
