@@ -1,0 +1,49 @@
+name: FDT-H04-PANELQA-01 historical peer panel metadata audit
+on:
+  push:
+    branches: ['research/fdt-h04-panelqa']
+    paths: ['.github/workflows/fdt-h04-panelqa.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  sourceqa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - name: Historical source qualification and frozen panel
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check baostock==0.9.1 duckdb pyarrow==20.0.0 requests==2.32.5
+          mkdir -p evidence
+          timeout 1200s python -u research/fir-l2-01/fdt_h04_panelqa_select.py
+      - name: Authorized L2 metadata only
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          timeout 600s python -u research/fir-l2-01/fdt_h04_panelqa_meta.py
+      - name: Evaluate fixed data gate
+        if: always()
+        run: python research/fir-l2-01/fdt_h04_panelqa_aggregate.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-panelqa-01
+          path: evidence/
+          retention-days: 30
