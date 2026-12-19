@@ -64,7 +64,7 @@ def evaluate(train,test,names):
     d={"baseline_mse":loss0,"extended_mse":loss1,"mse_gain":loss0-loss1,"relative_mse_gain":(loss0-loss1)/loss0,
        "heldout_partial_coefficient":partial,"trained_peer_coefficient":float(full[p]),"heldout_residual_peer_second_moment":variance}
     if not all(np.isfinite(list(d.values()))):raise ValueError("NONFINITE_RESULT")
-    d["qualified"]=partial>0 and d["mse_gain"]>0 and full[p]>0
+    d["qualified"]=bool(partial>0 and d["mse_gain"]>0 and full[p]>0)
     return d
 def selftest():
     # Synthetic orthogonal controls, positive peer slope, chronological fixed moments.

@@ -1,0 +1,45 @@
+name: FDT-H04-PEER01 report-only resume
+on:
+  push:
+    branches: ['research/fdt-h04-peer01-report-resume']
+    paths: ['.github/workflows/fdt-h04-peer01-report-resume.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-h04-peer01
+          run-id: 50472656149
+          github-token: ${{ github.token }}
+          path: original
+      - name: Verify all original moments and resume fixed gate
+        run: |
+          set -euo pipefail
+          (cd original && sha256sum -c SHA256SUMS.txt)
+          python -m pip install --disable-pip-version-check --only-binary=:all: numpy==2.2.6
+          mkdir -p evidence
+          for anchor in 2023-04-03 2024-08-01 2025-05-06 2026-04-01; do
+            cp "original/moments_${anchor}.json" evidence/
+          done
+          python research/fir-l2-01/fdt_h04_peer_aggregate.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-peer01-report-resume
+          path: evidence/
+          retention-days: 30

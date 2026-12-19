@@ -21,7 +21,7 @@ def main():
                 d.update(train_dates=[r["date"] for r in data[:i]],test_date=data[i]["date"],test_rows=data[i]["rows"])
                 results.append(d);print("PEER_HELDOUT",json.dumps(d),flush=True)
         except Exception as e:reason=type(e).__name__
-    n=sum(d["qualified"] for d in results)
+    n=int(sum(d["qualified"] for d in results))
     status="SUPPORT_INSUFFICIENT" if len(results)!=3 else "PASS_EXPLORATORY_PEER_MECHANISM_ONLY" if n==3 else "NOT_QUALIFIED_INCREMENTAL_ASSOCIATION"
     g={"status":status,"completed_date_blocks":len(data),"target_minute_rows":sum(r["rows"] for r in data),"heldout_tests":len(results),
        "heldout_tests_qualified":n,"equal_date_mean_relative_mse_gain":float(np.mean([r["relative_mse_gain"] for r in results])) if results else None,
