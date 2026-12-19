@@ -1,0 +1,77 @@
+name: FDT-BOOKQA-01 Shenzhen order lifecycle feasibility
+on:
+  push:
+    branches: ['research/fdt-bookqa-01']
+    paths: ['.github/workflows/fdt-bookqa-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    timeout-minutes: 75
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-idqa-01-order-semantics
+          run-id: 50453078440
+          github-token: ${{ github.token }}
+          path: prioridqa
+      - name: Dependencies and frozen manifest
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6 duckdb pandas
+          python research/fir-l2-01/flow_core_matched.py
+          python research/fir-l2-01/boundary.py
+          python research/fir-l2-01/liquidity_core.py
+          python research/fir-l2-01/resilience_core.py
+          python research/fir-l2-01/persistence_core.py
+          python research/fir-l2-01/tick_core.py
+          python research/fir-l2-01/fdt_bookqa_core.py
+          python research/fir-l2-01/select_bookqa.py
+          mkdir -p evidence
+          cp plan/manifest.csv evidence/
+      - name: Sequential authorized bounded reads
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET","market_rows_read":0}' > evidence/status.json
+            exit 1
+          fi
+          for block in 2023-APR 2024-JAN 2025-JAN 2026-APR; do
+            mkdir -p out
+            if timeout 850s python -u research/fir-l2-01/runner_bookqa.py "$block"; then
+              mv out "evidence/$block"
+            else
+              printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > out/status.json
+              mv out "evidence/$block"
+              exit 1
+            fi
+            if grep -Eq '"reason": "(HTTP_|TREE_HTTP_)(401|403|429)"' "evidence/$block/qa.json"; then
+              printf '%s\n' '{"status":"STOPPED_ACCESS_OR_RATE_LIMIT","remaining_blocks_not_attempted":true}' > evidence/status.json
+              exit 1
+            fi
+          done
+      - name: Evaluate frozen mechanism gate
+        if: always()
+        run: |
+          mkdir -p evidence
+          python research/fir-l2-01/aggregate_bookqa.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-bookqa-01-lifecycle-feasibility
+          path: evidence/
+          retention-days: 30
