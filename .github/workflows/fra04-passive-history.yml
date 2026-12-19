@@ -1,0 +1,113 @@
+name: FRA-04 passive historical dataset
+on:
+  push:
+    branches: ['research/fra-04-passive-history']
+    paths:
+      - 'scripts/fra04_passive_history.py'
+      - 'research/FRA-04-frozen-card.md'
+      - '.github/workflows/fra04-passive-history.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      pass: ${{ steps.check.outputs.pass }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify cutoff calendar
+        run: |
+          python -m pip install duckdb==1.4.2 requests==2.32.5 baostock==0.8.9
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Historical membership gate
+        id: check
+        run: timeout 210s python scripts/fra04_passive_history.py probe ashare_pit.duckdb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA04-membership-probe
+          path: fra04_results/
+  shares:
+    needs: probe
+    if: needs.probe.outputs.pass == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        part: [early, late]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify cutoff calendar
+        run: |
+          python -m pip install duckdb==1.4.2 requests==2.32.5 baostock==0.8.9
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Rate-limited date-locked collection
+        run: python scripts/fra04_passive_history.py shares ashare_pit.duckdb ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA04-shares-${{ matrix.part }}
+          path: fra04_results/
+          retention-days: 90
+  membership:
+    needs: probe
+    if: needs.probe.outputs.pass == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify cutoff calendar
+        run: |
+          python -m pip install duckdb==1.4.2 requests==2.32.5 baostock==0.8.9
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Historical weekly membership
+        run: python scripts/fra04_passive_history.py membership ashare_pit.duckdb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA04-membership
+          path: fra04_results/
+          retention-days: 90
+  combine:
+    needs: [probe, shares, membership]
+    if: needs.probe.outputs.pass == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Verify cutoff calendar
+        run: |
+          python -m pip install duckdb==1.4.2 requests==2.32.5 baostock==0.8.9
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: FRA04-*
+          path: collected
+      - name: Verify coverage and archive hashes
+        run: python scripts/fra04_passive_history.py combine ashare_pit.duckdb collected
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA04-merged-frozen-data
+          path: fra04_results/
+          retention-days: 90
