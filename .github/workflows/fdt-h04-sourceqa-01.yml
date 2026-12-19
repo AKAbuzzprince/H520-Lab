@@ -1,0 +1,33 @@
+name: FDT-H04-SOURCEQA-01 public historical classification audit
+on:
+  push:
+    branches: ['research/fdt-h04-data-gate']
+    paths: ['.github/workflows/fdt-h04-sourceqa-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sourceqa:
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Public PDF source QA
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check pdfplumber==0.11.7 requests==2.32.5
+          python research/fir-l2-01/fdt_h04_sourceqa.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-h04-sourceqa-01-public-snapshots
+          path: evidence/
+          retention-days: 30
