@@ -1,0 +1,2402 @@
+{
+  "schema": "FLOW_MECHANISM_EVIDENCE_INDEX_V1",
+  "as_of_beijing": "2026-12-20",
+  "research_only": true,
+  "cutoff_inclusive": "2026-09-24",
+  "experiment_budget_used": 5,
+  "experiment_budget_total": 50,
+  "new_experiments": 0,
+  "scope": "Extracted aggregate structured reports from selected historical FIR / FDT / CXQ workflow job logs; not independent statistical reproduction, no raw payloads or per-security samples. Some QA/failed jobs lack parsed final gate; not proof of hypothesis failure.",
+  "counts": {
+    "jobs": 55,
+    "runs": 52,
+    "branches": 52,
+    "workflow_jobs_success": 53,
+    "workflow_jobs_failure": 2
+  },
+  "source_observability": {
+    "status": "BLOCK_DATA_OBSERVABILITY",
+    "candidate_public_seat": {
+      "source_run": 50044102288,
+      "artifact_id": 17111430751,
+      "metadata_verified_not_redownloaded": true,
+      "expires_utc": "2027-03-17T11:38:50Z",
+      "raw_disclosure_rows": 758,
+      "observed_stock_date_keys": 488,
+      "single_day_keys": 202,
+      "ambiguous_keys": 286,
+      "scope": "selected public abnormal-trade disclosures for one broker seat; not full holdings, complete market ledger or investor identity; no disclosure unknown",
+      "admitted_for_cross_day_flow": false
+    },
+    "daily_core": {
+      "base_commit": "02ad9550b7eb9bf583797a8855caad5fda734901",
+      "run_id": 50520476798,
+      "artifact_id": 17323240167,
+      "gate": "PASS_RESEARCH_PROXY_ONLY",
+      "development_rows": 10285356,
+      "considered_signed_flow_source": false
+    },
+    "next_gate": "FDT-SOURCE-ADMISSION-01 (source qualification only; no new empirical outcome; pending source discovery)"
+  },
+  "jobs": [
+    {
+      "branch": "research/fdt-aucqa-01",
+      "run_id": 50459486271,
+      "job_id": 155695513074,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50459486271",
+      "scientific_reports": [
+        {
+          "tag": "FDT_AUCQA_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_AUCTION",
+            "planned_days": 4,
+            "completed_rows": 4,
+            "valid_audit_days": 4,
+            "qualified_days": 1,
+            "independent_auction_input_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-bookqa-01",
+      "run_id": 50456690455,
+      "job_id": 155686730978,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50456690455",
+      "scientific_reports": [
+        {
+          "tag": "FDT_BOOKQA_01_GATE",
+          "values": {
+            "status": "PASS_LIFECYCLE_FEASIBILITY_ONLY",
+            "planned_days": 4,
+            "completed_rows": 4,
+            "valid_audit_days": 4,
+            "qualified_days": 4,
+            "snapshot_reconstruction_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-brd-01",
+      "run_id": 50454229104,
+      "job_id": 155679074932,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50454229104",
+      "scientific_reports": [
+        {
+          "tag": "FDT_BRD_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_DIRECTION",
+            "investor_identity_established": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all12_complete": true,
+            "buy_blocks_ge8": true,
+            "buy_years_ge3": true,
+            "buy_pairs_ge100": true,
+            "sell_blocks_ge8": true,
+            "sell_years_ge3": true,
+            "sell_pairs_ge100": true
+          },
+          "direction_gates": {
+            "buy_blocks_ge75pct": false,
+            "buy_positive_delta": false,
+            "buy_positive_aligned_concordant": true,
+            "sell_blocks_ge75pct": false,
+            "sell_positive_delta": true,
+            "sell_positive_aligned_concordant": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-g0-seqqa03",
+      "run_id": 50502729986,
+      "job_id": 155829440245,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50502729986",
+      "scientific_reports": [
+        {
+          "tag": "G0_SEQQA03_GATE",
+          "values": {
+            "status": "ENGINEERING_QA_ONLY_G0_STILL_BLOCKED",
+            "range_status": "PREFIX_METADATA_ONLY",
+            "sequence_status": "PASS_INDEPENDENT_SEQUENCE_LIFECYCLE_ONLY",
+            "g0_reopened": false,
+            "hypothesis_outcomes_tested": 0,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-g0-sourceqa02",
+      "run_id": 50500015956,
+      "job_id": 155821064812,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50500015956",
+      "scientific_reports": [
+        {
+          "tag": "G0_SOURCE_GATE",
+          "values": {
+            "status": "PARTIAL_ORDER_TRADE_SOURCE_ONLY",
+            "source_attempts": 3,
+            "stop": null,
+            "g0_reopened": false,
+            "snapshot_replay_comparability_verified": false,
+            "hypothesis_predictions_tested": 0,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-baostock-pitqa",
+      "run_id": 50465282980,
+      "job_id": 155713873322,
+      "job_name": "sourceqa",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50465282980",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_PITQA_GATE",
+          "values": {
+            "status": "PASS_INDEPENDENT_CHANGE_SENTINELS_ONLY",
+            "planned_cases": 5,
+            "qualified_cases": 5,
+            "planned_cells": 10,
+            "completed_cells": 10,
+            "qualified_cells": 10,
+            "universal_pit_validated": false,
+            "synchronized_panel_validated": false,
+            "alpha_validated": false,
+            "market_rows_read": 0
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-baostock-resume",
+      "run_id": 50464257155,
+      "job_id": 155710580953,
+      "job_name": "sourceqa",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50464257155",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_BAOSTOCK_SOURCEQA_GATE",
+          "values": {
+            "status": "CANDIDATE_HISTORICAL_SOURCE_ONLY",
+            "planned": 4,
+            "completed": 4,
+            "qualified": 4,
+            "mapping_version_count": 4,
+            "update_date_set_count": 4,
+            "prior_completed_preserved": 2,
+            "remaining_completed": 2,
+            "pit_validated": false,
+            "synchronized_panel_validated": false,
+            "alpha_validated": false,
+            "market_rows_read": 0,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-baostock-sourceqa",
+      "run_id": 50463815074,
+      "job_id": 155709210373,
+      "job_name": "sourceqa",
+      "workflow_job_conclusion": "failure",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50463815074",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/fdt-h04-panelqa",
+      "run_id": 50468740575,
+      "job_id": 155724671777,
+      "job_name": "sourceqa",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50468740575",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_PANELQA_GATE",
+          "values": {
+            "status": "PASS_PANEL_METADATA_ONLY",
+            "planned_blocks": 4,
+            "join_completed": 4,
+            "join_qualified": 4,
+            "metadata_completed": 4,
+            "metadata_qualified": 4,
+            "planned_stock_days": 144,
+            "selected_stock_days": 144,
+            "l2_rows_read": 0,
+            "exact_symbol_presence_verified": false,
+            "minute_synchrony_validated": false,
+            "universal_pit_validated": false,
+            "alpha_validated": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-peer01-report-resume",
+      "run_id": 50480063356,
+      "job_id": 155759983110,
+      "job_name": "report",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50480063356",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_PEER01_GATE",
+          "values": {
+            "status": "PASS_EXPLORATORY_PEER_MECHANISM_ONLY",
+            "completed_date_blocks": 4,
+            "target_minute_rows": 15790,
+            "heldout_tests": 3,
+            "heldout_tests_qualified": 3,
+            "equal_date_mean_relative_mse_gain": 0.0014463134034735387,
+            "reason": null,
+            "independent_replication": false,
+            "price_alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-peer01",
+      "run_id": 50472656149,
+      "job_id": 155737031231,
+      "job_name": "research",
+      "workflow_job_conclusion": "failure",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50472656149",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/fdt-h04-peer02-idqa",
+      "run_id": 50494750493,
+      "job_id": 155804953380,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50494750493",
+      "scientific_reports": [
+        {
+          "tag": "IDQA_GATE",
+          "values": {
+            "status": "DIAGNOSTICS_COMPLETE_NO_REPAIR",
+            "planned": 36,
+            "diagnosed": 36,
+            "prior_id_failures_diagnosed": 24,
+            "replay_match": 36,
+            "prior_id_failure_days_with_projected_execution_excess": 23,
+            "prior_id_failure_days_with_multiple_executions_per_id": 23,
+            "qualification_changed": false,
+            "model_evaluated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-peer02-panel",
+      "run_id": 50480383659,
+      "job_id": 155760949435,
+      "job_name": "sourceqa",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50480383659",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_PEER02_PANEL_GATE",
+          "values": {
+            "status": "PASS_FRESH_PANEL_METADATA_ONLY",
+            "planned_blocks": 4,
+            "join_qualified": 4,
+            "metadata_qualified": 4,
+            "planned_stock_days": 144,
+            "new_distinct_selected": 144,
+            "targeted_membership_confirmed": 144,
+            "l2_rows_read": 0,
+            "minute_synchrony_validated": false,
+            "prediction_tested": false,
+            "alpha_validated": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-peer02-repair",
+      "run_id": 50496402113,
+      "job_id": 155809981592,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50496402113",
+      "scientific_reports": [
+        {
+          "tag": "EXACT_REPAIR_GATE",
+          "values": {
+            "status": "FULL_ROW_REPAIR_VERIFIED",
+            "date": "2025-08-18",
+            "planned": 36,
+            "identity_verified": 36,
+            "removed_exact_rows": 302,
+            "removed_execution_rows": 271,
+            "removed_signed_continuous_rows": 271,
+            "pre_source_rows": 1629555,
+            "post_source_rows": 1629253,
+            "raw_persisted": false,
+            "no_model_change": true,
+            "stop": null
+          }
+        },
+        {
+          "tag": "FDT_H04_PEER02_GATE",
+          "values": {
+            "status": "PASS_INDEPENDENT_PEER_FLOW_REPLICATION_ONLY",
+            "planned_stock_days": 144,
+            "completed_support_blocks": 4,
+            "strict_support_blocks": 4,
+            "qualified_industry_blocks": 16,
+            "completed_moment_blocks": 4,
+            "target_minute_rows": 15224,
+            "heldout_tests": 3,
+            "heldout_tests_qualified": 3,
+            "equal_date_mean_relative_mse_gain": 0.0006533147064695333,
+            "reason": null,
+            "discovery_rows_used_in_training": 0,
+            "independent_replication": true,
+            "price_alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-peer02-test",
+      "run_id": 50491499164,
+      "job_id": 155794909502,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50491499164",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_PEER02_GATE",
+          "values": {
+            "status": "SUPPORT_INSUFFICIENT",
+            "planned_stock_days": 144,
+            "completed_support_blocks": 4,
+            "strict_support_blocks": 3,
+            "qualified_industry_blocks": 12,
+            "completed_moment_blocks": 3,
+            "target_minute_rows": 10584,
+            "heldout_tests": 0,
+            "heldout_tests_qualified": 0,
+            "equal_date_mean_relative_mse_gain": null,
+            "reason": null,
+            "discovery_rows_used_in_training": 0,
+            "independent_replication": false,
+            "price_alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-price01",
+      "run_id": 50498540927,
+      "job_id": 155816474049,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50498540927",
+      "scientific_reports": [
+        {
+          "tag": "PRICE01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_DELAYED_PRICE",
+            "support_dates": 4,
+            "price_support_dates": 4,
+            "qualified_groups": 16,
+            "target_minute_rows": 13040,
+            "heldout_tests": 3,
+            "qualified_tests": 2,
+            "equal_date_mean_relative_mse_gain": -0.00010447604695169517,
+            "independent_price_replication": false,
+            "price_alpha_validated": false,
+            "tradeability_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-h04-syncqa",
+      "run_id": 50469647820,
+      "job_id": 155727523489,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50469647820",
+      "scientific_reports": [
+        {
+          "tag": "FDT_H04_SYNCQA_GATE",
+          "values": {
+            "status": "PASS_SYNCHRONOUS_MEASUREMENT_PILOT_ONLY",
+            "planned_stock_days": 144,
+            "planned_blocks": 4,
+            "completed_blocks": 4,
+            "qualified_blocks": 4,
+            "completed_shard_receipt_bytes": 1520633133,
+            "completed_shard_receipt_requests": 12634,
+            "missing_shard_receipts": 0,
+            "prediction_tested": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-idqa-01",
+      "run_id": 50453078440,
+      "job_id": 155675445563,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50453078440",
+      "scientific_reports": [
+        {
+          "tag": "FDT_IDQA_01_GATE",
+          "values": {
+            "status": "AUDIT_COMPLETE_INTERPRETATION_SUSPENDED",
+            "completed_rows": 12,
+            "valid_days": 12,
+            "alpha_validated": false,
+            "investor_identity_established": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-ord-01",
+      "run_id": 50362818877,
+      "job_id": 155369054589,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50362818877",
+      "scientific_reports": [
+        {
+          "tag": "FDT_ORD_01_GATE",
+          "values": {
+            "status": "PASS_ID_LEVEL_MECHANISM_ONLY",
+            "admitted_blocks": 12,
+            "admitted_transitions": 13709,
+            "investor_identity_established": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all12_complete": true,
+            "admitted_ge8": true,
+            "years_ge3": true,
+            "transitions_ge8000": true
+          },
+          "direction_gates": {
+            "total_replication": true,
+            "first_observed_contribution": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fdt-recon-01",
+      "run_id": 50457931989,
+      "job_id": 155690611831,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50457931989",
+      "scientific_reports": [
+        {
+          "tag": "FDT_RECON_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_REPLAY",
+            "planned_days": 4,
+            "completed_rows": 4,
+            "valid_audit_days": 4,
+            "qualified_days": 0,
+            "independent_snapshot_reconstruction_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-01",
+      "run_id": 50044102288,
+      "job_id": 154273526514,
+      "job_name": "profile",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50044102288",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "PROFILE_COMPLETE",
+            "scope": "public seat proxy; postclose conditional behavior; no trading alpha",
+            "raw_seat_rows": 758,
+            "clean_seat_events": 202,
+            "seat_conflicts": 0,
+            "raw_market_rows": 71728,
+            "market_events": 25432,
+            "market_conflicts": 0,
+            "market_dates": 905,
+            "seat_positive_events": 111,
+            "seat_positive_joined": 111,
+            "seat_join_ratio": 1,
+            "lagged_candidate": true,
+            "diagnostic_candidate": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-02",
+      "run_id": 50055314714,
+      "job_id": 154311919474,
+      "job_name": "prior_market",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50055314714",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "behavior_gate": false,
+            "return_gate": false,
+            "next_phase": "NO_FORWARD_QUALIFICATION"
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-03",
+      "run_id": 50058474597,
+      "job_id": 154322796138,
+      "job_name": "mechanism",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50058474597",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/cxq-seat-04",
+      "run_id": 50060295733,
+      "job_id": 154329027500,
+      "job_name": "decomposition",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50060295733",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "market_rows": 2884439,
+            "next_phase": "NO_FORWARD_QUALIFICATION"
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-05",
+      "run_id": 50062907115,
+      "job_id": 154338091189,
+      "job_name": "peer",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50062907115",
+      "scientific_reports": [
+        {
+          "tag": "BREADTH_GATE",
+          "values": {}
+        },
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "research_gate": "NOT_QUALIFIED"
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-06",
+      "run_id": 50065264657,
+      "job_id": 154346220578,
+      "job_name": "attribution",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50065264657",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "DIAGNOSTIC_COMPLETE",
+            "qualification": "RESEARCH_ONLY"
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-07",
+      "run_id": 50066431804,
+      "job_id": 154350267804,
+      "job_name": "sequence",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50066431804",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "qualification": "RESEARCH_ONLY",
+            "primary": "TIMING_2",
+            "note": "Daily temporal ordering proxy; not intraday or causal; reused historical sample."
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-08",
+      "run_id": 50105552529,
+      "job_id": 154488370646,
+      "job_name": "dynamics",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50105552529",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "qualification": "RESEARCH_ONLY",
+            "primary": "DYNAMIC_2",
+            "threshold": 0.1,
+            "breadth_caliper": 0.05,
+            "note": "Reused historical sample; paired comparisons are predictive, not causal. Month-cluster bootstrap withheld if fewer than six months or thirty dates."
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-09",
+      "run_id": 50107571775,
+      "job_id": 154495604826,
+      "job_name": "concentration",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50107571775",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "RESEARCH_COMPLETE",
+            "primary": "OWN_2",
+            "qualification": "RESEARCH_ONLY",
+            "note": "Turnover amount is two-sided gross trading, not true net capital flow; reuse of dev history and industry proxy; no causal claim or trade permission."
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/cxq-seat-10",
+      "run_id": 50109853087,
+      "job_id": 154503592941,
+      "job_name": "sequence",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50109853087",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "SEQUENCE_DIAGNOSTIC_COMPLETE",
+            "qualification": "DESCRIPTIVE_ONLY",
+            "raw_rows": 758,
+            "single_day_keys": 202,
+            "observed_keys": 488,
+            "ambiguous_keys": 286,
+            "note": "Observed public net disclosure is not position, investor identity, actual trade timing or a complete transaction ledger. No-disclosure unknown; no retrospective trade returns."
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-01-qa",
+      "run_id": 50130863519,
+      "job_id": 154577493372,
+      "job_name": "pilot (2025)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50130863519",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/fir-l2-01-qa",
+      "run_id": 50130863519,
+      "job_id": 154577493826,
+      "job_name": "pilot (2026)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50130863519",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/fir-l2-01-repair",
+      "run_id": 50132272203,
+      "job_id": 154582516908,
+      "job_name": "pilot (2025)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50132272203",
+      "scientific_reports": [],
+      "interpretation": "No final scientific gate parsed; not counted as empirical support"
+    },
+    {
+      "branch": "research/fir-l2-01-repair",
+      "run_id": 50132272203,
+      "job_id": 154582517700,
+      "job_name": "pilot (2026)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50132272203",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 0.7665057907787166,
+            "sum_control": 0.05345926725619023,
+            "qualification": "PILOT_ONLY_NO_INFERENCE",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-01",
+      "run_id": 50127923774,
+      "job_id": 154567104948,
+      "job_name": "pilot (2026)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50127923774",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026",
+            "planned_days": 25,
+            "qa_pass_days": 16,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "PILOT_ONLY_NO_INFERENCE",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-01",
+      "run_id": 50127923774,
+      "job_id": 154567105519,
+      "job_name": "pilot (2025)",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50127923774",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025",
+            "planned_days": 25,
+            "qa_pass_days": 23,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "PILOT_ONLY_NO_INFERENCE",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-02",
+      "run_id": 50133508043,
+      "job_id": 154586822673,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50133508043",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-JUN",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 4,
+            "buy_events": 2,
+            "sell_events": 2,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 1,
+            "sum_aligned": -0.4463647935434486,
+            "sum_control": -0.1864533331876807,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 4,
+            "buy_events": 2,
+            "sell_events": 2,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 3,
+            "sum_aligned": 0.43385720509273773,
+            "sum_control": 0.07408388488310871,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-JUN",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 4,
+            "sell_events": 1,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.0556854102264903,
+            "sum_control": -0.2642941278980052,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-JUN",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 2,
+            "sum_aligned": 1.2332290591972712,
+            "sum_control": 0.10299898757839901,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-JUN",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.4459267197127275,
+            "sum_control": 0.27700632896764754,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 1,
+            "buy_events": 1,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": -0.3995733767866391,
+            "sum_control": -0.16455733639842599,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-03",
+      "run_id": 50227224056,
+      "job_id": 154908508007,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50227224056",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-MAR",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-JUL",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 5,
+            "sell_events": 0,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.3464782829748156,
+            "sum_control": 0.003788216987532584,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-MAR",
+            "planned_days": 25,
+            "qa_pass_days": 23,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-JUL",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 4,
+            "buy_events": 1,
+            "sell_events": 3,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.016755325553373,
+            "sum_control": 0.23964461718620364,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-MAR",
+            "planned_days": 25,
+            "qa_pass_days": 23,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-JUL",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 5,
+            "positive_increment_count": 5,
+            "sum_aligned": 2.0569454941063134,
+            "sum_control": 0.0008260519980855616,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-MAR",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 3,
+            "sum_aligned": -0.21169709110817547,
+            "sum_control": -0.041661298586387424,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-JUL",
+            "planned_days": 25,
+            "qa_pass_days": 23,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-04",
+      "run_id": 50233573914,
+      "job_id": 154929099493,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50233573914",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-JAN",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 4,
+            "sell_events": 1,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 4,
+            "sum_aligned": 0.5689506125440538,
+            "sum_control": -0.26898141057594116,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-MAY",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 1,
+            "sell_events": 4,
+            "positive_alignment_count": 2,
+            "positive_increment_count": 2,
+            "sum_aligned": -0.5656118743187298,
+            "sum_control": 0.23194702263824096,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-SEP",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 5,
+            "sell_events": 0,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 3,
+            "sum_aligned": 0.3560346221629351,
+            "sum_control": -0.13435344849288564,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-JAN",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-MAY",
+            "planned_days": 25,
+            "qa_pass_days": 6,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-SEP",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.631336513253332,
+            "sum_control": 0.06349901809218185,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-JAN",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 0.8844645061570247,
+            "sum_control": -0.338684653626944,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-MAY",
+            "planned_days": 25,
+            "qa_pass_days": 22,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-SEP",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 4,
+            "buy_events": 1,
+            "sell_events": 3,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 3,
+            "sum_aligned": 0.6475605036073797,
+            "sum_control": 0.1437185529768111,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-JAN",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 3,
+            "buy_events": 3,
+            "sell_events": 0,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 1,
+            "sum_aligned": 0.30420334040225255,
+            "sum_control": 0.08027382392118868,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-MAY",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 0.778096146884173,
+            "sum_control": -0.05595627152119258,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        },
+        {
+          "tag": "FIR_L2_PILOT_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-SEP",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 1,
+            "sell_events": 4,
+            "positive_alignment_count": 2,
+            "positive_increment_count": 3,
+            "sum_aligned": 0.42685942499217255,
+            "sum_control": -0.0833288980048148,
+            "qualification": "HISTORICAL_REPLICATION_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-l2-05",
+      "run_id": 50245943912,
+      "job_id": 154969491817,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50245943912",
+      "scientific_reports": [
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-FEB",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.4789145500538194,
+            "sum_control": 0.05505765224050623,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-APR",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 4,
+            "buy_events": 3,
+            "sell_events": 1,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 1,
+            "sum_aligned": -0.7053112391921398,
+            "sum_control": -0.43672432286382307,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2023-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 1,
+            "sell_events": 4,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 1,
+            "sum_aligned": -1.0690325237829357,
+            "sum_control": 0.19426302434719123,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-FEB",
+            "planned_days": 25,
+            "qa_pass_days": 23,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-APR",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 4,
+            "positive_increment_count": 4,
+            "sum_aligned": 1.2359646280460062,
+            "sum_control": -0.18955705144649596,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2024-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 19,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-FEB",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-APR",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 3,
+            "sell_events": 2,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 1,
+            "sum_aligned": -1.4058197434243864,
+            "sum_control": -0.2365502790963054,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2025-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 3,
+            "positive_increment_count": 3,
+            "sum_aligned": 0.1237398530673967,
+            "sum_control": -0.03498051133609866,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-FEB",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 1,
+            "positive_increment_count": 2,
+            "sum_aligned": -0.5594462718989044,
+            "sum_control": 0.2002661066391442,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-APR",
+            "planned_days": 25,
+            "qa_pass_days": 25,
+            "comparable_events": 5,
+            "buy_events": 2,
+            "sell_events": 3,
+            "positive_alignment_count": 5,
+            "positive_increment_count": 5,
+            "sum_aligned": 1.601095048046211,
+            "sum_control": 0.1605491068203342,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_RESULT",
+          "values": {
+            "status": "DATA_PILOT_COMPLETE",
+            "research_only": true,
+            "raw_persisted": false,
+            "period": "2026-AUG",
+            "planned_days": 25,
+            "qa_pass_days": 24,
+            "comparable_events": 0,
+            "buy_events": 0,
+            "sell_events": 0,
+            "positive_alignment_count": 0,
+            "positive_increment_count": 0,
+            "sum_aligned": 0,
+            "sum_control": 0,
+            "qualification": "INDEPENDENT_HISTORICAL_PRICE_RESPONSE_ONLY",
+            "repair": "strict snapshot boundary; no trade data modified; strict prefix pass is not full-day reconciliation",
+            "alpha_tested": false,
+            "price_definition": "sign * 10000 * ln(VWAP[t+5]/VWAP[t+1]); not a fill or alpha"
+          }
+        },
+        {
+          "tag": "FIR_L2_PRICE_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED",
+            "completed_blocks": 12,
+            "planned_blocks": 12,
+            "qa_pass_days": 290,
+            "price_events": 37,
+            "evaluable_blocks": 8,
+            "positive_blocks": 4,
+            "years": 4,
+            "equal_block_increment_bps": 7.070519768723362,
+            "pooled_increment_bps": 7.540947856497897,
+            "pooled_aligned_bps": 8.972898445371907,
+            "pooled_control_bps": 1.4319505888740118,
+            "alpha_validated": false,
+            "tradable_signal": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_attempted": true,
+            "events_ge24": true,
+            "blocks_ge6": true,
+            "years_ge3": true,
+            "positive_blocks_ge75pct": false,
+            "equal_block_mean_positive": true,
+            "both_sides_ge5_and_positive": true,
+            "pooled_positive": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-02",
+      "run_id": 50119968098,
+      "job_id": 154539223045,
+      "job_name": "fir",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50119968098",
+      "scientific_reports": [
+        {
+          "tag": "DATA_GATE",
+          "values": {
+            "rows": 2931531,
+            "codes": 3064,
+            "days": 1054,
+            "eligible_stock_days": 2398215,
+            "start": "2016-09-01",
+            "end": "2020-12-31"
+          }
+        },
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "FIR02_COMPLETE",
+            "qualification": "RESEARCH_ONLY",
+            "verdict": "PRICE_DESCRIPTION_ONLY",
+            "primary": "ATTACK_5 gross top-bottom",
+            "note": "Same frozen FIR01 feature score; 2017-2020 is an earlier historical replication, not independent blind data. Quote proxy omits actual queue and integer-lot fees. No new parameter search. No sealed dates."
+          },
+          "gates": {
+            "statistical": true,
+            "economic": false,
+            "placebo": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-d01",
+      "run_id": 50123823774,
+      "job_id": 154552736603,
+      "job_name": "qa",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50123823774",
+      "scientific_reports": [
+        {
+          "tag": "FINAL",
+          "values": {
+            "status": "QA_COMPLETE",
+            "planned": 200,
+            "qualification": "DATA_GATE_HOLD",
+            "notes": "Data QA only. No raw minute redistribution or persistence; output receipts, manifests and fingerprints. 5m OHLCVA cannot observe true order imbalance or fund identity. Same upstream not excluded. No alpha, no trading."
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-lead-01",
+      "run_id": 50323180576,
+      "job_id": 155231115930,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50323180576",
+      "scientific_reports": [
+        {
+          "tag": "FIR_LEAD_01_GATE",
+          "values": {
+            "status": "SUPPORT_INSUFFICIENT",
+            "completed_blocks": 12,
+            "qa_pass_days": 59,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-liq-01",
+      "run_id": 50257544059,
+      "job_id": 155007798646,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50257544059",
+      "scientific_reports": [
+        {
+          "tag": "FIR_LIQ_GATE",
+          "values": {
+            "status": "PASS_MECHANISM_PILOT_ONLY",
+            "completed_blocks": 12,
+            "qa_pass_days": 55,
+            "eligible_blocks": 11,
+            "positive_blocks": 9,
+            "equal_block_delta_bps": 2.31415493230688,
+            "worst_leave_one_block_out_bps": 2.0631693630831127,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "pairs_ge200": true,
+            "positive_blocks_ge75pct": true,
+            "positive_pooled": true,
+            "positive_equal_block": true,
+            "positive_loo": true,
+            "both_sides": true
+          },
+          "pooled_eligible": {
+            "n": 842,
+            "days": 51,
+            "delta_bps": 2.640694146724027,
+            "thin_bps": 6.658770831132543,
+            "thick_bps": 4.018076684408516,
+            "win_rate": 0.47030878859857483,
+            "flow_ratio": 0.9109237330657735,
+            "depth_ratio": 0.536735329185271
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-liq-02",
+      "run_id": 50262218586,
+      "job_id": 155023430244,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50262218586",
+      "scientific_reports": [
+        {
+          "tag": "FIR_LIQ_02_GATE",
+          "values": {
+            "status": "PASS_MECHANISM_REPLICATION_ONLY",
+            "completed_blocks": 12,
+            "qa_pass_days": 60,
+            "eligible_blocks": 12,
+            "positive_blocks": 11,
+            "equal_block_delta_bps": 3.2382713981279356,
+            "worst_leave_one_block_out_bps": 2.795777710053306,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "pairs_ge200": true,
+            "positive_blocks_ge75pct": true,
+            "positive_pooled": true,
+            "positive_equal_block": true,
+            "positive_loo": true,
+            "both_sides": true
+          },
+          "pooled_eligible": {
+            "n": 1143,
+            "days": 58,
+            "delta_bps": 4.442020736416517,
+            "thin_bps": 8.594795616933881,
+            "thick_bps": 4.152774880517364,
+            "win_rate": 0.48031496062992124,
+            "flow_ratio": 0.9096797312222947,
+            "depth_ratio": 0.5801938629753026
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-liq-03",
+      "run_id": 50268836303,
+      "job_id": 155045676358,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50268836303",
+      "scientific_reports": [
+        {
+          "tag": "FIR_LIQ_03_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED",
+            "completed_blocks": 12,
+            "qa_pass_days": 53,
+            "eligible_blocks": 10,
+            "positive_blocks": 8,
+            "equal_block_delta_bps": 3.8584093746053063,
+            "worst_leave_one_block_out_bps": 2.877870850669348,
+            "original_pairs_all_blocks": 998,
+            "missing_forward_pairs_all_blocks": 123,
+            "current_delta_sum_bps_all_pairs": 4082.0147114328647,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "pairs_ge200": true,
+            "positive_blocks_ge75pct": true,
+            "positive_pooled": true,
+            "positive_equal_block": true,
+            "positive_loo": true,
+            "positive_absolute_thin": true,
+            "both_sides": false
+          },
+          "pooled_eligible": {
+            "n": 873,
+            "days": 49,
+            "delta_bps": 3.584257692871649,
+            "thin_bps": 3.2311436000951845,
+            "thick_bps": -0.353114092776464,
+            "win_rate": 0.5063001145475372,
+            "flow_ratio": 0.912069794780555,
+            "depth_ratio": 0.5556653928967575
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-obs-01",
+      "run_id": 50341307745,
+      "job_id": 155294312405,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50341307745",
+      "scientific_reports": [
+        {
+          "tag": "FIR_OBS_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_MEASUREMENT",
+            "completed_blocks": 12,
+            "qa_pass_days": 34,
+            "eligible_blocks": 12,
+            "eligible_windows": 7923,
+            "blocks_at_or_above_55pct": 1,
+            "equal_block_balanced_accuracy": 0.41834185505653276,
+            "weighted_block_balanced_accuracy": 0.42035281646371525,
+            "worst_loo_balanced_accuracy": 0.4045838276382209,
+            "equal_block_buy_recall": 0.42510554292957875,
+            "equal_block_sell_recall": 0.4115781671834868,
+            "equal_block_coverage": 0.5746856648870927,
+            "equal_block_conditional_accuracy": 0.7186749076665699,
+            "sample_bars_reconstructed": true,
+            "external_bar_parity_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "nonzero_truth_windows_ge6000": true
+          },
+          "measurement_gates": {
+            "blocks_ge75pct_strict_accuracy_ge55pct": false,
+            "equal_block_ge55pct": false,
+            "weighted_ge55pct": false,
+            "worst_leave_one_out_ge55pct": false,
+            "both_class_recalls_gt50pct": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-persist-01",
+      "run_id": 50289024320,
+      "job_id": 155114177168,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50289024320",
+      "scientific_reports": [
+        {
+          "tag": "FIR_PERSIST_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_DIRECTION",
+            "completed_blocks": 12,
+            "qa_pass_days": 116,
+            "eligible_blocks": 10,
+            "total_eligible_adjacent_days": 88,
+            "positive_blocks": 4,
+            "weighted_delta": -0.06016441769642577,
+            "equal_block_delta": -0.05630924216753913,
+            "worst_loo_delta": -0.07515676697542933,
+            "buy_follow_mean": -0.06594493288926781,
+            "alpha_validated": false,
+            "price_fill_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "pairs_ge72": true
+          },
+          "direction_gates": {
+            "positive_blocks_ge75pct": false,
+            "positive_weighted": false,
+            "positive_equal_block": false,
+            "positive_worst_loo": false,
+            "buy_follow_mean_positive": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-persist-02",
+      "run_id": 50295945572,
+      "job_id": 155137595265,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50295945572",
+      "scientific_reports": [
+        {
+          "tag": "FIR_PERSIST_02_GATE",
+          "values": {
+            "status": "PASS_MECHANISM_ONLY",
+            "completed_blocks": 12,
+            "qa_pass_days": 59,
+            "eligible_blocks": 12,
+            "eligible_adjacent_windows": 13668,
+            "positive_blocks": 12,
+            "equal_block_delta": 0.14142092796207328,
+            "count_weighted_block_delta": 0.14187104115952112,
+            "worst_leave_one_out_delta": 0.1282482039488192,
+            "equal_block_buy_follow_mean": 0.05435024094504229,
+            "equal_block_sell_follow_mean": -0.08707068701703098,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_12_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "adjacent_windows_ge8000": true
+          },
+          "direction_gates": {
+            "positive_blocks_ge75pct": true,
+            "equal_block_positive": true,
+            "weighted_positive": true,
+            "worst_loo_positive": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-res-01",
+      "run_id": 50277362974,
+      "job_id": 155074566398,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50277362974",
+      "scientific_reports": [
+        {
+          "tag": "FIR_RES_GATE",
+          "values": {
+            "status": "PASS_VISIBLE_DEPTH_DATA_GATE_ONLY",
+            "completed_blocks": 12,
+            "qa_pass_days": 23,
+            "eligible_blocks": 12,
+            "actual_order_replenishment_identified": false,
+            "price_prediction_tested": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_complete": true,
+            "qa_pass_days_ge18": true,
+            "eligible_blocks_ge8": true,
+            "years_ge3": true,
+            "total_executed_intervals_ge500": true,
+            "both_sides_ge100": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-res-02",
+      "run_id": 50280660601,
+      "job_id": 155085829368,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50280660601",
+      "scientific_reports": [
+        {
+          "tag": "FIR_RES_02_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED",
+            "completed_blocks": 12,
+            "qa_pass_days": 120,
+            "eligible_blocks": 0,
+            "positive_blocks": 0,
+            "equal_block_delta_bps": null,
+            "worst_leave_one_block_out_bps": null,
+            "actual_order_replenishment_identified": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": false,
+            "years_ge3": false,
+            "pairs_ge200": false,
+            "positive_blocks_ge75pct": false,
+            "positive_pooled": false,
+            "positive_equal_block": false,
+            "positive_loo": false,
+            "both_sides": false
+          },
+          "pooled_eligible": {
+            "n": 0,
+            "delta_bps": null,
+            "maintained_bps": null,
+            "depleted_bps": null,
+            "strict_win_rate": null,
+            "prior_flow_ratio": null,
+            "depth_ratio": null,
+            "follow_flow_ratio": null
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-tick-01",
+      "run_id": 50347770600,
+      "job_id": 155316762550,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50347770600",
+      "scientific_reports": [
+        {
+          "tag": "FIR_TICK_01_GATE",
+          "values": {
+            "status": "PASS_MEASUREMENT_ONLY",
+            "completed_blocks": 12,
+            "qa_pass_days": 35,
+            "eligible_blocks": 12,
+            "eligible_windows": 8195,
+            "blocks_at_or_above_55pct": 10,
+            "equal_block_balanced_accuracy": 0.7368759698126252,
+            "weighted_block_balanced_accuracy": 0.7337846408976401,
+            "worst_loo_balanced_accuracy": 0.7230021247072896,
+            "equal_block_buy_recall": 0.7209689005796109,
+            "equal_block_sell_recall": 0.7527830390456396,
+            "equal_block_coverage": 0.816145676695854,
+            "equal_block_conditional_accuracy": 0.9023662253008746,
+            "estimated_flow_from_unsigned_ticks": true,
+            "external_unsigned_tick_feed_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "nonzero_truth_windows_ge6000": true
+          },
+          "measurement_gates": {
+            "blocks_ge75pct_strict_accuracy_ge55pct": true,
+            "equal_block_ge55pct": true,
+            "weighted_ge55pct": true,
+            "worst_leave_one_out_ge55pct": true,
+            "both_class_recalls_gt50pct": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-tick-02",
+      "run_id": 50353343355,
+      "job_id": 155336096848,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50353343355",
+      "scientific_reports": [
+        {
+          "tag": "FIR_TICK_02_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_MEASUREMENT",
+            "completed_blocks": 12,
+            "qa_pass_days": 33,
+            "eligible_blocks": 11,
+            "eligible_windows": 7784,
+            "blocks_at_or_above_55pct": 8,
+            "equal_block_balanced_accuracy": 0.6834476417629411,
+            "weighted_block_balanced_accuracy": 0.6833936499263847,
+            "worst_loo_balanced_accuracy": 0.655189276071995,
+            "equal_block_buy_recall": 0.6764956999550549,
+            "equal_block_sell_recall": 0.6903995835708274,
+            "equal_block_coverage": 0.7483318641731558,
+            "equal_block_conditional_accuracy": 0.905015461371031,
+            "estimated_flow_from_unsigned_ticks": true,
+            "external_unsigned_tick_feed_validated": false,
+            "alpha_validated": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_blocks_complete": true,
+            "eligible_ge8": true,
+            "years_ge3": true,
+            "nonzero_truth_windows_ge6000": true
+          },
+          "measurement_gates": {
+            "blocks_ge75pct_strict_accuracy_ge55pct": false,
+            "equal_block_ge55pct": true,
+            "weighted_ge55pct": true,
+            "worst_leave_one_out_ge55pct": true,
+            "both_class_recalls_gt50pct": true
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-turn-01",
+      "run_id": 50318726843,
+      "job_id": 155215590978,
+      "job_name": "replicate",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50318726843",
+      "scientific_reports": [
+        {
+          "tag": "FIR_TURN_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_DIRECTION",
+            "completed_blocks": 12,
+            "qa_pass_days": 54,
+            "alpha_validated": false,
+            "raw_persisted": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    },
+    {
+      "branch": "research/fir-xs-01",
+      "run_id": 50357935602,
+      "job_id": 155352104342,
+      "job_name": "research",
+      "workflow_job_conclusion": "success",
+      "run_url": "https://github.com/AKAbuzzprince/H520-Lab/actions/runs/50357935602",
+      "scientific_reports": [
+        {
+          "tag": "FIR_XS_01_GATE",
+          "values": {
+            "status": "NOT_QUALIFIED_DIRECTION",
+            "admitted_blocks": 11,
+            "admitted_stock_days": 125,
+            "positive_blocks": 3,
+            "equal_block_partial_rank_rho": -0.12357379566320072,
+            "weighted_partial_rank_rho": -0.11979281126568819,
+            "worst_leave_one_out_rho": -0.16886357962887683,
+            "one_sided_binomial_sign_diagnostic": 0.96728515625,
+            "alpha_validated": false,
+            "production_or_real_money": false,
+            "raw_persisted": false
+          },
+          "support_gates": {
+            "all_12_complete": true,
+            "admitted_ge8": true,
+            "years_ge3": true,
+            "sample_ge72": true
+          },
+          "direction_gates": {
+            "positive_blocks_ge75pct": false,
+            "equal_block_positive": false,
+            "weighted_positive": false,
+            "worst_loo_positive": false
+          }
+        }
+      ],
+      "interpretation": "See scientific_reports, NOT workflow status"
+    }
+  ]
+}
