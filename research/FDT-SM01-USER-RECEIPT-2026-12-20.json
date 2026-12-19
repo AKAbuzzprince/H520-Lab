@@ -1,0 +1,91 @@
+{
+  "receipt_source": "User-reported console output in chat; no independent rerun or raw data received",
+  "logged_beijing": "2026-12-20",
+  "script_commit": "0c4d08ab967b826afae67cbc67f4e4cdc198a1fb",
+  "receipt": {
+    "alpha_tested": false,
+    "blocks": [
+      {
+        "end": "20190621",
+        "expected_keys": 30,
+        "flow_keys": 30,
+        "invalid_flow_keys": 0,
+        "missing_flow_on_positive_turnover": 0,
+        "missing_quote_keys": 0,
+        "quote_keys": 30,
+        "start": "20190617",
+        "status": "PASS_SAMPLE_INTEGRITY_ONLY",
+        "subtotal_exceeds_turnover_keys": 0,
+        "valid_trading_keys": 30,
+        "zero_subtotal_on_positive_turnover": 0,
+        "zero_turnover_keys": 0
+      },
+      {
+        "end": "20220624",
+        "expected_keys": 30,
+        "flow_keys": 30,
+        "invalid_flow_keys": 0,
+        "missing_flow_on_positive_turnover": 0,
+        "missing_quote_keys": 0,
+        "quote_keys": 30,
+        "start": "20220620",
+        "status": "PASS_SAMPLE_INTEGRITY_ONLY",
+        "subtotal_exceeds_turnover_keys": 0,
+        "valid_trading_keys": 30,
+        "zero_subtotal_on_positive_turnover": 0,
+        "zero_turnover_keys": 0
+      },
+      {
+        "end": "20240621",
+        "expected_keys": 30,
+        "flow_keys": 30,
+        "invalid_flow_keys": 0,
+        "missing_flow_on_positive_turnover": 0,
+        "missing_quote_keys": 0,
+        "quote_keys": 30,
+        "start": "20240617",
+        "status": "PASS_SAMPLE_INTEGRITY_ONLY",
+        "subtotal_exceeds_turnover_keys": 0,
+        "valid_trading_keys": 30,
+        "zero_subtotal_on_positive_turnover": 0,
+        "zero_turnover_keys": 0
+      },
+      {
+        "end": "20260918",
+        "expected_keys": 30,
+        "flow_keys": 30,
+        "invalid_flow_keys": 0,
+        "missing_flow_on_positive_turnover": 0,
+        "missing_quote_keys": 0,
+        "quote_keys": 30,
+        "start": "20260914",
+        "status": "PASS_SAMPLE_INTEGRITY_ONLY",
+        "subtotal_exceeds_turnover_keys": 0,
+        "valid_trading_keys": 30,
+        "zero_subtotal_on_positive_turnover": 0,
+        "zero_turnover_keys": 0
+      }
+    ],
+    "calls_attempted": 12,
+    "cutoff": "2026-09-24",
+    "full_active_flow_measured": false,
+    "investor_identity_established": false,
+    "live_availability_validated": false,
+    "max_calls": 12,
+    "planned_symbols": 6,
+    "planned_windows": 4,
+    "probe": "FDT-SOURCE-ADMISSION-01-SM01",
+    "raw_exported": false,
+    "status": "PASS_SAMPLE_ACCESS_ONLY"
+  },
+  "summary": {
+    "expected": 120,
+    "flow_keys": 120,
+    "valid_trading_keys": 120,
+    "blocks_passed": 4,
+    "coverage_ratio": 1,
+    "invalid_flow_keys": 0,
+    "source_admission": "SAMPLE_ACCESS_ONLY",
+    "experiment_budget_used": 5
+  }
+}
