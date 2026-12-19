@@ -1,0 +1,179 @@
+name: FDT-BRD-01 conditional order breadth
+on:
+  push:
+    branches: ['research/fdt-brd-01']
+    paths: ['.github/workflows/fdt-brd-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    timeout-minutes: 300
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: pool-robust01-ma-dev
+          run-id: 49851695576
+          github-token: ${{ github.token }}
+          path: MA
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-l2-04-replication
+          run-id: 50233573914
+          github-token: ${{ github.token }}
+          path: prior
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-l2-05-price-response
+          run-id: 50245943912
+          github-token: ${{ github.token }}
+          path: prior05
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-liq-01-impact
+          run-id: 50257544059
+          github-token: ${{ github.token }}
+          path: priorliq01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-liq-02-replication
+          run-id: 50262218586
+          github-token: ${{ github.token }}
+          path: priorliq02
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-liq-03-forward-response
+          run-id: 50268836303
+          github-token: ${{ github.token }}
+          path: priorliq03
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-res-01-depth-observability
+          run-id: 50277362974
+          github-token: ${{ github.token }}
+          path: priorres01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-res-02-absorption
+          run-id: 50280660601
+          github-token: ${{ github.token }}
+          path: priorres02
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-persist-01-pressure-persistence
+          run-id: 50289024320
+          github-token: ${{ github.token }}
+          path: priorpersist01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-persist-02-minute-replication
+          run-id: 50295945572
+          github-token: ${{ github.token }}
+          path: priorpersist02
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-turn-01-confirmation
+          run-id: 50318726843
+          github-token: ${{ github.token }}
+          path: priorturn01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-lead-01-book-pressure
+          run-id: 50323180576
+          github-token: ${{ github.token }}
+          path: priorlead01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-obs-01-minute-measurement
+          run-id: 50341307745
+          github-token: ${{ github.token }}
+          path: priorobs01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-tick-01-unsigned-reconstruction
+          run-id: 50347770600
+          github-token: ${{ github.token }}
+          path: priortick01
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-tick-02-unsigned-replication
+          run-id: 50353343355
+          github-token: ${{ github.token }}
+          path: priortick02
+      - uses: actions/download-artifact@v4
+        with:
+          name: fir-xs-01-historical-cross-section
+          run-id: 50357935602
+          github-token: ${{ github.token }}
+          path: priorxs
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-ord-01-reference-decomposition
+          run-id: 50362818877
+          github-token: ${{ github.token }}
+          path: priorord
+      - uses: actions/download-artifact@v4
+        with:
+          name: fdt-idqa-01-order-semantics
+          run-id: 50453078440
+          github-token: ${{ github.token }}
+          path: prioridqa
+      - name: Dependencies and frozen manifest
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check --only-binary=:all: pyarrow==20.0.0 requests==2.32.5 numpy==2.2.6 duckdb pandas
+          python research/fir-l2-01/flow_core_matched.py
+          python research/fir-l2-01/boundary.py
+          python research/fir-l2-01/liquidity_core.py
+          python research/fir-l2-01/resilience_core.py
+          python research/fir-l2-01/persistence_core.py
+          python research/fir-l2-01/tick_core.py
+          python research/fir-l2-01/fdt_brd_core.py
+          python research/fir-l2-01/select_fdt_brd.py
+          mkdir -p evidence
+          cp plan/manifest.csv evidence/
+      - name: Sequential authorized bounded reads
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            printf '%s\n' '{"status":"MISSING_SECRET","market_rows_read":0}' > evidence/status.json
+            exit 1
+          fi
+          for block in 2023-FEB 2023-MAY 2023-AUG 2024-FEB 2024-MAY 2024-AUG 2025-FEB 2025-MAY 2025-AUG 2026-FEB 2026-MAY 2026-AUG; do
+            mkdir -p out
+            if timeout 1400s python -u research/fir-l2-01/runner_fdt_brd.py "$block"; then
+              mv out "evidence/$block"
+            else
+              printf '%s\n' '{"status":"RUN_FAILURE_OR_TIMEOUT","not_admitted":true}' > out/status.json
+              mv out "evidence/$block"
+              exit 1
+            fi
+            if grep -Eq '"reason": "(HTTP_|TREE_HTTP_)(401|403|429)"' "evidence/$block/qa.json"; then
+              printf '%s\n' '{"status":"STOPPED_ACCESS_OR_RATE_LIMIT","remaining_blocks_not_attempted":true}' > evidence/status.json
+              exit 1
+            fi
+          done
+      - name: Evaluate frozen mechanism gate
+        if: always()
+        run: |
+          mkdir -p evidence
+          python research/fir-l2-01/aggregate_fdt_brd.py
+      - name: Hash evidence
+        if: always()
+        run: |
+          mkdir -p evidence
+          (cd evidence && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 -r sha256sum > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fdt-brd-01-conditional-breadth
+          path: evidence/
+          retention-days: 30
