@@ -1,0 +1,18 @@
+{
+  "receipt_source": "User-provided SuperMind console log; no returned field metadata",
+  "date_beijing": "2026-12-20",
+  "script_commit": "206c568145bf7b9c263322f3915765d2c5c1cca5",
+  "receipt": {
+    "alpha_tested": false,
+    "calls": 1,
+    "cutoff": "2026-09-24",
+    "error_type": "TypeError",
+    "full_active_flow_measured": false,
+    "probe": "FDT-SM03",
+    "raw_exported": false,
+    "schemas": [],
+    "status": "BLOCK_SCHEMA"
+  },
+  "interpretation": "Default fields=None invocation failed; no evidence of missing underlying columns. Exact TypeError message was not collected. Prior SM01 and SM02 valid within their own gates. No implicit retry or Alpha experiment.",
+  "experiment_budget_used": 5
+}
