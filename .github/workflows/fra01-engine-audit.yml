@@ -1,0 +1,32 @@
+name: FRA-01 opening proxy compatibility audit
+on:
+  push:
+    branches: ['research/fra-01-engine-audit']
+    paths:
+      - 'scripts/fra01_engine_audit.py'
+      - '.github/workflows/fra01-engine-audit.yml'
+      - 'research/FRA-01-frozen-card.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Source pinned to development cutoff
+        run: |
+          python -m pip install duckdb==1.4.2
+          curl --fail --location --retry 3 --silent --show-error 'https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb' -o ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare_pit.duckdb' | sha256sum -c -
+      - name: Audit fixtures and schema (no alpha)
+        run: python scripts/fra01_engine_audit.py ashare_pit.duckdb
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FRA01-audit
+          path: fra01_results/
