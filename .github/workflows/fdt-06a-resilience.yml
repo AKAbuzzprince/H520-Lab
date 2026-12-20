@@ -1,0 +1,275 @@
+name: FDT-06A broader resilience measurement
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fdt-06a-resilience.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fdt-06a-resilience
+  cancel-in-progress: false
+jobs:
+  resilience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Frozen external sample measurement
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/manifest.json" <<'MANIFEST_END'
+          {"date": "2026-07-24", "prior_date": "2026-07-23", "cutoff": "2026-09-24", "selection": "All prior-date active non-ST Shenzhen mainboard; equal 30 per prior-day turnover rank quartile, SHA256 fixed key; no outcome access", "eligible": 1414, "stocks": [{"ticker": "000055", "quartile": 1}, {"ticker": "000607", "quartile": 1}, {"ticker": "000663", "quartile": 1}, {"ticker": "000721", "quartile": 1}, {"ticker": "000731", "quartile": 1}, {"ticker": "000789", "quartile": 1}, {"ticker": "001300", "quartile": 1}, {"ticker": "001316", "quartile": 1}, {"ticker": "001322", "quartile": 1}, {"ticker": "001373", "quartile": 1}, {"ticker": "002026", "quartile": 1}, {"ticker": "002144", "quartile": 1}, {"ticker": "002178", "quartile": 1}, {"ticker": "002253", "quartile": 1}, {"ticker": "002314", "quartile": 1}, {"ticker": "002394", "quartile": 1}, {"ticker": "002395", "quartile": 1}, {"ticker": "002401", "quartile": 1}, {"ticker": "002449", "quartile": 1}, {"ticker": "002535", "quartile": 1}, {"ticker": "002576", "quartile": 1}, {"ticker": "002577", "quartile": 1}, {"ticker": "002633", "quartile": 1}, {"ticker": "002656", "quartile": 1}, {"ticker": "002868", "quartile": 1}, {"ticker": "002912", "quartile": 1}, {"ticker": "002917", "quartile": 1}, {"ticker": "002983", "quartile": 1}, {"ticker": "002999", "quartile": 1}, {"ticker": "003000", "quartile": 1}, {"ticker": "000558", "quartile": 2}, {"ticker": "000586", "quartile": 2}, {"ticker": "000695", "quartile": 2}, {"ticker": "000936", "quartile": 2}, {"ticker": "000957", "quartile": 2}, {"ticker": "001328", "quartile": 2}, {"ticker": "002107", "quartile": 2}, {"ticker": "002111", "quartile": 2}, {"ticker": "002161", "quartile": 2}, {"ticker": "002199", "quartile": 2}, {"ticker": "002289", "quartile": 2}, {"ticker": "002329", "quartile": 2}, {"ticker": "002355", "quartile": 2}, {"ticker": "002370", "quartile": 2}, {"ticker": "002372", "quartile": 2}, {"ticker": "002482", "quartile": 2}, {"ticker": "002486", "quartile": 2}, {"ticker": "002521", "quartile": 2}, {"ticker": "002540", "quartile": 2}, {"ticker": "002566", "quartile": 2}, {"ticker": "002692", "quartile": 2}, {"ticker": "002752", "quartile": 2}, {"ticker": "002766", "quartile": 2}, {"ticker": "002823", "quartile": 2}, {"ticker": "002873", "quartile": 2}, {"ticker": "002876", "quartile": 2}, {"ticker": "002935", "quartile": 2}, {"ticker": "002963", "quartile": 2}, {"ticker": "002976", "quartile": 2}, {"ticker": "003007", "quartile": 2}, {"ticker": "000050", "quartile": 3}, {"ticker": "000572", "quartile": 3}, {"ticker": "000608", "quartile": 3}, {"ticker": "000908", "quartile": 3}, {"ticker": "001211", "quartile": 3}, {"ticker": "001227", "quartile": 3}, {"ticker": "001359", "quartile": 3}, {"ticker": "001376", "quartile": 3}, {"ticker": "002007", "quartile": 3}, {"ticker": "002038", "quartile": 3}, {"ticker": "002078", "quartile": 3}, {"ticker": "002104", "quartile": 3}, {"ticker": "002163", "quartile": 3}, {"ticker": "002254", "quartile": 3}, {"ticker": "002366", "quartile": 3}, {"ticker": "002410", "quartile": 3}, {"ticker": "002412", "quartile": 3}, {"ticker": "002467", "quartile": 3}, {"ticker": "002549", "quartile": 3}, {"ticker": "002582", "quartile": 3}, {"ticker": "002611", "quartile": 3}, {"ticker": "002682", "quartile": 3}, {"ticker": "002735", "quartile": 3}, {"ticker": "002803", "quartile": 3}, {"ticker": "002828", "quartile": 3}, {"ticker": "002838", "quartile": 3}, {"ticker": "002895", "quartile": 3}, {"ticker": "002945", "quartile": 3}, {"ticker": "002993", "quartile": 3}, {"ticker": "003009", "quartile": 3}, {"ticker": "000155", "quartile": 4}, {"ticker": "000510", "quartile": 4}, {"ticker": "000629", "quartile": 4}, {"ticker": "000630", "quartile": 4}, {"ticker": "000682", "quartile": 4}, {"ticker": "000688", "quartile": 4}, {"ticker": "000762", "quartile": 4}, {"ticker": "000830", "quartile": 4}, {"ticker": "000932", "quartile": 4}, {"ticker": "001337", "quartile": 4}, {"ticker": "001979", "quartile": 4}, {"ticker": "002056", "quartile": 4}, {"ticker": "002077", "quartile": 4}, {"ticker": "002180", "quartile": 4}, {"ticker": "002240", "quartile": 4}, {"ticker": "002407", "quartile": 4}, {"ticker": "002409", "quartile": 4}, {"ticker": "002422", "quartile": 4}, {"ticker": "002439", "quartile": 4}, {"ticker": "002536", "quartile": 4}, {"ticker": "002600", "quartile": 4}, {"ticker": "002617", "quartile": 4}, {"ticker": "002624", "quartile": 4}, {"ticker": "002648", "quartile": 4}, {"ticker": "002653", "quartile": 4}, {"ticker": "002674", "quartile": 4}, {"ticker": "002714", "quartile": 4}, {"ticker": "002745", "quartile": 4}, {"ticker": "002821", "quartile": 4}, {"ticker": "003816", "quartile": 4}], "files": [{"role": "orders", "repo": "phields/a-share-l2-market-depth", "revision": "a4e9d04144f152f49ce77f75b40d099cb89bb7de", "path": "data/l2_orders/trade_date=2026-07-24/code_prefix=00/part-00000.parquet", "size": 402013520}, {"role": "orders", "repo": "phields/a-share-l2-market-depth", "revision": "a4e9d04144f152f49ce77f75b40d099cb89bb7de", "path": "data/l2_orders/trade_date=2026-07-24/code_prefix=00/part-00001.parquet", "size": 418025379}, {"role": "orders", "repo": "phields/a-share-l2-market-depth", "revision": "a4e9d04144f152f49ce77f75b40d099cb89bb7de", "path": "data/l2_orders/trade_date=2026-07-24/code_prefix=00/part-00002.parquet", "size": 17930967}, {"role": "quotes", "repo": "phields/a-share-l2-market-depth", "revision": "a4e9d04144f152f49ce77f75b40d099cb89bb7de", "path": "data/l2_snapshots/trade_date=2026-07-24/code_prefix=00/part-00000.parquet", "size": 250324544}, {"role": "trades", "repo": "phields/a-share-l2-trades", "revision": "f07dd9af4c385dd898ef048e00961d84d253935a", "path": "data/l2_trades/trade_date=2026-07-24/code_prefix=00/part-00000.parquet", "size": 269623852}, {"role": "trades", "repo": "phields/a-share-l2-trades", "revision": "f07dd9af4c385dd898ef048e00961d84d253935a", "path": "data/l2_trades/trade_date=2026-07-24/code_prefix=00/part-00001.parquet", "size": 127555296}]}
+          MANIFEST_END
+          cat > "$RUNNER_TEMP/fdt06.py" <<'PY_END'
+          """FDT-06A external cross-section, frozen; descriptive only. No raw rows published."""
+          import json, hashlib, math, os
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          import duckdb, numpy as np, pandas as pd, pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download
+          M=json.loads(Path(__file__).with_name("manifest.json").read_text())
+          assert M["date"]=="2026-07-24" and M["date"]<=M["cutoff"] and len(M["stocks"])==120
+          CODES=[x["ticker"] for x in M["stocks"]];Q={x["ticker"]:x["quartile"] for x in M["stocks"]}
+          ROOT=Path(os.environ.get("RUNNER_TEMP","."))/"fdt06-raw";ROOT.mkdir(exist_ok=True)
+          def emit(tag,data):print(tag+" "+json.dumps(data,default=str,allow_nan=False),flush=True)
+          def fetch(f):
+           p=Path(hf_hub_download(repo_id=f["repo"],repo_type="dataset",revision=f["revision"],filename=f["path"],local_dir=ROOT/str(f["role"]),token=False))
+           assert p.stat().st_size==f["size"],"SIZE_MISMATCH"
+           with p.open("rb") as h:s=hashlib.file_digest(h,"sha256").hexdigest()
+           emit("FDT06_FILE",dict(role=f["role"],path=f["path"],size=f["size"],sha256=s,rows=pq.ParquetFile(p).metadata.num_rows))
+           return f["role"],str(p)
+          def fin(x):return float(x) if np.isfinite(x) else None
+          def st(a):return dict(n=len(a),mean=fin(np.mean(a)) if len(a) else None,median=fin(np.median(a)) if len(a) else None)
+          def quote_map(q):
+           # Only unambiguous timestamp / valid continuous best bid-ask. No reordering by prices.
+           q=q.sort_values("time_ms").copy()
+           q=q[~q.time_ms.duplicated(keep=False)]
+           q=q[(q.ask_price_1_x10000>q.bid_price_1_x10000)&(q.bid_price_1_x10000>0)&(q.ask_volume_1>0)&(q.bid_volume_1>0)]
+           return q.reset_index(drop=True)
+          def pick(q,target):
+           t=q.time_ms.to_numpy();i=np.searchsorted(t,target,side="left")
+           if i>=len(t) or t[i]>=target+3000:return None
+           return q.iloc[i]
+          def mid(q):return (float(q.ask_price_1_x10000)+float(q.bid_price_1_x10000))/20000.
+          def depth(q,n):return sum(float(q[f"{s}_price_{j}_x10000"])*float(q[f"{s}_volume_{j}"])/10000 for j in range(1,n+1) for s in ["ask","bid"])
+          def band(q,sg):
+           s="ask" if sg>0 else "bid"
+           # Initial 5 actual prices, nonzero, ordered, distinct.
+           ps=[int(q[f"{s}_price_{i}_x10000"]) for i in range(1,6)]
+           vs=[int(q[f"{s}_volume_{i}"]) for i in range(1,6)]
+           if min(ps)<=0 or min(vs)<=0 or len(set(ps))!=5:return None
+           if ((sg>0 and ps!=sorted(ps)) or (sg<0 and ps!=sorted(ps,reverse=True))):return None
+           return tuple(ps),float(sum(vs))
+          def band_depth(q,sg,prices):
+           # Price-band anchored at t0. A price beyond the least competitive
+           # available quote is censored; a missing price inside the visible
+           # range or more competitive than current best has displayed zero.
+           s="ask" if sg>0 else "bid"
+           lv=[(int(q[f"{s}_price_{j}_x10000"]),int(q[f"{s}_volume_{j}"])) for j in range(1,11)]
+           if any(p<0 or v<0 for p,v in lv):return None
+           lv=[(p,v) for p,v in lv if p>0]
+           if not lv or len(set(p for p,v in lv))!=len(lv):return None
+           lp=[p for p,v in lv]
+           if (sg>0 and lp!=sorted(lp)) or (sg<0 and lp!=sorted(lp,reverse=True)):return None
+           worst=lp[-1]
+           if (sg>0 and max(prices)>worst) or (sg<0 and min(prices)<worst):return None
+           d=dict(lv)
+           return float(sum(d.get(p,0) for p in prices))
+          def prefix(s):
+           s=s.sort_values("time_s");sec=s.time_s.to_numpy();a=s[["b","s","u"]].to_numpy(float)
+           ps=np.vstack([np.zeros((1,3)),np.cumsum(a,axis=0)])
+           def f(t0,t1):
+            # Whole recorded seconds strictly between observed quote timestamps;
+            # exclude ambiguous boundary seconds.
+            l=np.searchsorted(sec,math.floor(t0/1000)+1,side="left")
+            h=np.searchsorted(sec,math.floor(t1/1000),side="left")
+            if h<=l:return None
+            b,s,u=ps[h]-ps[l];a=b+s+u
+            if a<=0:return None
+            lo=b-s-u;hi=b-s+u
+            return dict(b=float(b),s=float(s),u=float(u),amount=float(a),net=float(b-s),known=float(1-u/a),
+                sign=1 if lo>0 else (-1 if hi<0 else 0),lo=float(lo),hi=float(hi))
+           return f
+          def run(c,paths):
+           codes=",".join("'"+k+"'" for k in CODES)
+           # Projection and predicate pushdown. Do not scan beyond frozen ticker list.
+           for role in ["orders","trades","quotes"]:
+            for f in paths[role]:
+             schema=pq.ParquetFile(f).schema_arrow
+             emit("FDT06_SCHEMA",dict(role=role,path=Path(f).name,fields=schema.names))
+           c.execute(f"""create temp table orders as select ticker,time_ms,event_type,side,order_id,source_event_id
+              from read_parquet(?,hive_partitioning=false) where ticker in ({codes})""",[paths["orders"]])
+           c.execute(f"""create temp table tx as select ticker,time_s,tran_id,price_x10000,volume,side,buy_order_id,sale_order_id
+              from read_parquet(?,hive_partitioning=false) where ticker in ({codes})""",[paths["trades"]])
+           c.execute("""create temp table fills as select *,cast(price_x10000 as double)*cast(volume as double)/10000. notional
+             from tx where price_x10000>0 and volume>0 and buy_order_id>0 and sale_order_id>0""")
+           # Independently test the admitted records; cancellations not counted as submissions.
+           c.execute("""create temp table lookup as select ticker,order_id,count(*) n,min(time_ms) ot,
+              arg_min(side,time_ms) raw_side from orders where event_type='ADD' and order_id>0 group by 1,2""")
+           c.execute("""create temp table joined as select f.*,b.n bn,s.n sn,b.ot bt,s.ot st,b.raw_side bs,s.raw_side ss,
+              case when b.n=1 and s.n=1 and b.raw_side='B' and s.raw_side='S'
+                and b.ot < (cast(f.time_s as bigint)+1)*1000 and s.ot < (cast(f.time_s as bigint)+1)*1000
+                and b.ot>s.ot then 'B'
+              when b.n=1 and s.n=1 and b.raw_side='B' and s.raw_side='S'
+                and b.ot < (cast(f.time_s as bigint)+1)*1000 and s.ot < (cast(f.time_s as bigint)+1)*1000
+                and s.ot>b.ot then 'S' else 'U' end inferred
+              from fills f
+              left join lookup b on f.ticker=b.ticker and f.buy_order_id=b.order_id
+              left join lookup s on f.ticker=s.ticker and f.sale_order_id=s.order_id
+              where (f.time_s>=34200 and f.time_s<41400) or(f.time_s>=46800 and f.time_s<53820)""")
+           c.execute("""create temp table fdir as select *,
+              case when inferred='U' then 'U' when side in ('B','S') and side<>inferred then 'U' else inferred end dir
+              from joined""")
+           for x in c.execute("""select event_type,side,count(*) n from orders group by 1,2 order by 1,2""").df().to_dict("records"):
+            emit("FDT06_ORDER_CATEGORY",x)
+           for x in c.execute("""select side,inferred,count(*) n,
+              sum(case when bn=1 and sn=1 and bt<time_s*1000 and st<time_s*1000 then 1 else 0 end) prior_whole_second,
+              sum(notional) amount from joined group by 1,2 order by 1,2""").df().fillna(0).to_dict("records"):
+            emit("FDT06_SIDE_MATRIX",x)
+           tot=c.execute("""select ticker,count(*) fills,count(distinct tran_id) unique_ids,sum(volume) volume,
+             sum(notional) amount,min(price_x10000)/10000. low,max(price_x10000)/10000. high from fills group by 1""").df()
+           dqa=c.execute("""select ticker,count(*) n,sum((bn is not null and sn is not null)::int) linked,
+            sum((dir!='U')::int) known_n,sum(notional) amount,sum(case when dir='U' then notional else 0 end) unknown_amount
+            from fdir group by 1""").df()
+           # Snapshot data: only selected ticks, full 10 levels. 
+           cols=["ticker","time_ms","cumulative_volume","cumulative_value"]+[f"{s}_{k}_{j}"+("_x10000" if k=="price" else "") for s in ["ask","bid"] for k in ["price","volume"] for j in range(1,11)]
+           c.execute(f"""create temp table quotes as select {','.join(cols)} from read_parquet(?,hive_partitioning=false)
+           where ticker in ({codes})""",[paths["quotes"]])
+           c.execute("""create temp table flow_sec as select ticker,time_s,
+             sum(case when dir='B' then notional else 0 end) b,
+             sum(case when dir='S' then notional else 0 end) s,
+             sum(case when dir='U' then notional else 0 end) u
+             from fdir group by 1,2""")
+           meta=dict(fills=int(c.execute("select count(*) from fills").fetchone()[0]),orders=int(c.execute("select count(*) from orders").fetchone()[0]),
+              continuous=int(c.execute("select count(*) from joined").fetchone()[0]),quote_rows=int(c.execute("select count(*) from quotes").fetchone()[0]))
+           emit("FDT06_COUNTS",meta)
+           w=[];shock=[];coverage=[]
+           for code in CODES:
+            t=tot[tot.ticker==code];a=dqa[dqa.ticker==code]
+            q=c.execute("select * from quotes where ticker=? order by time_ms",[code]).df()
+            s=c.execute("select * from flow_sec where ticker=? order by time_s",[code]).df()
+            if len(t)!=1 or len(a)!=1 or q.empty or s.empty:
+             emit("FDT06_STOCK_GATE",dict(ticker=code,quartile=Q[code],status="MISSING_STREAM"));continue
+            t=t.iloc[0];a=a.iloc[0]
+            snap_last=q.iloc[-1];dup=int(q.time_ms.duplicated(keep=False).sum())
+            # A same-ticker transaction ID collision is not silently deduplicated.
+            ok=bool(t.fills==t.unique_ids and len(q)>0)
+            emit("FDT06_STOCK_GATE",dict(ticker=code,quartile=Q[code],status="PASS_INTERNAL" if ok else "DUPLICATE_TRADE_ID",
+                fills=int(t.fills),unique_ids=int(t.unique_ids),volume=float(t.volume),notional=float(t.amount),low=float(t.low),high=float(t.high),
+                continuous=int(a.n),linked=int(a.linked),known_n=int(a.known_n),unknown_fraction=float(a.unknown_amount/a.amount),
+                quotes=len(q),ambiguous_quote_rows=dup,snapshot_end_volume=int(snap_last.cumulative_volume),snapshot_end_value=int(snap_last.cumulative_value)))
+            if not ok:continue
+            q=quote_map(q);f=prefix(s)
+            counts=dict(starts=0,aligned=0,flow_quality=0,band_observed=0,depleted=0,eligible=0,five=0)
+            # Four quote endpoints: start; end 30sec shock; end 30sec recovery; 60sec future endpoint.
+            # Blocks are non-overlapping. All observed endpoints within 3s after fixed grid, same session.
+            for a0,a1 in [(34200000,41400000),(46800000,53820000)]:
+             for st0 in range(a0,a1-120000,120000):
+              counts["starts"]+=1
+              qs=[pick(q,st0+i) for i in (0,30000,60000,120000)]
+              if any(x is None for x in qs) or int(qs[-1].time_ms)>=a1:continue
+              counts["aligned"]+=1
+              x,y,z,v=qs
+              s0=f(x.time_ms,y.time_ms);s1=f(y.time_ms,z.time_ms)
+              if s0 is None or s1 is None or s0["known"]<.95 or s1["known"]<.95 or s0["sign"]==0:continue
+              counts["flow_quality"]+=1
+              sg=s0["sign"];b=band(x,sg)
+              if b is None:continue
+              ps,d0=b
+              d1=band_depth(y,sg,ps);d2=band_depth(z,sg,ps)
+              if d1 is None or d2 is None:continue
+              counts["band_observed"]+=1
+              if d0<=d1:continue
+              counts["depleted"]+=1
+              ratio=(d2-d1)/(d0-d1)
+              if not all(mid(e)>0 for e in qs):continue
+              counts["eligible"]+=1
+              shock.append(dict(code=code,quartile=Q[code],st=st0,side=sg,restored=float(np.clip(ratio,0,1)),
+                 group="full" if ratio>=1 else ("none" if ratio<=0 else "partial"),
+                 shock_pressure=sg*s0["net"]/s0["amount"],recovery_pressure=sg*s1["net"]/s1["amount"],
+                 shock_move=sg*1e4*math.log(mid(y)/mid(x)),recovery_move=sg*1e4*math.log(mid(z)/mid(y)),
+                 future_move=sg*1e4*math.log(mid(v)/mid(z)),d0=d0,shock_trade=s0["amount"],recovery_trade=s1["amount"]))
+             for st0 in range(a0,a1-300000,300000):
+              x=pick(q,st0);y=pick(q,st0+300000)
+              if x is None or y is None or int(y.time_ms)>=a1:continue
+              s0=f(x.time_ms,y.time_ms)
+              if s0 is None or s0["known"]<.95:continue
+              d1=depth(x,1);d5=depth(x,5)
+              if not(d1>0 and d5>=d1):continue
+              counts["five"]+=1
+              w.append(dict(code=code,quartile=Q[code],st=st0,amount=s0["amount"],net=s0["net"],lo=s0["lo"],hi=s0["hi"],sg=s0["sign"],y=1e4*math.log(mid(y)/mid(x)),d1=d1,d5=d5,spread=1e4*(x.ask_price_1_x10000-x.bid_price_1_x10000)/(mid(x)*10000)))
+            coverage.append(dict(code=code,**counts))
+            emit("FDT06_WINDOW_GATE",dict(ticker=code,**counts))
+           return w,shock,coverage,meta
+          def fit(X,y,group):
+           # One-day cross section; descriptive coefficients, no pseudo-IID inference.
+           d=pd.concat([X.reset_index(drop=True),pd.get_dummies(group.reset_index(drop=True).astype(str),drop_first=True,dtype=float)],axis=1)
+           Z=np.column_stack([np.ones(len(d)),d.to_numpy(float)])
+           b,_,rank,_=np.linalg.lstsq(Z,y,rcond=None)
+           return {str(k):fin(v) for k,v in zip(X.columns,b[1:1+len(X.columns)])}
+          def static(g,col):
+           if len(g)<20:return None
+           d=g.copy();med=d.groupby("code").amount.transform("median")
+           d["x"]=d.net/med;d["z"]=np.log(d[col]/d.groupby("code")[col].transform("median"));d["xz"]=d.x*d.z
+           d["activity"]=np.log(d.amount/med)
+           b=fit(d[["x","z","xz","activity","spread"]],d.y.to_numpy(),d[["code","st"]])
+           return dict(n=len(d),stocks=d.code.nunique(),slope=b["x"],interaction=b["xz"])
+          def analyze(w,shock,coverage,meta):
+           W=pd.DataFrame(w);S=pd.DataFrame(shock)
+           emit("FDT06_COVERAGE",dict(sample=120,stocks_with_windows=len(coverage),five_min=len(W),shock_events=len(S),
+               **{k:int(sum(v[k] for v in coverage)) for k in ["starts","aligned","flow_quality","band_observed","depleted","eligible"]}))
+           if W.empty or S.empty:
+            emit("FDT06_FINAL",dict(status="BLOCK_MEASUREMENT_COVERAGE",alpha_tested=False));return False
+           for label,g in [("all",W)]+[(f"Q{q}",W[W.quartile==q]) for q in range(1,5)]:
+            e=g[g.sg.ne(0)]
+            emit("FDT06_STATIC",dict(group=label,n=len(g),stocks=g.code.nunique(),depth1=static(g,"d1"),depth5=static(g,"d5"),
+                direction_clear=len(e),same=int((e.sg*e.y>0).sum()),opposite=int((e.sg*e.y<0).sum()),flat=int(e.y.eq(0).sum())))
+           # Primary comparison: future movement after recovery, not during recovery.
+           for label,g in [("all",S)]+[(f"Q{q}",S[S.quartile==q]) for q in range(1,5)]:
+            for kind in ["full","partial","none"]:
+             h=g[g.group==kind]
+             emit("FDT06_RECOVERY",dict(sample=label,recovery=kind,n=len(h),stocks=h.code.nunique(),
+                shock_bp=st(h.shock_move),recovery_bp=st(h.recovery_move),future_bp=st(h.future_move),
+                future_same=int(h.future_move.gt(0).sum()),future_opposite=int(h.future_move.lt(0).sum())))
+            # Stock and clock effects, controls observed before outcome.
+            if len(g)>50:
+             g=g.copy()
+             g["depth_ctl"]=np.log(g.d0/g.groupby("code").d0.transform("median"))
+             g["shock_activity"]=np.log(g.shock_trade/g.groupby("code").shock_trade.transform("median"))
+             g["recovery_activity"]=np.log(g.recovery_trade/g.groupby("code").recovery_trade.transform("median"))
+             co=fit(g[["restored","shock_pressure","recovery_pressure","shock_move","recovery_move","depth_ctl","shock_activity","recovery_activity"]],g.future_move.to_numpy(),g[["code","st","side"]])
+             emit("FDT06_RECOVERY_FIT",dict(sample=label,n=len(g),stocks=g.code.nunique(),coefficients=co))
+           # Equal-weight stock comparison, paired by direction, fixed shock-pressure tertile; no threshold optimization.
+           z=S.copy();z["shock_bin"]=np.minimum(2,np.floor(z.groupby("code").shock_pressure.rank(pct=True,method="average")*3)).astype(int)
+           cells=[]
+           for (code,side,bi),g in z.groupby(["code","side","shock_bin"]):
+            a=g[g.group=="full"];b=g[g.group=="none"]
+            if len(a) and len(b):cells.append(dict(code=code,diff=float(a.future_move.mean()-b.future_move.mean())))
+           if cells:
+            C=pd.DataFrame(cells);by=C.groupby("code").mean(numeric_only=True)
+            emit("FDT06_PAIRED",dict(cells=len(C),stocks=len(by),stock_equal_full_minus_none_bp=st(by["diff"]),negative_stock=int(by["diff"].lt(0).sum())))
+           emit("FDT06_FINAL",dict(status="PASS_MECHANISM_MEASUREMENT_ONLY",test_stocks=int(W.code.nunique()),shock_stocks=int(S.code.nunique()),
+             five_windows=len(W),depleted_shocks=len(S),alpha_tested=False,independent_daily_reconciled=False,aggressor_validated=False,
+             dates=[M["date"]],cutoff=M["cutoff"],**meta))
+           return True
+          def main():
+           paths={k:[] for k in ["orders","quotes","trades"]}
+           with ThreadPoolExecutor(max_workers=3) as ex:
+            for role,p in ex.map(fetch,M["files"]):paths[role].append(p)
+           c=duckdb.connect();c.execute("set threads=2");c.execute("set memory_limit='3GB'")
+           w,s,k,m=run(c,paths);c.close()
+           if not analyze(w,s,k,m):raise SystemExit(2)
+          if __name__=="__main__":main()
+          PY_END
+          python "$RUNNER_TEMP/fdt06.py"
