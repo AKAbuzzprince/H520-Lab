@@ -94,62 +94,85 @@ jobs:
                    measure="snapshot OFI proxy only; not aggressor or executable return"))
               return dict(code=code,date=day,valid_quotes=len(good),n=len(w),all_level_sizes_nonnegative=levels)
           
-          def l2_schema(f,p):
-              pf=pq.ParquetFile(p)
-              schema=pf.schema_arrow
-              emit("FDT_L2_SCHEMA",dict(file=f["path"],rows=pf.metadata.num_rows,fields=[{"name":x.name,"type":str(x.type)} for x in schema]))
-              lookup={x.name.lower().replace("_",""):x.name for x in schema}
-              def pick(*cands):
-                  for c in cands:
-                      if c in lookup:return lookup[c]
-              code=pick("code","ticker","symbol","instrument","securityid")
-              ts=pick("ts","timestamp","eventtime","datetime","tradetime","ordertime")
-              if code is None or ts is None:
-                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="missing recognized code/timestamp; schema-only"))
-                  return False
-              def qi(s):return '"'+s.replace('"','""')+'"'
-              db=duckdb.connect()
-              db.execute("set threads=2")
-              # Path is locally generated, no untrusted input. Use parameterized select.
-              ts_type=str(schema.field(ts).type)
-              if not ts_type.startswith(("int","uint")):
-                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="timestamp unit/schema not independently resolved",timestamp_type=ts_type));return False
-              bounds=db.execute(f"select min({qi(ts)}),max({qi(ts)}) from read_parquet(?)",[str(p)]).fetchone()
-              if not bounds[0] or not (COVERAGE_START<=bounds[0]<=bounds[1]<COVERAGE_END):
-                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="timestamp range inconsistent with documented 2026-05 coverage; no row analysis"));return False
-              # Restrict all actual row aggregation to two predeclared days, five symbols.
-              time_expr=f"cast(timezone('Asia/Shanghai',to_timestamp(cast({qi(ts)} as double)/1000)) as date)"
-              where=f"{qi(ts)}>=? and {qi(ts)}<? and {qi(code)} in ("+",".join(["?"]*len(CODES))+")"
-              price=pick("tradeprice","transactionprice","execprice","price","orderprice","priceX10000".lower())
-              qty=pick("tradevolume","tradeqty","transactionvolume","transactionqty","execqty","qty","volume","quantity","ordersize","orderqty","ordervolume","size")
-              side=pick("tradetype","transactiontype","eventtype","exectype","ordertype","side","bsflag","type")
-              seq=pick("sourceseq","tranid","transactionid","tradeid","applseqnum","seq","orderno","orderid")
-              extra=[]
-              if qty:extra.append(f"sum(try_cast({qi(qty)} as double)) raw_quantity")
-              if price:extra += [f"min(try_cast({qi(price)} as double)) raw_min_price",f"max(try_cast({qi(price)} as double)) raw_max_price"]
-              if price and qty:extra.append(f"sum(try_cast({qi(price)} as double)*try_cast({qi(qty)} as double)) raw_price_x_quantity")
-              if seq:extra.append(f"count(distinct {qi(seq)}) distinct_seq")
-              group=[qi(code),time_expr]
-              if side:
-                  n=db.execute(f"select count(distinct {qi(side)}) from read_parquet(?) where {where}",[str(p),START,END,*CODES]).fetchone()[0]
-                  if n<=32:group.append(qi(side))
-              query=f"select "+",".join(group)+",count(*) n"+(","+",".join(extra) if extra else "")+f" from read_parquet(?) where {where} group by "+",".join(str(i+1) for i in range(len(group)))+" order by 1,2"
-              result=db.execute(query,[str(p),START,END,*CODES]).df()
-              emit("FDT_L2_MAPPING",dict(file=f["path"],code=code,ts=ts,raw_price=price,raw_qty=qty,raw_category=side,raw_seq=seq,side_validated=False,units_validated=False))
-              # Aggregated counts/volume only. Categories not treated as aggressor or execution until verified.
-              for row in result.to_dict("records"):
-                  emit("FDT_L2_AGG",dict(file=f["path"],values=row))
-              emit("FDT_L2_AGG_GATE",dict(file=f["path"],group_count=len(result),status="RAW_CATEGORY_TOTALS_ONLY",aggressor_validated=False))
-              db.close()
-              return bool(len(result))
+          def l2_reconcile(paths):
+              """Exact schema observed in run 50634008410. No opaque units/direction assumed."""
+              conn=duckdb.connect()
+              conn.execute("set threads=2")
+              code_filter="code in ("+",".join(["?"]*len(CODES))+")"
+              begin=dt.datetime(2026,5,6,tzinfo=TZ)
+              end=dt.datetime(2026,5,8,tzinfo=TZ)
+              for name,file in (("sho","TickData/SHOrder.parquet"),("szo","TickData/SZOrder.parquet"),("tx","TickData/Transaction.parquet")):
+                  p=paths[file]
+                  schema=pq.ParquetFile(p).schema_arrow
+                  emit("FDT_L2_SCHEMA",dict(file=file,rows=pq.ParquetFile(p).metadata.num_rows,fields=[{"name":x.name,"type":str(x.type)} for x in schema]))
+                  base={"channel","message_number","code","time","price","volume"}
+                  required=base|({"buy_number","sell_number","deal_type"} if name=="tx" else {"direction","order_type"}|({"order_number"} if name=="sho" else set()))
+                  assert required<=set(schema.names) and str(schema.field("time").type)=="timestamp[ms, tz=UTC]",f"SCHEMA_CHANGED:{file}"
+                  # Only these frozen dates and codes are read into the experiment tables.
+                  conn.execute(f"""create temp table {name} as select *,
+                  cast(timezone('Asia/Shanghai', "time") as date) d
+                  from read_parquet(?) where "time">=? and "time"<? and {code_filter}""",[str(p),begin,end,*CODES])
+                  if name=="tx":
+                      qq="""select code,d,deal_type,count(*) n,sum(volume) raw_volume,
+                      sum(cast(price as double)*cast(volume as double)) raw_price_x_volume,
+                      min(price) min_price,max(price) max_price,
+                      sum(case when price>0 and volume>0 and buy_number>0 and sell_number>0 then 1 else 0 end) candidate_exec,
+                      sum(case when buy_number<=0 or buy_number is null or sell_number<=0 or sell_number is null then 1 else 0 end) one_side_missing,
+                      count(distinct (channel,message_number)) unique_message
+                      from tx group by 1,2,3 order by 1,2,3"""
+                  else:
+                      qq=f"""select code,d,direction,order_type,count(*) n,
+                      count(distinct (channel,message_number)) unique_message from {name} group by 1,2,3,4 order by 1,2,3,4"""
+                  for row in conn.execute(qq).df().to_dict("records"):emit("FDT_L2_CATEGORY",dict(file=file,values=row))
+              conn.execute("""create temp table fills as select *,
+                cast(timezone('Asia/Shanghai',"time") as time) tod
+                from tx where price>0 and volume>0 and buy_number>0 and sell_number>0""")
+              for row in conn.execute("""select code,d,count(*) n,count(distinct (channel,message_number)) unique_message,
+                sum(volume) candidate_volume,sum(cast(price as double)*cast(volume as double)) candidate_notional,
+                min(price) min_price,max(price) max_price
+                from fills group by 1,2 order by 1,2""").df().to_dict("records"):emit("FDT_EXECUTION_CANDIDATE",row)
+              # Exact observed order-number fields; direction codes are left raw.
+              # Orders may contain repeated IDs (cancels/updates); preserve these as ambiguity, do not deduplicate silently.
+              conn.execute("""create temp table lookup_orders as
+                select d,code,channel,order_number oid,count(*) occurrences,min("time") first_time,
+                arg_min(direction,"time") first_direction,count(distinct direction) distinct_dir
+                from sho group by 1,2,3,4
+                union all
+                select d,code,channel,message_number oid,count(*) occurrences,min("time") first_time,
+                arg_min(direction,"time") first_direction,count(distinct direction) distinct_dir
+                from szo group by 1,2,3,4""")
+              conn.execute("""create temp table pairs as
+                select f.*, b.occurrences b_n,s.occurrences s_n,b.first_time b_time,s.first_time s_time,
+                b.first_direction b_dir,s.first_direction s_dir,b.distinct_dir b_d,s.distinct_dir s_d
+                from fills f
+                left join lookup_orders b on f.d=b.d and f.code=b.code and f.channel=b.channel and f.buy_number=b.oid
+                left join lookup_orders s on f.d=s.d and f.code=s.code and f.channel=s.channel and f.sell_number=s.oid
+                where (tod>=TIME '09:30:00' and tod<TIME '11:30:00') or (tod>=TIME '13:00:00' and tod<TIME '14:57:00')""")
+              for row in conn.execute("""
+                select code,d,deal_type,count(*) n,sum(volume) volume,
+                sum((b_n is not null and s_n is not null)::int) both_order_ids_found,
+                sum((b_n=1 and s_n=1 and b_time<="time" and s_time<="time")::int) unique_orders_prior,
+                sum((b_n=1 and s_n=1 and b_time<="time" and s_time<="time" and b_time>s_time)::int) buy_later_order,
+                sum((b_n=1 and s_n=1 and b_time<="time" and s_time<="time" and s_time>b_time)::int) sell_later_order,
+                sum((b_n=1 and s_n=1 and b_time<="time" and s_time<="time" and s_time=b_time)::int) same_timestamp_unknown
+                from pairs group by 1,2,3 order by 1,2,3""").df().fillna(0).to_dict("records"):emit("FDT_ORDER_LINK",row)
+              for row in conn.execute("""
+                select substr(code,8) exchange,b_dir,s_dir,count(*) n
+                from pairs where b_n=1 and s_n=1 and b_time<="time" and s_time<="time"
+                group by 1,2,3 order by 1,2,3""").df().to_dict("records"):emit("FDT_RAW_DIRECTION_PAIR",row)
+              counts={name:int(conn.execute(f"select count(*) from {name}").fetchone()[0]) for name in ("sho","szo","tx","fills","pairs")}
+              emit("FDT_L2_COUNTS",counts)
+              conn.close()
+              return counts
           
-          res={"status":"SOURCE_PROBE_STARTED","alpha_tested":False,"aggressor_validated":False,"independent_daily_reconciled":False,"quote_days":[],"l2_aggregation":[]}
+          res={"status":"SOURCE_PROBE_STARTED","alpha_tested":False,"aggressor_validated":False,"independent_daily_reconciled":False,"quote_days":[],"l2_counts":{}}
           try:
+              paths={}
               for f in MANIFEST["files"]:
-                  p=fetch(f)
+                  p=fetch(f);paths[f["path"]]=p
                   if f["path"].startswith("L1_snapshot/"):res["quote_days"].append(quotes(f,p))
-                  else:res["l2_aggregation"].append(dict(file=f["path"],aggregated=l2_schema(f,p)))
-              res["status"]="PASS_SOURCE_READ_ONLY" if len(res["quote_days"])==10 and all(v["aggregated"] for v in res["l2_aggregation"]) else "BLOCK_SCHEMA_OR_COVERAGE"
+              res["l2_counts"]=l2_reconcile(paths)
+              res["status"]="PASS_SOURCE_AGGREGATION_ONLY" if len(res["quote_days"])==10 and all(res["l2_counts"].values()) else "BLOCK_DATA_COVERAGE"
           except Exception as e:
               res["status"]="BLOCK_SOURCE_RUN";res["error"]=type(e).__name__+":"+str(e)[:500]
           finally:
