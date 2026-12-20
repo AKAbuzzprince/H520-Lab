@@ -1,0 +1,259 @@
+name: FDT-05 depth and flow mechanism
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fdt-05-mechanism.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fdt-05-mechanism
+  cancel-in-progress: false
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '90'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Fixed sample test
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/manifest.json" <<'MANIFEST_END'
+          {"repo":"cooronxon/AShareTickData","revision":"cf50faff46a1118524c83b386f32e47d710441f4","files":[{"path":"L1_snapshot/2026-05-06/000651.XSHE.parquet","size":150213},{"path":"L1_snapshot/2026-05-06/001896.XSHE.parquet","size":181074},{"path":"L1_snapshot/2026-05-07/000651.XSHE.parquet","size":152766},{"path":"L1_snapshot/2026-05-07/001896.XSHE.parquet","size":182622},{"path":"L1_snapshot/2026-05-08/000651.XSHE.parquet","size":155717},{"path":"L1_snapshot/2026-05-08/001896.XSHE.parquet","size":177501},{"path":"L1_snapshot/2026-05-11/000651.XSHE.parquet","size":183185},{"path":"L1_snapshot/2026-05-11/001896.XSHE.parquet","size":178031},{"path":"L1_snapshot/2026-05-12/000651.XSHE.parquet","size":145861},{"path":"L1_snapshot/2026-05-12/001896.XSHE.parquet","size":177564},{"path":"L1_snapshot/2026-05-13/000651.XSHE.parquet","size":141862},{"path":"L1_snapshot/2026-05-13/001896.XSHE.parquet","size":184182},{"path":"L1_snapshot/2026-05-14/000651.XSHE.parquet","size":151659},{"path":"L1_snapshot/2026-05-14/001896.XSHE.parquet","size":180848},{"path":"L1_snapshot/2026-05-15/000651.XSHE.parquet","size":170496},{"path":"L1_snapshot/2026-05-15/001896.XSHE.parquet","size":182667},{"path":"L1_snapshot/2026-05-18/000651.XSHE.parquet","size":145570},{"path":"L1_snapshot/2026-05-18/001896.XSHE.parquet","size":175183},{"path":"L1_snapshot/2026-05-19/000651.XSHE.parquet","size":140372},{"path":"L1_snapshot/2026-05-19/001896.XSHE.parquet","size":131569},{"path":"L1_snapshot/2026-05-20/000651.XSHE.parquet","size":141716},{"path":"L1_snapshot/2026-05-20/001896.XSHE.parquet","size":172336},{"path":"L1_snapshot/2026-05-21/000651.XSHE.parquet","size":143078},{"path":"L1_snapshot/2026-05-21/001896.XSHE.parquet","size":138410},{"path":"L1_snapshot/2026-05-22/000651.XSHE.parquet","size":135202},{"path":"L1_snapshot/2026-05-22/001896.XSHE.parquet","size":184385},{"path":"L1_snapshot/2026-05-25/000651.XSHE.parquet","size":149982},{"path":"L1_snapshot/2026-05-25/001896.XSHE.parquet","size":182961},{"path":"L1_snapshot/2026-05-26/000651.XSHE.parquet","size":157677},{"path":"L1_snapshot/2026-05-26/001896.XSHE.parquet","size":180955},{"path":"L1_snapshot/2026-05-27/000651.XSHE.parquet","size":153885},{"path":"L1_snapshot/2026-05-27/001896.XSHE.parquet","size":182058},{"path":"L1_snapshot/2026-05-28/000651.XSHE.parquet","size":147021},{"path":"L1_snapshot/2026-05-28/001896.XSHE.parquet","size":176655},{"path":"L1_snapshot/2026-05-29/000651.XSHE.parquet","size":169211},{"path":"L1_snapshot/2026-05-29/001896.XSHE.parquet","size":183047},{"path":"TickData/SZOrder.parquet","size":130708901},{"path":"TickData/Transaction.parquet","size":332057898}],"dates":["2026-05-06","2026-05-07","2026-05-08","2026-05-11","2026-05-12","2026-05-13","2026-05-14","2026-05-15","2026-05-18","2026-05-19","2026-05-20","2026-05-21","2026-05-22","2026-05-25","2026-05-26","2026-05-27","2026-05-28","2026-05-29"],"codes":["000651.XSHE","001896.XSHE"]}
+          MANIFEST_END
+          cat > "$RUNNER_TEMP/fdt05.py" <<'PY_END'
+          """FDT-05 preregistered mechanism test, no raw output or alpha backtest."""
+          import datetime as dt, hashlib, json, os, math
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import duckdb, numpy as np, pandas as pd, pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download
+          MANIFEST = json.loads(Path(__file__).with_name("manifest.json").read_text())
+          DATES=MANIFEST["dates"]; CODES=MANIFEST["codes"]; TZ=ZoneInfo("Asia/Shanghai")
+          assert len(DATES)==18 and len(CODES)==2 and max(DATES)<="2026-09-24"
+          ROOT=Path(os.environ.get("RUNNER_TEMP","."))/"fdt05-raw";ROOT.mkdir(exist_ok=True)
+          def emit(k,v):
+              print(k+" "+json.dumps(v,ensure_ascii=False,default=str,allow_nan=False),flush=True)
+          def fetch(f):
+              p=Path(hf_hub_download(repo_id=MANIFEST["repo"],repo_type="dataset",filename=f["path"],revision=MANIFEST["revision"],local_dir=ROOT,token=False))
+              assert p.stat().st_size==f["size"],f"SIZE:{f['path']}"
+              with p.open("rb") as h: sha=hashlib.file_digest(h,"sha256").hexdigest()
+              emit("FDT05_SOURCE",dict(path=f["path"],size=f["size"],sha256=sha))
+              return f["path"],p
+          def minutes(a,b):return list(range(a,b,5))
+          STARTS=minutes(570,690)+minutes(780,895)
+          # Exact time alignment: quotes at start/end-3 seconds, trades strictly inside those endpoints.
+          def quote_window(q,st,en):
+              a=q[(q.sec>=st*60)&(q.sec<en*60)]
+              good=(a.bid1_price.gt(0)&a.ask1_price.gt(a.bid1_price)&a.bid1_size.gt(0)&a.ask1_size.gt(0))
+              grid=np.arange(st*60,(en*60),3)
+              if not(len(a)==len(grid) and good.all() and np.array_equal(a.sec.to_numpy(),grid)):return None
+              f=a.iloc[0];z=a.iloc[-1]
+              m0=float((f.bid1_price+f.ask1_price)/2);m1=float((z.bid1_price+z.ask1_price)/2)
+              d1=float(f.bid1_size*f.bid1_price+f.ask1_size*f.ask1_price)
+              # All top 5 displayed levels, zero means absent not missing.
+              d5=0.
+              for j in range(1,6):
+                  for s in ("bid","ask"):
+                      p=float(f[f"{s}{j}_price"]);v=float(f[f"{s}{j}_size"])
+                      if min(p,v)<0:return None
+                      d5+=p*v
+              if not(d5>=d1>0):return None
+              return dict(mid0=m0,mid1=m1,y=1e4*math.log(m1/m0),depth1=d1,depth5=d5,spread=1e4*(f.ask1_price-f.bid1_price)/m0)
+          
+          def read_quotes(p,day,code):
+              q=pd.read_parquet(p)
+              q["time"]=pd.to_datetime(q.ts,unit="ms",utc=True).dt.tz_convert(TZ)
+              assert q.code.eq(code).all() and q.time.dt.strftime("%Y-%m-%d").eq(day).all()
+              assert q.ts.is_monotonic_increasing and q.ts.is_unique and q.source_seq.is_monotonic_increasing
+              q["sec"]=(q.time.dt.hour*3600+q.time.dt.minute*60+q.time.dt.second+q.time.dt.microsecond/1e6)
+              return q
+          
+          def addflow(r):
+              a=float(r["amount"]);b=float(r["b"]);s=float(r["s"]);u=float(r["u"])
+              assert a>0 and abs(a-b-s-u)<max(.01,abs(a)*1e-10),"CONSERVATION"
+              lo=b-s-u;hi=b-s+u
+              return dict(amount=a,b=b,s=s,u=u,net=b-s,lower=lo,upper=hi,known=1-u/a,
+                          sign=1 if lo>0 else (-1 if hi<0 else 0))
+          
+          def per_day(c,paths,day):
+              start=dt.datetime.fromisoformat(day).replace(tzinfo=TZ)
+              end=start+dt.timedelta(days=1)
+              for name,path in [("szo","TickData/SZOrder.parquet"),("tx","TickData/Transaction.parquet")]:
+                  c.execute(f'''create or replace temp table {name} as
+                    select * from read_parquet(?) where "time">=? and "time"<? and code in (?,?)''',
+                    [str(paths[path]),start,end,*CODES])
+              c.execute('''create or replace temp table fills as
+                  select *,cast(timezone('Asia/Shanghai',"time") as time) tod
+                  from tx where price>0 and volume>0 and buy_number>0 and sell_number>0''')
+              totals=c.execute('''select code,count(*) n,count(distinct (channel,message_number)) unique_message,
+                  sum(volume) volume,sum(cast(price as double)*cast(volume as double)) amount
+                  from fills group by 1''').df()
+              assert set(totals.code)==set(CODES) and totals.n.eq(totals.unique_message).all(),"EXEC_ID_GATE"
+              c.execute('''create or replace temp table lookup as
+                  select code,channel,message_number oid,count(*) occurrences,min("time") first_time,
+                  arg_min(direction,"time") first_direction from szo group by 1,2,3''')
+              c.execute('''create or replace temp table fdir as
+                select f.*, cast(price as double)*cast(volume as double) notional,
+                 (epoch_ms(f."time")+8*3600000)%86400000 as ms,
+                 case when b.occurrences=1 and s.occurrences=1 and b.first_direction=1 and s.first_direction=2
+                  and b.first_time<=f."time" and s.first_time<=f."time" and b.first_time>s.first_time then 'B'
+                 when b.occurrences=1 and s.occurrences=1 and b.first_direction=1 and s.first_direction=2
+                  and b.first_time<=f."time" and s.first_time<=f."time" and b.first_time<s.first_time then 'S' else 'U' end side,
+                 (b.oid is not null and s.oid is not null) linked
+                 from fills f left join lookup b on f.code=b.code and f.channel=b.channel and f.buy_number=b.oid
+                 left join lookup s on f.code=s.code and f.channel=s.channel and f.sell_number=s.oid
+                 where (tod>=TIME '09:30:00' and tod<TIME '11:30:00') or (tod>=TIME '13:00:00' and tod<TIME '14:57:00')''')
+              qa=c.execute('''select code,count(*) n,count(distinct (channel,message_number)) unique_message,
+                 sum(linked::int) linked,sum((side!='U')::int) determined,
+                 sum(notional) amount,sum(case when side='U' then notional else 0 end) unknown_amount
+                 from fdir group by 1''').df()
+              assert set(qa.code)==set(CODES) and qa.n.eq(qa.unique_message).all()
+              agg="sum(notional) amount,sum(case when side='B' then notional else 0 end) b,sum(case when side='S' then notional else 0 end) s,sum(case when side='U' then notional else 0 end) u"
+              flow=c.execute(f'''select code,cast(floor(ms/300000)*5 as int) st,{agg}
+                  from fdir where ms%300000>0 and ms%300000<297000 and tod<TIME '14:55:00' group by 1,2''').df()
+              qrows=[];tails=[]
+              for code in CODES:
+                  q=read_quotes(paths[f"L1_snapshot/{day}/{code}.parquet"],day,code)
+                  qg=qa[qa.code.eq(code)].iloc[0];tot=totals[totals.code.eq(code)].iloc[0]
+                  emit("FDT05_DAY_GATE",dict(date=day,code=code,fills=int(tot.n),volume=float(tot.volume),notional=float(tot.amount),
+                       continuous=int(qg.n),both_linked=int(qg.linked),determined=int(qg.determined),
+                       unknown_fraction=float(qg.unknown_amount/qg.amount),snapshot_rows=len(q)))
+                  for row in flow[flow.code.eq(code)].to_dict("records"):
+                      st=int(row["st"])
+                      if st not in STARTS:continue
+                      z=quote_window(q,st,st+5)
+                      f=addflow(row)
+                      if z is not None:qrows.append(dict(date=day,code=code,st=st,session="AM" if st<690 else "PM",**z,**f))
+                  for name,st,en in [("tail",882,897),("open",570,575),("next25",575,600)]:
+                      z=quote_window(q,st,en)
+                      r=c.execute(f"select {agg} from fdir where code=? and ms>? and ms<?",
+                                  [code,st*60000,en*60000-3000]).df().iloc[0].to_dict()
+                      if z is not None and r["amount"] and np.isfinite(float(r["amount"])):
+                          tails.append(dict(date=day,code=code,name=name,**z,**addflow(r)))
+              return qrows,tails
+          
+          def finite(x):
+              return float(x) if np.isfinite(x) else None
+          
+          def stats(df,col):
+              if not len(df):return dict(n=0,mean=None,median=None)
+              return dict(n=len(df),mean=finite(df[col].mean()),median=finite(df[col].median()))
+          
+          def reg(g,depth="depth1",net="net",y="y"):
+              # Frozen retrospective normalization and within-stock/day/session comparisons.
+              # Pre-window depth (t=0); subsequent trade net amount, subsequent price response.
+              # The interaction coefficient is bps per 1 normalized signed-flow unit and
+              # 1 natural-log unit of depth. Negative = greater sensitivity in thinner quotes.
+              if len(g)<25:return None
+              d=g.copy();d["grp"]=d.code+"|"+d.date+"|"+d.session
+              by=d.groupby("grp")
+              scale=by.amount.transform("median")
+              ldepth=np.log(d[depth]/by[depth].transform("median"))
+              d["x"]=d[net]/scale
+              d["z"]=ldepth
+              d["xz"]=d.x*d.z
+              d["activity"]=np.log(d.amount/scale)
+              d["spread_ctl"]=d.spread
+              # Fixed effects for stock-day-session and common exact clock interval, no optimized slicing.
+              cols=["x","z","xz","activity","spread_ctl"]
+              vals=d[cols+[y]].to_numpy(float)
+              cat=pd.get_dummies(d[["grp","st"]].astype(str),drop_first=True,dtype=float).to_numpy()
+              X=np.column_stack([np.ones(len(d)),vals[:,:5],cat]);target=vals[:,5]
+              beta,_,rank,_=np.linalg.lstsq(X,target,rcond=None)
+              if rank<6:return None
+              pred=X@beta
+              return dict(n=len(d),days=d.date.nunique(),slope=finite(beta[1]),interaction=finite(beta[3]),
+                          r2=finite(1-np.sum((target-pred)**2)/np.sum((target-target.mean())**2)) if target.std()>0 else None)
+          
+          def analyze(w,t):
+              W=pd.DataFrame(w);T=pd.DataFrame(t);expected=18*2*47
+              good=W[W.known.ge(.95)].copy()
+              emit("FDT05_COVERAGE",dict(expected_windows=expected,quote_aligned_windows=len(W),direction_quality_windows=len(good),
+                  robust_sign_windows=int(good.sign.ne(0).sum()),quote_aligned_cross_windows=len(T),pilot_dates=DATES[:2],test_dates=DATES[2:]))
+              G=good[good.date.isin(DATES[2:])].copy()
+              # Next-window response measured only within the same session; no bridging gaps.
+              nxt=good[["date","code","st","mid1","known","sign","net","depth1"]].copy();nxt.st-=5
+              nxt=nxt.rename(columns={"mid1":"next_mid1","known":"next_known","sign":"next_sign","net":"next_net","depth1":"next_depth1"})
+              G=G.merge(nxt,on=["date","code","st"],how="left",validate="one_to_one")
+              G["next_y"]=1e4*np.log(G.next_mid1/G.mid1)
+              G["signed_y"]=G.sign*G.y
+              G["signed_next_y"]=G.sign*G.next_y
+              for label,g in [("test_all",G),("first_half",G[G.date.isin(DATES[2:10])]),("second_half",G[G.date.isin(DATES[10:])])]+[(x,G[G.code.eq(x)]) for x in CODES]:
+                  emit("FDT05_IMPACT",dict(group=label,primary=reg(g),depth5=reg(g,depth="depth5"),net_low=reg(g,net="lower"),net_high=reg(g,net="upper"),
+                    next_window=reg(g.dropna(subset=["next_y"]),y="next_y"),
+                    directional_windows=int(g.sign.ne(0).sum()),opposite_response=int((g.sign*g.y<0).sum()),
+                    same_response=int((g.sign*g.y>0).sum()),flat_response=int((g.sign.ne(0)&g.y.eq(0)).sum())))
+              # Matched descriptive direction response: split pre-depth by stock/day/session median.
+              # Compare thin vs thick within fixed net magnitude tertiles and trade side.
+              z=G[G.sign.ne(0)].copy()
+              gr=["code","date","session"];by=z.groupby(gr)
+              z["thin"]=z.depth1.lt(by.depth1.transform("median"))
+              z["shock_bin"]=np.minimum(2,np.floor(by.net.transform(lambda x:x.abs().rank(pct=True,method="average"))*3)).astype(int)
+              cells=[]
+              for key,g in z.groupby(gr+["sign","shock_bin"]):
+                  thin=g[g.thin];thick=g[~g.thin]
+                  if len(thin) and len(thick):
+                      cells.append(dict(date=key[1],code=key[0],n=len(g),diff=float(thin.signed_y.mean()-thick.signed_y.mean()),
+                        thin=float(thin.signed_y.mean()),thick=float(thick.signed_y.mean())))
+              C=pd.DataFrame(cells)
+              if len(C):
+                  for label,c in [("all",C)]+[(x,C[C.code.eq(x)]) for x in CODES]:
+                      emit("FDT05_MATCHED",dict(group=label,cells=len(c),windows=int(c.n.sum()),thin_bp=stats(c,"thin"),thick_bp=stats(c,"thick"),
+                           thin_minus_thick_bp=stats(c,"diff"),positive_cells=int(c["diff"].gt(0).sum())))
+              # Cross-day: solely new days, adjacent dates in fixed source calendar, never skip missing dates.
+              cross=[]
+              for i in range(2,len(DATES)-1):
+                  da,db=DATES[i],DATES[i+1]
+                  for code in CODES:
+                      a=T[(T.date==da)&(T.code==code)&(T.name=="tail")&(T.known>=.95)&T.sign.ne(0)]
+                      b=T[(T.date==db)&(T.code==code)&(T.name=="open")&(T.known>=.95)]
+                      c=T[(T.date==db)&(T.code==code)&(T.name=="next25")&(T.known>=.95)]
+                      if (len(a),len(b),len(c))!=(1,1,1):continue
+                      a=a.iloc[0];b=b.iloc[0];c=c.iloc[0];sg=a.sign
+                      cross.append(dict(code=code,date=da,responsive=bool(sg*a.y>0),tail_direction=int(sg),
+                          tail_signed_bp=float(sg*a.y),open_signed_bp=float(sg*b.y),next25_signed_bp=float(sg*c.y),
+                          open_to_10_signed_bp=float(sg*1e4*math.log(c.mid1/b.mid0)),overnight_continuous_gap_signed_bp=float(sg*1e4*math.log(b.mid0/a.mid1)),
+                          open_same=bool(b.sign==sg),open_reverse=bool(b.sign==-sg),next25_same=bool(c.sign==sg),next25_reverse=bool(c.sign==-sg)))
+              K=pd.DataFrame(cross)
+              if len(K):
+                  for label,k in [("all",K),("responsive",K[K.responsive]),("nonresponsive",K[~K.responsive])]:
+                      emit("FDT05_T1",dict(group=label,n=len(k),open_same=int(k.open_same.sum()),open_reverse=int(k.open_reverse.sum()),
+                         next25_same=int(k.next25_same.sum()),next25_reverse=int(k.next25_reverse.sum()),
+                         tail_signed_bp=stats(k,"tail_signed_bp"),open_signed_bp=stats(k,"open_signed_bp"),
+                         next25_signed_bp=stats(k,"next25_signed_bp"),open_to_10_signed_bp=stats(k,"open_to_10_signed_bp"),
+                         overnight_continuous_gap_signed_bp=stats(k,"overnight_continuous_gap_signed_bp")))
+              # Day-level variation (not iid trade-level inference).
+              for day,g in G.groupby("date"):
+                  emit("FDT05_TEST_DAY",dict(date=day,windows=len(g),fit=reg(g)))
+              return dict(test_windows=len(G),test_days=G.date.nunique(),test_stocks=G.code.nunique(),cross_day_events=len(cross))
+          
+          def main():
+              with ThreadPoolExecutor(max_workers=4) as ex:paths=dict(ex.map(fetch,MANIFEST["files"]))
+              c=duckdb.connect();c.execute("set threads=2");c.execute("set memory_limit='3GB'")
+              for name in ["TickData/SZOrder.parquet","TickData/Transaction.parquet"]:
+                  p=paths[name];pf=pq.ParquetFile(p)
+                  assert str(pf.schema_arrow.field("time").type)=="timestamp[ms, tz=UTC]"
+                  emit("FDT05_SCHEMA",dict(path=name,rows=pf.metadata.num_rows,fields=pf.schema_arrow.names))
+              w=[];t=[]
+              for day in DATES:
+                  a,b=per_day(c,paths,day);w.extend(a);t.extend(b)
+              c.close()
+              res=analyze(w,t)
+              emit("FDT05_FINAL",dict(status="PASS_MECHANISM_MEASUREMENT_ONLY" if res["test_days"]==16 and res["test_stocks"]==2 else "BLOCK_COVERAGE",
+                  alpha_tested=False,independent_daily_reconciled=False,aggressor_validated=False,cutoff="2026-09-24",**res))
+              if res["test_days"]!=16 or res["test_stocks"]!=2:raise SystemExit(2)
+          if __name__=="__main__":main()
+          PY_END
+          python "$RUNNER_TEMP/fdt05.py"
