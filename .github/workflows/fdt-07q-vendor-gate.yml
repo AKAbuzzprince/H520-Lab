@@ -1,0 +1,105 @@
+name: FDT-07Q independent vendor label consistency
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fdt-07q-vendor-gate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fdt-07q-vendor-gate
+  cancel-in-progress: false
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Cross-source fixed May sample
+        run: |
+          cat > "$RUNNER_TEMP/manifest.json" <<'MANIFEST_END'
+          {"dates":["2026-05-12","2026-05-13"],"codes":["000651.XSHE","001896.XSHE"],"files":[{"role":"ph","repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","date":"2026-05-12","path":"data/l2_trades/trade_date=2026-05-12/code_prefix=00/part-00000.parquet","size":387580338},{"role":"ph","repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","date":"2026-05-12","path":"data/l2_trades/trade_date=2026-05-12/code_prefix=00/part-00001.parquet","size":137560171},{"role":"ph","repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","date":"2026-05-13","path":"data/l2_trades/trade_date=2026-05-13/code_prefix=00/part-00000.parquet","size":305187908},{"role":"ph","repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","date":"2026-05-13","path":"data/l2_trades/trade_date=2026-05-13/code_prefix=00/part-00001.parquet","size":203747629},{"role":"co_szo","repo":"cooronxon/AShareTickData","revision":"cf50faff46a1118524c83b386f32e47d710441f4","path":"TickData/SZOrder.parquet","size":130708901},{"role":"co_tx","repo":"cooronxon/AShareTickData","revision":"cf50faff46a1118524c83b386f32e47d710441f4","path":"TickData/Transaction.parquet","size":332057898}],"cutoff":"2026-09-24"}
+          MANIFEST_END
+          cat > "$RUNNER_TEMP/fdt07qa.py" <<'PY_END'
+          import json,hashlib,datetime as dt,os
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          from zoneinfo import ZoneInfo
+          import duckdb,numpy as np,pandas as pd,pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download
+          M=json.loads(Path(__file__).with_name("manifest.json").read_text());ROOT=Path(os.environ.get("RUNNER_TEMP","."))/"fdt07qa-raw";ROOT.mkdir(exist_ok=True);TZ=ZoneInfo("Asia/Shanghai")
+          assert max(M["dates"])<=M["cutoff"]
+          def emit(k,v):print(k+" "+json.dumps(v,default=str,allow_nan=False),flush=True)
+          def fetch(f):
+           p=Path(hf_hub_download(repo_id=f["repo"],repo_type="dataset",revision=f["revision"],filename=f["path"],local_dir=ROOT/f["role"],token=False))
+           assert p.stat().st_size==f["size"]
+           with p.open("rb") as h:sha=hashlib.file_digest(h,"sha256").hexdigest()
+           emit("FDT07QA_FILE",dict(role=f["role"],path=f["path"],size=f["size"],sha256=sha,rows=pq.ParquetFile(p).metadata.num_rows))
+           return f,str(p)
+          def fin(x):return float(x) if np.isfinite(x) else None
+          def main():
+           with ThreadPoolExecutor(max_workers=3) as e:paths=list(e.map(fetch,M["files"]))
+           c=duckdb.connect();c.execute("set threads=2");c.execute("set memory_limit='3GB'")
+           totals=[]
+           for day in M["dates"]:
+            a=dt.datetime.fromisoformat(day).replace(tzinfo=TZ);b=a+dt.timedelta(days=1)
+            op=next(p for f,p in paths if f["role"]=="co_szo");tp=next(p for f,p in paths if f["role"]=="co_tx")
+            ph=[p for f,p in paths if f["role"]=="ph" and f["date"]==day];assert ph
+            c.execute("""create or replace temp table orders as select * from read_parquet(?) where "time">=? and "time"<? and code in (?,?)""",[op,a,b,*M["codes"]])
+            c.execute("""create or replace temp table tx as select * from read_parquet(?) where "time">=? and "time"<? and code in (?,?) and price>0 and volume>0 and buy_number>0 and sell_number>0""",[tp,a,b,*M["codes"]])
+            c.execute("""create or replace temp table lu as select code,channel,message_number oid,count(*) n,min("time") ot,arg_min(direction,"time") ds from orders group by 1,2,3""")
+            c.execute("""create or replace temp table co as select substr(f.code,1,6) ticker,cast(floor(((epoch_ms(f."time")+8*3600000)%86400000)/1000) as integer) sec,
+            cast(f.price*10000 as bigint) px,cast(f.volume as bigint) volume,f.buy_number buy_id,f.sell_number sell_id,f.message_number tran_id,
+            case when b.n=1 and s.n=1 and b.ds=1 and s.ds=2 and b.ot<=f."time" and s.ot<=f."time" and b.ot>s.ot then 'B'
+            when b.n=1 and s.n=1 and b.ds=1 and s.ds=2 and b.ot<=f."time" and s.ot<=f."time" and b.ot<s.ot then 'S' else 'U' end dir
+            from tx f left join lu b on b.code=f.code and b.channel=f.channel and b.oid=f.buy_number
+            left join lu s on s.code=f.code and s.channel=f.channel and s.oid=f.sell_number""")
+            c.execute("""create or replace temp table ph as select ticker,time_s sec,price_x10000 px,volume,buy_order_id buy_id,sale_order_id sell_id,tran_id,
+            case when upper(trim(side)) in ('B','S') then upper(trim(side)) else 'U' end dir
+            from read_parquet(?,hive_partitioning=false) where ticker in ('000651','001896') and price_x10000>0 and volume>0 and buy_order_id>0 and sale_order_id>0""",[ph])
+            for name in ["co","ph"]:
+             for r in c.execute(f"""select ticker,count(*) n,sum(volume) volume,sum(cast(px as double)*volume/10000) amount from {name} group by ticker""").df().to_dict("records"):
+              emit("FDT07QA_TOTAL",dict(date=day,source=name,**r))
+            # Continuous only. No auction directional inference.
+            where="((sec>=34200 and sec<41400) or(sec>=46800 and sec<53820))"
+            for name in ["co","ph"]:
+             c.execute(f"""create or replace temp table {name}5 as select ticker,cast(floor(sec/300)*300 as integer) st,
+               count(*) n,sum(volume) volume,sum(cast(px as double)*volume/10000) amount,
+               sum(case when dir='B' then cast(px as double)*volume/10000 else 0 end) B,
+               sum(case when dir='S' then cast(px as double)*volume/10000 else 0 end) S,
+               sum(case when dir='U' then cast(px as double)*volume/10000 else 0 end) U
+               from {name} where {where} and sec<53700 group by 1,2""")
+            a0=c.execute("select * from co5").df();b0=c.execute("select * from ph5").df()
+            w=a0.merge(b0,on=["ticker","st"],how="outer",suffixes=("_co","_ph"),validate="one_to_one")
+            v=w[w.volume_co.eq(w.volume_ph)&((w.amount_co-w.amount_ph).abs()<np.maximum(.01,w.amount_co*1e-10))].copy()
+            for src in ["co","ph"]:
+             v[f"lo_{src}"]=(v[f"B_{src}"]-v[f"S_{src}"]-v[f"U_{src}"])/v[f"amount_{src}"]
+             v[f"hi_{src}"]=(v[f"B_{src}"]-v[f"S_{src}"]+v[f"U_{src}"])/v[f"amount_{src}"]
+             v[f"sign_{src}"]=np.where(v[f"lo_{src}"]>0,1,np.where(v[f"hi_{src}"]<0,-1,0))
+            v["overlap"]=(v.lo_co<=v.hi_ph+1e-10)&(v.lo_ph<=v.hi_co+1e-10)
+            v["both_definite"]=v.sign_co.ne(0)&v.sign_ph.ne(0)
+            for k,g in v.groupby("ticker"):
+             emit("FDT07QA_WINDOWS",dict(date=day,ticker=k,expected=47,matched_volume_amount=len(g),compatible_intervals=int(g.overlap.sum()),both_definite=int(g.both_definite.sum()),same_definite=int((g.both_definite&g.sign_co.eq(g.sign_ph)).sum())))
+            keys="ticker,sec,px,volume,buy_id,sell_id"
+            for name in ["co","ph"]:
+             c.execute(f"""create or replace temp table {name}u as select {keys},count(*) n,any_value(dir) dir,any_value(tran_id) tran_id from {name} where {where} group by {keys}""")
+            join=c.execute("""select b.ticker,count(*) n,sum((b.tran_id=a.tran_id)::int) same_trade_id,sum((a.dir in ('B','S') and b.dir in ('B','S'))::int) comparable,sum((a.dir in ('B','S') and b.dir in ('B','S') and a.dir=b.dir)::int) agree,sum(cast(b.px as double)*b.volume/10000) amount
+             from cou a join phu b using(ticker,sec,px,volume,buy_id,sell_id) where a.n=1 and b.n=1 group by 1""").df()
+            denom=c.execute(f"""select ticker,count(*) n,sum(cast(px as double)*volume/10000) amount from ph where {where} group by 1""").df()
+            for r in denom.merge(join,on="ticker",suffixes=("_ph","_match"),how="left").fillna(0).to_dict("records"):
+             emit("FDT07QA_MATCH",dict(date=day,**r));totals.append(r)
+           c.close();z=pd.DataFrame(totals)
+           emit("FDT07QA_FINAL",dict(status="PASS_CROSS_SOURCE_MEASUREMENT_COMPARISON_ONLY",stockdays=len(z),ph_continuous=int(z.n_ph.sum()),matched_unique=int(z.n_match.sum()),comparable=int(z.comparable.sum()),agree=int(z.agree.sum()),same_trade_id=int(z.same_trade_id.sum()),
+             raw_redistributed=False,aggressor_validated=False,source_note="same exchange feed may share upstream origin; only two dates/two stocks; vendor consistency not ground truth"))
+          if __name__=="__main__":main()
+          PY_END
+          python "$RUNNER_TEMP/fdt07qa.py"
