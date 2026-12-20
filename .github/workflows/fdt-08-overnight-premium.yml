@@ -1,0 +1,332 @@
+name: FDT-08 overnight premium and price response
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fdt-08-overnight-premium.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: fdt-08-overnight-premium
+  cancel-in-progress: false
+jobs:
+  mechanism:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      PYTHONUNBUFFERED: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Load fixed independent daily reference
+        uses: actions/download-artifact@v4
+        with:
+          name: gain-repair01-ma-dev
+          run-id: 49853793502
+          github-token: ${{ github.token }}
+          path: daily_ref
+      - name: Install public dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Frozen 18-period long-only proxy measurement
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/manifest.json" <<'MANIFEST_END'
+          {"repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","cutoff":"2026-09-24","pairs":[{"t":"2026-04-01","t1":"2026-04-02"},{"t":"2026-04-21","t1":"2026-04-22"},{"t":"2026-04-28","t1":"2026-04-29"},{"t":"2026-05-06","t1":"2026-05-07"},{"t":"2026-05-20","t1":"2026-05-21"},{"t":"2026-05-28","t1":"2026-05-29"},{"t":"2026-06-03","t1":"2026-06-04"},{"t":"2026-06-10","t1":"2026-06-11"},{"t":"2026-06-24","t1":"2026-06-25"},{"t":"2026-07-01","t1":"2026-07-02"},{"t":"2026-07-08","t1":"2026-07-09"},{"t":"2026-07-29","t1":"2026-07-30"},{"t":"2026-08-04","t1":"2026-08-05"},{"t":"2026-08-19","t1":"2026-08-20"},{"t":"2026-08-27","t1":"2026-08-28"},{"t":"2026-09-02","t1":"2026-09-03"},{"t":"2026-09-09","t1":"2026-09-10"},{"t":"2026-09-23","t1":"2026-09-24"}],"rule":"18 prospectively frozen disjoint date pairs; 3 per month Apr-Sep; exclude FDT07 dates and the two FDT05Q tickers; 4 x 100 prior-day active non-ST SZ mainboard by prior turnover quartile SHA256; data availability metadata only; no post-cutoff raw; no parameter search","train_pairs":6,"selection_fraction":0.2,"friction_bp":[20,40,60],"primary":"long-only next-day 09:30-09:35 VWAP / T day 14:50-14:55 VWAP (observed reference, not fills)","input":"T 14:20-14:50 six consecutive five-minute bars, exact no feature after 14:50; turnover-normalized signed flow impact slope through origin","model":"A price/volume, B A+flow, C A+impact, D A+flow+impact+fixed interaction; chronological OLS; top quintile defined before outcomes; missing outcomes reported"}
+          MANIFEST_END
+          cat > "$RUNNER_TEMP/fdt08.py" <<'PY_END'
+          """FDT08 frozen long-only overnight premium proxy; no actual execution."""
+          import json,hashlib,math,os,shutil,sys
+          from pathlib import Path
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np,pandas as pd,duckdb,pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download, HfApi
+          M=json.loads(Path(__file__).with_name("manifest.json").read_text())
+          assert len(M["pairs"])==18 and all(p["t"]<p["t1"]<=M["cutoff"] for p in M["pairs"])
+          REF_HASH="46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0"
+          ROOT=Path(os.environ.get("RUNNER_TEMP","."))/"fdt08-raw";ROOT.mkdir(exist_ok=True)
+          def emit(k,v):print(k+" "+json.dumps(v,default=str,allow_nan=False),flush=True)
+          def fin(x):return float(x) if np.isfinite(x) else None
+          def stats(x):
+           a=np.asarray(x,dtype=float);a=a[np.isfinite(a)]
+           return dict(n=len(a),mean=fin(a.mean()) if len(a) else None,median=fin(np.median(a)) if len(a) else None)
+          def fetch(f):
+           p=Path(hf_hub_download(repo_id=M["repo"],repo_type="dataset",revision=M["revision"],filename=f["path"],local_dir=ROOT/f["date"],token=False))
+           assert p.stat().st_size==f["size"]
+           with p.open("rb") as h:sha=hashlib.file_digest(h,"sha256").hexdigest()
+           pf=pq.ParquetFile(p)
+           req={"ticker","time_s","tran_id","price_x10000","volume","side","buy_order_id","sale_order_id"}
+           assert req<=set(pf.schema_arrow.names),str(pf.schema_arrow)
+           emit("FDT08_FILE",dict(date=f["date"],path=f["path"],size=f["size"],sha256=sha,rows=pf.metadata.num_rows))
+           return str(p)
+          def select(c,ref,pair):
+           t=pair["t"];t1=pair["t1"]
+           cal=c.execute("select distinct d from read_parquet(?) where d between cast(? as date)-interval '14 day' and cast(? as date)+interval '0 day' order by d",[ref,t,t1]).df().d.astype(str).tolist()
+           assert t in cal and t1 in cal and cal.index(t1)==cal.index(t)+1
+           prev=cal[cal.index(t)-1]
+           r=c.execute("""select substr(code,4) ticker,amt prior_amount from read_parquet(?) where d=cast(? as date) and regexp_full_match(code,'sz[.]00[0-3][0-9]{3}') and ts=1 and st=0 and amt>0 and code not in ('sz.000651','sz.001896') order by amt,code""",[ref,prev]).df()
+           assert r.ticker.is_unique and len(r)>=400
+           r["quartile"]=pd.qcut(r.prior_amount.rank(method="first"),4,labels=False)+1
+           r["key"]=r.ticker.map(lambda x:hashlib.sha256(("FDT08-FROZEN-"+t+"-"+x).encode()).hexdigest())
+           s=r.sort_values("key").groupby("quartile").head(100).sort_values(["quartile","ticker"])
+           assert len(s)==400 and s.ticker.is_unique
+           emit("FDT08_SELECTION",dict(t=t,t1=t1,prior=prev,eligible=len(r),n=len(s),quartiles={str(k):int(v) for k,v in s.groupby("quartile").size().items()},selection_sha256=hashlib.sha256(",".join(s.ticker).encode()).hexdigest()))
+           refdays=c.execute("""select substr(code,4) ticker,cast(d as varchar) date,vol,amt,hi,lo,cl,op,pc,ts,st from read_parquet(?) where d in (cast(? as date),cast(? as date)) and regexp_full_match(code,'sz[.]00[0-3][0-9]{3}')""",[ref,t,t1]).df()
+           return s,refdays
+          WINS={**{f"b{i}":(51600+300*i,51900+300*i) for i in range(6)},"entry":(53400,53700),"closeauction":(53820,54001),"openauction":(33900,34200),"open5":(34200,34500),"next25":(34500,36000)}
+          def get_day(c,s,refdays,date,role):
+           assert date<=M["cutoff"]
+           fs=[dict(date=date,path=f.path,size=f.size) for f in HfApi().list_repo_tree(M["repo"],repo_type="dataset",revision=M["revision"],path_in_repo=f"data/l2_trades/trade_date={date}/code_prefix=00",recursive=False,token=False) if f.path.endswith(".parquet")];assert fs
+           with ThreadPoolExecutor(max_workers=2) as e:paths=list(e.map(fetch,fs))
+           tickers=",".join("'"+x+"'" for x in s.ticker)
+           # Positive-price, positive-volume executions with two order ids; no silent deduplication.
+           c.execute(f"""create or replace temp table fills as select ticker,time_s,tran_id,cast(price_x10000 as double)/10000. price,volume,upper(trim(coalesce(side,''))) side,cast(price_x10000 as double)*cast(volume as double)/10000. amount
+            from read_parquet(?,hive_partitioning=false)
+            where ticker in ({tickers}) and price_x10000>0 and volume>0 and buy_order_id>0 and sale_order_id>0""",[paths])
+           qa=c.execute("""select ticker,count(*) fills,count(distinct tran_id) ids,sum(volume) volume,sum(amount) amount,min(price) low,max(price) high,
+           sum(case when side='B' then 1 else 0 end) b_count,sum(case when side='S' then 1 else 0 end) s_count,sum(case when side not in ('B','S') then 1 else 0 end) u_count,
+           min(time_s) min_sec,max(time_s) max_sec from fills group by 1""").df()
+           ref=refdays[refdays.date.eq(date)]
+           gate=s[["ticker","quartile"]].merge(qa,on="ticker",how="left",validate="one_to_one").merge(ref,on="ticker",how="left",validate="one_to_one")
+           gate["found"]=gate.fills.notna();gate["ref_found"]=gate.vol.notna()&gate.ts.eq(1)&gate.amt.gt(0)
+           gate["unique"]=gate.fills.eq(gate.ids)
+           gate["volume_match"]=gate.volume.eq(gate.vol)
+           gate["amount_err_pct"]=(gate.amount/gate.amt-1).abs()*100
+           gate["amount_match"]=gate.amount_err_pct.le(.01)
+           gate["price_match"]=(gate.low-gate.lo).abs().le(.010001)&(gate.high-gate.hi).abs().le(.010001)
+           gate["pass"]=gate.found & gate.ref_found & gate.unique & gate.volume_match & gate.amount_match & gate.price_match
+           for label,g in [("all",gate)]+[(str(k),gate[gate.quartile.eq(k)]) for k in range(1,5)]:
+            emit("FDT08_DAY_QA",dict(date=date,role=role,quartile=label,expected=len(g),found=int(g.found.sum()),ref_active=int(g.ref_found.sum()),unique=int((g.found&g.unique).sum()),volume_match=int(g.volume_match.sum()),amount_match=int(g.amount_match.sum()),price_match=int(g.price_match.sum()),pass_count=int(g["pass"].sum()),fills=int(g.fills.fillna(0).sum()),strict_pass_fills=int(g.loc[g["pass"],"fills"].sum()),vendor_b=int(g.b_count.fillna(0).sum()),vendor_s=int(g.s_count.fillna(0).sum()),vendor_unknown=int(g.u_count.fillna(0).sum()),max_pass_amount_err_pct=fin(g.loc[g["pass"],"amount_err_pct"].max()) if g["pass"].any() else None))
+           pass_codes=gate.loc[gate["pass"],"ticker"].tolist()
+           win_names=[*[f"b{i}" for i in range(6)],"entry","closeauction"] if role=="T" else ["openauction","open5","next25","closeauction"]
+           case="case "+" ".join(f"when time_s>={WINS[k][0]} and time_s<{WINS[k][1]} then '{k}'" for k in win_names)+" else null end"
+           windows=c.execute(f"""with g as (select *,{case} as win from fills)
+           select ticker,win,count(*) n,sum(amount) amount,
+           sum(case when side='B' then amount else 0 end) B,
+           sum(case when side='S' then amount else 0 end) S,
+           sum(case when side not in ('B','S') then amount else 0 end) U,
+           sum(volume) volume,min(time_s) first_sec,max(time_s) last_sec,
+           arg_min(price,(time_s,tran_id)) p0,arg_max(price,(time_s,tran_id)) p1,count(distinct price) prices
+           from g where win is not null group by 1,2""").df()
+           windows=windows[windows.ticker.isin(pass_codes)].copy()
+           windows["conservation"]=(windows.amount-(windows.B+windows.S+windows.U)).abs().le(np.maximum(1e-5,windows.amount.abs()*1e-10))
+           assert windows.conservation.all()
+           # Only use the frozen, audited selected data. Delete full raw files immediately after aggregation.
+           c.execute("drop table fills")
+           shutil.rmtree(ROOT/date,ignore_errors=True)
+           return gate,windows
+          def price_quality(w,name):
+           if w is None:return False
+           a,b=WINS[name]
+           return bool(w.amount>0 and w.p0>0 and w.p1>0 and w.first_sec<a+30 and w.last_sec>=b-30)
+          def pressure(w):
+           if w is None or w.amount<=0:return None
+           a=float(w.amount);b=float(w.B);s=float(w.S);u=float(w.U)
+           return dict(center=(b-s)/a,lo=(b-s-u)/a,hi=(b-s+u)/a,known=1-u/a)
+          
+          def logbp(p1,p0):return 1e4*math.log(float(p1)/float(p0))
+          def vw(w):return float(w.amount/w.volume)
+          def ret(p,base):return 1e4*(float(p)/float(base)-1)
+          def auction(w,ref):
+           return bool(w is not None and w.volume>0 and w.prices==1 and abs(w.p0-ref)<=.010001)
+          def events(pair,s,g0,w0,g1,w1):
+           T,T1=pair["t"],pair["t1"]
+           a=g0.set_index("ticker");b=g1.set_index("ticker")
+           u={(r.ticker,r.win):r for r in w0.itertuples(index=False)}
+           v={(r.ticker,r.win):r for r in w1.itertuples(index=False)}
+           ctr={k:0 for k in ["t_daily_pass","signal_features","entry_quality","both_daily_pass","ref_price_basis","t_one_price","t1_one_price","primary_valid","auction_valid","ten_valid","close_valid","fresh_valid"]}
+           out=[]
+           for r in s.itertuples(index=False):
+            k=r.ticker;aa=a.loc[k];bb=b.loc[k]
+            if not bool(aa["pass"]):continue
+            ctr["t_daily_pass"]+=1
+            w=[u.get((k,f"b{i}")) for i in range(6)]
+            if not all(price_quality(h,f"b{i}") for i,h in enumerate(w)):continue
+            fs=[pressure(h) for h in w]
+            if not all(h and h["known"]>=.95 for h in fs) or not aa.pc>0:continue
+            # Six pre-14:50 signed price changes vs aggressive net notional as % of T-1 turnover.
+            x=np.array([(h.B-h.S)/r.prior_amount*100 for h in w],float)
+            y=np.array([logbp(h.p1,h.p0) for h in w],float)
+            den=float(x@x)
+            if not den>0:continue
+            am1=sum(h.amount for h in w[:3]);am2=sum(h.amount for h in w[3:])
+            f1=sum(h.B-h.S for h in w[:3])/am1;f2=sum(h.B-h.S for h in w[3:])/am2
+            impact=float(x@y/den)
+            row=dict(date=T,t1=T1,ticker=k,quartile=int(r.quartile),
+             r1=logbp(w[2].p1,w[0].p0),r2=logbp(w[5].p1,w[3].p0),rday=logbp(w[5].p1,aa.pc),
+             v1=math.log(am1/r.prior_amount),v2=math.log(am2/r.prior_amount),f1=f1,f2=f2,impact=impact,flow=(f1*am1+f2*am2)/(am1+am2),
+             entry_ok=False,daily1_ok=False,basis_ok=False,entry_oneprice=False,exit_oneprice=False,
+             y_open=np.nan,y935=np.nan,y10=np.nan,yclose=np.nan,close_gap=np.nan,entry_to_close=np.nan,
+             new_flow=np.nan,new_r=np.nan,new_v=np.nan,overnight_gap=np.nan,new_y=np.nan,new_next25_flow=np.nan)
+            ctr["signal_features"]+=1
+            # Append the candidate based SOLELY on pre-signal features. Entry and T+1 gates below
+            # can mark return missing, but cannot change feature ranks/universe or top-quintile choice.
+            out.append(row)
+            en=u.get((k,"entry"));op=v.get((k,"openauction"));o=v.get((k,"open5"));n=v.get((k,"next25"));cl=v.get((k,"closeauction"))
+            if bool(bb["pass"]):
+             row["daily1_ok"]=True;ctr["both_daily_pass"]+=1
+            else:continue
+            if not (aa.cl>0 and bb.pc>0 and abs(aa.cl-bb.pc)<=.010001):continue
+            row["basis_ok"]=True;ctr["ref_price_basis"]+=1
+            if aa.high-aa.low<=.000001:
+             row["entry_oneprice"]=True;ctr["t_one_price"]+=1
+            if bb.high-bb.low<=.000001:
+             row["exit_oneprice"]=True;ctr["t1_one_price"]+=1
+            # No fill assumed on all-day single-price, and no retroactive removal from ranking.
+            op_ok=auction(op,bb.op);cl_ok=auction(cl,bb.cl)
+            o_ok=price_quality(o,"open5");n_ok=price_quality(n,"next25")
+            if o_ok and n_ok:
+             fo,fn=pressure(o),pressure(n)
+             if fo and fn and min(fo["known"],fn["known"])>=.95 and not row["exit_oneprice"]:
+              row.update(new_flow=fo["center"],new_r=logbp(o.p1,o.p0),new_v=math.log(o.amount/r.prior_amount),
+                 overnight_gap=logbp(op.p0,bb.pc) if op_ok else np.nan,new_y=ret(n.p1,n.p0),new_next25_flow=fn["center"])
+              if op_ok:ctr["fresh_valid"]+=1
+            if not price_quality(en,"entry") or row["entry_oneprice"]:continue
+            row["entry_ok"]=True;ctr["entry_quality"]+=1
+            # Entry is a future-window print VWAP benchmark, not an assumed order fill.
+            ep=vw(en)
+            row["entry_to_close"]=ret(aa.cl,ep)
+            if row["exit_oneprice"]:continue
+            if op_ok:
+             row["y_open"]=ret(op.p0,ep);row["close_gap"]=ret(op.p0,aa.cl);ctr["auction_valid"]+=1
+            if o_ok:
+             row["y935"]=ret(vw(o),ep);ctr["primary_valid"]+=1
+            if n_ok:
+             row["y10"]=ret(n.p1,ep);ctr["ten_valid"]+=1
+            if cl_ok:
+             row["yclose"]=ret(cl.p0,ep);ctr["close_valid"]+=1
+           emit("FDT08_PAIR_GATE",dict(t=T,t1=T1,selected=len(s),**ctr))
+           return out
+          
+          RAW=["r1","r2","rday","v1","v2","f1","f2","impact","flow"]
+          NEW=["new_r","new_v","overnight_gap","new_flow"]
+          def make_features(d):
+           d=d.copy()
+           for key in RAW+NEW:
+            d["q_"+key]=d.groupby("date")[key].rank(pct=True,method="average")-.5
+           d["interaction"]=d.flow.clip(lower=0)*d.q_impact
+           return d
+          def X(d,model,fresh=False):
+           if not fresh:
+            cols=["q_r1","q_r2","q_rday","q_v1","q_v2"]
+            if model in ["B","D"]:cols+=["q_f1","q_f2"]
+            if model in ["C","D"]:cols+=["q_impact"]
+            if model=="D":cols+=["interaction"]
+           else:
+            cols=["q_new_r","q_new_v","q_overnight_gap"]
+            if model in ["B","D"]:cols+=["q_f1","q_f2","q_impact"]
+            if model in ["C","D"]:cols+=["q_new_flow"]
+           return np.column_stack([np.ones(len(d)),*[(d.quartile==k).astype(float) for k in [2,3,4]],d[cols].to_numpy(float)])
+          def summ(g,key):
+           v=g[key].dropna().to_numpy(float)
+           return dict(n=int(len(v)),missing=int(len(g)-len(v)),mean=fin(v.mean()) if len(v) else None,
+             median=fin(np.median(v)) if len(v) else None,pos_pct=fin(np.mean(v>0)*100) if len(v) else None,
+             p10=fin(np.quantile(v,.1)) if len(v) else None,
+             net20=fin(v.mean()-20) if len(v) else None,net40=fin(v.mean()-40) if len(v) else None,net60=fin(v.mean()-60) if len(v) else None,
+             # Explicit sensitivity, not a loss bound: assign each missing an assumed -10% reference return.
+             stress_missing_minus1000=fin((v.sum()-1000*(len(g)-len(v)))/len(g)) if len(g) else None)
+          def rho(a,b):
+           q=pd.DataFrame(dict(a=a,b=b)).dropna()
+           if len(q)<3 or q.a.nunique()<2 or q.b.nunique()<2:return None
+           return fin(q.a.rank().corr(q.b.rank()))
+          def eval_oos(d):
+           pairs=[p["t"] for p in M["pairs"]]
+           daily=[]
+           for i in range(M["train_pairs"],len(pairs)):
+            past=d[d.date.isin(pairs[:i])];train=past.dropna(subset=["y935"])
+            test=d[d.date.eq(pairs[i])].copy()
+            if len(train)<500 or train.date.nunique()<6 or len(test)<80:
+             emit("FDT08_OOS_BLOCK",dict(date=pairs[i],train=len(train),train_dates=train.date.nunique(),test=len(test)));continue
+            k=int(math.ceil(len(test)*M["selection_fraction"]))
+            # Each training date has equal aggregate weight.
+            wt=(1/train.groupby("date").ticker.transform("size").to_numpy(float))**.5
+            obs=test.y935.notna()
+            all_stats={key:summ(test,key) for key in ["y_open","y935","y10","yclose"]}
+            emit("FDT08_OOS_UNIVERSE",dict(date=pairs[i],signal_n=len(test),top_k=k,stats=all_stats))
+            for model in "ABCD":
+             xx=X(train,model); yy=train.y935.to_numpy(float)
+             coef,_,rank,_=np.linalg.lstsq(xx*wt[:,None],yy*wt,rcond=None)
+             if rank<xx.shape[1]:emit("FDT08_RANK_BLOCK",dict(date=pairs[i],model=model,rank=int(rank),cols=xx.shape[1]));continue
+             test["pred"]=X(test,model)@coef
+             top=test.sort_values(["pred","ticker"],ascending=[False,True]).head(k)
+             stats_={key:summ(top,key) for key in ["y_open","y935","y10","yclose"]}
+             r=dict(date=pairs[i],model=model,train=len(train),train_dates=train.date.nunique(),test=len(test),top_k=len(top),
+              mae=fin(np.mean(abs(test.loc[obs,"pred"]-test.loc[obs,"y935"]))) if obs.any() else None,
+              ic=rho(test.pred,test.y935),stats=stats_,top_pressure=fin(top.flow.mean()),top_efficiency_rank=fin(top.q_impact.mean()+.5),
+              entry_one_price=int(top.entry_oneprice.sum()),exit_one_price=int(top.exit_oneprice.sum()),
+              pre_entry_count=int(top.entry_ok.sum()),top_primary_missing=stats_["y935"]["missing"])
+             base=all_stats["y935"]["mean"];r["top_excess_bp"]=float(stats_["y935"]["mean"]-base) if stats_["y935"]["mean"] is not None and base is not None else None
+             emit("FDT08_OOS",r);daily.append(r)
+           for model in "ABCD":
+            rs=[r for r in daily if r["model"]==model]
+            if not rs:continue
+            means={key:stats([r["stats"][key]["mean"] if r["stats"][key]["mean"] is not None else np.nan for r in rs]) for key in ["y_open","y935","y10","yclose"]}
+            out=dict(model=model,dates=len(rs),train_start=pairs[0],test_first=rs[0]["date"],selected=sum(r["top_k"] for r in rs),valid=sum(r["stats"]["y935"]["n"] for r in rs),missing=sum(r["top_primary_missing"] for r in rs),
+               price_mae=stats([r["mae"] if r["mae"] is not None else np.nan for r in rs]),rank_ic=stats([r["ic"] if r["ic"] is not None else np.nan for r in rs]),
+               date_equal_return_bp=means,top_excess_bp=stats([r["top_excess_bp"] if r["top_excess_bp"] is not None else np.nan for r in rs]),
+               positive_excess_dates=sum(r["top_excess_bp"] is not None and r["top_excess_bp"]>0 for r in rs),
+               cost40_bp=stats([r["stats"]["y935"]["net40"] if r["stats"]["y935"]["net40"] is not None else np.nan for r in rs]),
+               stress_missing_minus1000=stats([r["stats"]["y935"]["stress_missing_minus1000"] for r in rs]))
+            emit("FDT08_OOS_SUM",out)
+           a={r["date"]:r for r in daily if r["model"]=="A"}
+           for model in "BCD":
+            rs=[r for r in daily if r["model"]==model and r["date"] in a]
+            vals=[r["stats"]["y935"]["mean"]-a[r["date"]]["stats"]["y935"]["mean"] for r in rs if r["stats"]["y935"]["mean"] is not None and a[r["date"]]["stats"]["y935"]["mean"] is not None]
+            mae=[r["mae"]-a[r["date"]]["mae"] for r in rs if r["mae"] is not None and a[r["date"]]["mae"] is not None]
+            emit("FDT08_INCREMENT",dict(model=model,dates=len(vals),mean_top_minus_A_bp=stats(vals),positive_dates=sum(x>0 for x in vals),mae_minus_A=stats(mae),mae_better_dates=sum(x<0 for x in mae),
+             first6=stats(vals[:6]),last6=stats(vals[-6:])))
+          def fresh_eval(d):
+           # Separate secondary diagnostic of 09:35 decisions. Never used in overnight entry.
+           pairs=[p["t"] for p in M["pairs"]]
+           g=d.dropna(subset=["new_r","new_v","overnight_gap","new_flow","new_y","new_next25_flow"])
+           for target in ["new_y","new_next25_flow"]:
+            rr=[]
+            for i in range(M["train_pairs"],len(pairs)):
+             train=g[g.date.isin(pairs[:i])];test=g[g.date.eq(pairs[i])]
+             if train.date.nunique()<6 or len(test)<80:continue
+             wt=(1/train.groupby("date").ticker.transform("size").to_numpy(float))**.5
+             vals=dict(date=pairs[i],target=target,n=len(test))
+             for model in "ABCD":
+              xx=X(train,model,True);coef,_,rank,_=np.linalg.lstsq(xx*wt[:,None],train[target].to_numpy(float)*wt,rcond=None)
+              if rank<xx.shape[1]:continue
+              pred=X(test,model,True)@coef;vals[model+"_mae"]=fin(np.mean(abs(pred-test[target])))
+              vals[model+"_ic"]=rho(pred,test[target])
+             emit("FDT08_FRESH",vals);rr.append(vals)
+            for model in "ABCD":
+             v=[r[model+"_mae"] for r in rr if r.get(model+"_mae") is not None]
+             deltas=[r[model+"_mae"]-r["A_mae"] for r in rr if r.get(model+"_mae") is not None and r.get("A_mae") is not None]
+             emit("FDT08_FRESH_SUM",dict(target=target,model=model,dates=len(v),mae=stats(v),delta_to_A=stats(deltas),better_dates=sum(x<0 for x in deltas)))
+          def main():
+           ref=sys.argv[1]
+           with open(ref,"rb") as f:assert hashlib.file_digest(f,"sha256").hexdigest()==REF_HASH
+           c=duckdb.connect();c.execute("set threads=3");c.execute("set memory_limit='4GB'")
+           out=[];done=[]
+           for pair in M["pairs"]:
+            try:
+             s,refdays=select(c,ref,pair)
+             a,w0=get_day(c,s,refdays,pair["t"],"T")
+             b,w1=get_day(c,s,refdays,pair["t1"],"T1")
+             z=events(pair,s,a,w0,b,w1);done.append(pair["t"]);out.extend(z)
+            except Exception as e:
+             emit("FDT08_PAIR_BLOCK",dict(t=pair["t"],t1=pair["t1"],error=type(e).__name__+":"+str(e)[:500]))
+             try:c.execute("drop table if exists fills")
+             except Exception:pass
+             for k in ["t","t1"]:shutil.rmtree(ROOT/pair[k],ignore_errors=True)
+           c.close()
+           if not out:
+            emit("FDT08_FINAL",dict(status="BLOCK_NO_EVENTS",completed_dates=done));raise SystemExit(2)
+           d=make_features(pd.DataFrame(out))
+           # Descriptive mechanism, full sample not confirmatory: positive/negative pressure × impact median.
+           for label,g in [("all",d),("positive_flow",d[d.flow>0]),("negative_flow",d[d.flow<0])]:
+            for grp,z in [("low_impact",g[g.q_impact<=0]),("high_impact",g[g.q_impact>0])]:
+             emit("FDT08_MECHANISM",dict(sample=label,group=grp,n=len(z),impact_rank=stats(z.q_impact+.5),flow=stats(z.flow),y935=summ(z,"y935"),y_open=summ(z,"y_open"),y10=summ(z,"y10")))
+           eval_oos(d);fresh_eval(d)
+           emit("FDT08_FINAL",dict(status="COMPLETE_PROXY_RESEARCH" if len(done)==18 else "PARTIAL_PROXY_RESEARCH",completed_dates=done,events=len(d),dates=d.date.nunique(),stocks=d.ticker.nunique(),valid_primary=int(d.y935.notna().sum()),planned=7200,cutoff=M["cutoff"],raw_redistributed=False,actual_fill_validated=False,account_level_tested=False,alpha_validated=False))
+          if __name__=="__main__":main()
+          PY_END
+          python "$RUNNER_TEMP/fdt08.py" daily_ref/dev.parquet
