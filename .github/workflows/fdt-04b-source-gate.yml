@@ -1,0 +1,159 @@
+name: FDT-04B independent source admission
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fdt-04b-source-gate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: fdt-04b-source-admission
+  cancel-in-progress: false
+jobs:
+  source-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '90'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install public dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Download public historical sample and audit aggregates
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/fdt04b_pilot.py" <<'PY_END'
+          """Public historic source gate. No raw rows printed/committed. No alpha tested."""
+          import datetime as dt, hashlib, json, os
+          from pathlib import Path
+          from zoneinfo import ZoneInfo
+          import duckdb
+          import numpy as np
+          import pandas as pd
+          import pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download
+          
+          MANIFEST = {"repo":"cooronxon/AShareTickData","revision":"cf50faff46a1118524c83b386f32e47d710441f4","files":[{"path":"L1_snapshot/2026-05-06/000651.XSHE.parquet","size":150213,"oid":"2eb89cc8df0a5b1a8c6529af2c682523eb1608ac"},{"path":"L1_snapshot/2026-05-06/001896.XSHE.parquet","size":181074,"oid":"f130d9fc5c4379da9a2aa06733349c13fe9390de"},{"path":"L1_snapshot/2026-05-06/600410.XSHG.parquet","size":183648,"oid":"6bdad8fa27ce805a49b92594a84b294326d9220f"},{"path":"L1_snapshot/2026-05-06/600900.XSHG.parquet","size":180129,"oid":"88dcee61c611f1aac36075206bac3ab30ff5f527"},{"path":"L1_snapshot/2026-05-06/601899.XSHG.parquet","size":222705,"oid":"5b2cc532e9acee888711d0718e7349957a8265d2"},{"path":"L1_snapshot/2026-05-07/000651.XSHE.parquet","size":152766,"oid":"593c6051e3a07a3bbe1dc38fd1193be0a78ab308"},{"path":"L1_snapshot/2026-05-07/001896.XSHE.parquet","size":182622,"oid":"9ca039b013c452bb4a5dc66c97bf9f8422ab1ae9"},{"path":"L1_snapshot/2026-05-07/600410.XSHG.parquet","size":188515,"oid":"eb5d42b311af3d1efac96630bc6c08f2d033abed"},{"path":"L1_snapshot/2026-05-07/600900.XSHG.parquet","size":172506,"oid":"b28eab71182acb3f3cd6f3a7fde06abbe593ba3e"},{"path":"L1_snapshot/2026-05-07/601899.XSHG.parquet","size":213472,"oid":"2465e5f2c56497ea711174f1c848875aa033bbfd"},{"path":"TickData/SHOrder.parquet","size":227114782},{"path":"TickData/SZOrder.parquet","size":130708901},{"path":"TickData/Transaction.parquet","size":332057898}],"dates":["2026-05-06","2026-05-07"],"codes":["000651.XSHE","001896.XSHE","600410.XSHG","600900.XSHG","601899.XSHG"]}
+          DATES = MANIFEST["dates"]
+          CODES = MANIFEST["codes"]
+          TZ = ZoneInfo("Asia/Shanghai")
+          CUTOFF = "2026-09-24"
+          assert max(DATES) <= CUTOFF
+          COVERAGE_START = int(dt.datetime(2026,5,6,tzinfo=TZ).timestamp()*1000)
+          COVERAGE_END = int(dt.datetime(2026,5,30,tzinfo=TZ).timestamp()*1000)
+          START = COVERAGE_START
+          END = int(dt.datetime(2026,5,8,tzinfo=TZ).timestamp()*1000)
+          root = Path(os.environ.get("RUNNER_TEMP","."))/"fdt-04b-raw"
+          root.mkdir(exist_ok=True,parents=True)
+          
+          def emit(kind, v):
+              print(kind+" "+json.dumps(v,ensure_ascii=False,default=str),flush=True)
+          
+          def fetch(f):
+              p=Path(hf_hub_download(repo_id=MANIFEST["repo"],repo_type="dataset",filename=f["path"],revision=MANIFEST["revision"],local_dir=root,token=False))
+              assert p.stat().st_size==f["size"],f"SIZE_MISMATCH:{f['path']}"
+              with p.open("rb") as h: sha=hashlib.file_digest(h,"sha256").hexdigest()
+              emit("FDT_SOURCE",dict(path=f["path"],size=f["size"],sha256=sha))
+              return p
+          
+          def quotes(f,p):
+              day=f["path"].split("/")[1];code=Path(p).stem
+              q=pd.read_parquet(p)
+              assert len(q) and q.code.eq(code).all()
+              q["time"]=pd.to_datetime(q.ts,unit="ms",utc=True).dt.tz_convert(TZ)
+              assert q.time.dt.strftime("%Y-%m-%d").eq(day).all()
+              assert q.ts.is_monotonic_increasing and not q.ts.duplicated().any()
+              assert q.source_seq.is_monotonic_increasing
+              w=q[(q.time.dt.time>=dt.time(9,30))&(q.time.dt.time<dt.time(11,30)) | (q.time.dt.time>=dt.time(13))&(q.time.dt.time<dt.time(14,57))].copy()
+              w["valid"]=w.ask1_price.gt(w.bid1_price)&w.bid1_price.gt(0)&w.bid1_size.gt(0)&w.ask1_size.gt(0)
+              levels=True
+              for i in range(1,6):
+                  levels=levels and bool((w[f"bid{i}_size"].ge(0)&w[f"ask{i}_size"].ge(0)).all())
+              good=w[w.valid].copy();good["mid"]=(good.bid1_price+good.ask1_price)/2
+              good["depth"]=good.bid1_size+good.ask1_size
+              b,a,bq,aq=[good[c] for c in ("bid1_price","ask1_price","bid1_size","ask1_size")]
+              e=(b.ge(b.shift())*bq-b.le(b.shift())*bq.shift()-a.le(a.shift())*aq+a.ge(a.shift())*aq.shift())
+              contiguous=good.ts.diff().eq(3000)
+              e=e.where(contiguous)
+              dr=good.mid.diff().where(contiguous)
+              future=dr.shift(-1).where(contiguous.shift(-1).fillna(False))
+              eq_quote=b.eq(b.shift())&a.eq(a.shift())&contiguous
+              first=good[good.time.dt.time<dt.time(9,35)]
+              emit("FDT_QUOTE",dict(code=code,date=day,total=len(q),continuous=len(w),valid=len(good),level_sizes_nonnegative=levels,
+                   contiguous_intervals=int(contiguous.sum()),unchanged_price_nonzero_queue_change=int((eq_quote&e.ne(0)).sum()),
+                   spread_median=float((good.ask1_price-good.bid1_price).median()),top1_depth_median=float(good.depth.median()),
+                   same_interval_ofi_mid_corr=float(e.corr(dr)),next_interval_ofi_mid_corr=float(e.corr(future)),
+                   opening_5m_snapshots=len(first),opening_mid_first=float(first.mid.iloc[0]) if len(first) else None,
+                   opening_mid_last=float(first.mid.iloc[-1]) if len(first) else None,
+                   last_continuous_mid=float(good.mid.iloc[-1]) if len(good) else None,
+                   measure="snapshot OFI proxy only; not aggressor or executable return"))
+              return dict(code=code,date=day,valid_quotes=len(good),n=len(w),all_level_sizes_nonnegative=levels)
+          
+          def l2_schema(f,p):
+              pf=pq.ParquetFile(p)
+              schema=pf.schema_arrow
+              emit("FDT_L2_SCHEMA",dict(file=f["path"],rows=pf.metadata.num_rows,fields=[{"name":x.name,"type":str(x.type)} for x in schema]))
+              lookup={x.name.lower().replace("_",""):x.name for x in schema}
+              def pick(*cands):
+                  for c in cands:
+                      if c in lookup:return lookup[c]
+              code=pick("code","ticker","symbol","instrument","securityid")
+              ts=pick("ts","timestamp","eventtime","datetime","tradetime","ordertime")
+              if code is None or ts is None:
+                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="missing recognized code/timestamp; schema-only"))
+                  return False
+              def qi(s):return '"'+s.replace('"','""')+'"'
+              db=duckdb.connect()
+              db.execute("set threads=2")
+              # Path is locally generated, no untrusted input. Use parameterized select.
+              ts_type=str(schema.field(ts).type)
+              if not ts_type.startswith(("int","uint")):
+                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="timestamp unit/schema not independently resolved",timestamp_type=ts_type));return False
+              bounds=db.execute(f"select min({qi(ts)}),max({qi(ts)}) from read_parquet(?)",[str(p)]).fetchone()
+              if not bounds[0] or not (COVERAGE_START<=bounds[0]<=bounds[1]<COVERAGE_END):
+                  emit("FDT_L2_BLOCK",dict(file=f["path"],reason="timestamp range inconsistent with documented 2026-05 coverage; no row analysis"));return False
+              # Restrict all actual row aggregation to two predeclared days, five symbols.
+              time_expr=f"cast(timezone('Asia/Shanghai',to_timestamp(cast({qi(ts)} as double)/1000)) as date)"
+              where=f"{qi(ts)}>=? and {qi(ts)}<? and {qi(code)} in ("+",".join(["?"]*len(CODES))+")"
+              price=pick("tradeprice","transactionprice","execprice","price","orderprice","priceX10000".lower())
+              qty=pick("tradevolume","tradeqty","transactionvolume","transactionqty","execqty","qty","volume","quantity","ordersize","orderqty","ordervolume","size")
+              side=pick("tradetype","transactiontype","eventtype","exectype","ordertype","side","bsflag","type")
+              seq=pick("sourceseq","tranid","transactionid","tradeid","applseqnum","seq","orderno","orderid")
+              extra=[]
+              if qty:extra.append(f"sum(try_cast({qi(qty)} as double)) raw_quantity")
+              if price:extra += [f"min(try_cast({qi(price)} as double)) raw_min_price",f"max(try_cast({qi(price)} as double)) raw_max_price"]
+              if price and qty:extra.append(f"sum(try_cast({qi(price)} as double)*try_cast({qi(qty)} as double)) raw_price_x_quantity")
+              if seq:extra.append(f"count(distinct {qi(seq)}) distinct_seq")
+              group=[qi(code),time_expr]
+              if side:
+                  n=db.execute(f"select count(distinct {qi(side)}) from read_parquet(?) where {where}",[str(p),START,END,*CODES]).fetchone()[0]
+                  if n<=32:group.append(qi(side))
+              query=f"select "+",".join(group)+",count(*) n"+(","+",".join(extra) if extra else "")+f" from read_parquet(?) where {where} group by "+",".join(str(i+1) for i in range(len(group)))+" order by 1,2"
+              result=db.execute(query,[str(p),START,END,*CODES]).df()
+              emit("FDT_L2_MAPPING",dict(file=f["path"],code=code,ts=ts,raw_price=price,raw_qty=qty,raw_category=side,raw_seq=seq,side_validated=False,units_validated=False))
+              # Aggregated counts/volume only. Categories not treated as aggressor or execution until verified.
+              for row in result.to_dict("records"):
+                  emit("FDT_L2_AGG",dict(file=f["path"],values=row))
+              emit("FDT_L2_AGG_GATE",dict(file=f["path"],group_count=len(result),status="RAW_CATEGORY_TOTALS_ONLY",aggressor_validated=False))
+              db.close()
+              return bool(len(result))
+          
+          res={"status":"SOURCE_PROBE_STARTED","alpha_tested":False,"aggressor_validated":False,"independent_daily_reconciled":False,"quote_days":[],"l2_aggregation":[]}
+          try:
+              for f in MANIFEST["files"]:
+                  p=fetch(f)
+                  if f["path"].startswith("L1_snapshot/"):res["quote_days"].append(quotes(f,p))
+                  else:res["l2_aggregation"].append(dict(file=f["path"],aggregated=l2_schema(f,p)))
+              res["status"]="PASS_SOURCE_READ_ONLY" if len(res["quote_days"])==10 and all(v["aggregated"] for v in res["l2_aggregation"]) else "BLOCK_SCHEMA_OR_COVERAGE"
+          except Exception as e:
+              res["status"]="BLOCK_SOURCE_RUN";res["error"]=type(e).__name__+":"+str(e)[:500]
+          finally:
+              emit("FDT04B_FINAL",res)
+          if res["status"].startswith("BLOCK"):raise SystemExit(2)
+          PY_END
+          python "$RUNNER_TEMP/fdt04b_pilot.py"
