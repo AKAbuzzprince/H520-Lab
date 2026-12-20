@@ -160,6 +160,89 @@ jobs:
                 select substr(code,8) exchange,b_dir,s_dir,count(*) n
                 from pairs where b_n=1 and s_n=1 and b_time<="time" and s_time<="time"
                 group by 1,2,3 order by 1,2,3""").df().to_dict("records"):emit("FDT_RAW_DIRECTION_PAIR",row)
+              # Direction is conditional on strict order-arrival evidence in continuous auction.
+              # Exchange-specific direction codes come from the internally consistent pairs in run
+              # 50634243817 (XSHE 1/2; XSHG 2/3), NOT a separate source of active-side truth.
+              conn.execute("""create temp table fdir as
+                select *,cast(price as double)*cast(volume as double) notional,
+                case when b_n=1 and s_n=1 and b_time<="time" and s_time<="time"
+                  and ((ends_with(code,'.XSHE') and b_dir=1 and s_dir=2) or
+                       (ends_with(code,'.XSHG') and b_dir=2 and s_dir=3))
+                  and b_time>s_time then 'B'
+                when b_n=1 and s_n=1 and b_time<="time" and s_time<="time"
+                  and ((ends_with(code,'.XSHE') and b_dir=1 and s_dir=2) or
+                       (ends_with(code,'.XSHG') and b_dir=2 and s_dir=3))
+                  and s_time>b_time then 'S' else 'U' end inferred_side
+                from pairs""")
+              for row in conn.execute("""select substr(code,8) exchange,deal_type,inferred_side,
+                count(*) n,sum(notional) amount from fdir group by 1,2,3 order by 1,2,3""").df().to_dict('records'):
+                  emit("FDT_CONDITIONAL_SIDE_CHECK",row)
+              # Aggregate exact 5-minute non-overlapping quote and trade windows. Last short 14:55-14:57
+              # is excluded; no collection around close auction and no across-lunch comparisons.
+              sql="""select code,d,
+                cast(floor((extract(hour from tod)*60+extract(minute from tod))/5)*5 as int) start_min,
+                count(*) n,sum(volume) shares,sum(notional) amount,
+                sum(case when inferred_side='B' then notional else 0 end) buy_amount,
+                sum(case when inferred_side='S' then notional else 0 end) sell_amount,
+                sum(case when inferred_side='U' then notional else 0 end) unknown_amount
+                from fdir where tod<TIME '14:55:00' group by 1,2,3 order by 1,2,3"""
+              wins=conn.execute(sql).df()
+              wins['d']=wins.d.astype(str).str[:10]
+              qrows=[]
+              def quote_window(q,start,end):
+                  q=q[(q.minute>=start)&(q.minute<end)]
+                  q=q[(q.bid1_price>0)&(q.ask1_price>q.bid1_price)&(q.bid1_size>0)&(q.ask1_size>0)]
+                  if not len(q):return dict(quote_n=0,mid_first=None,mid_last=None,mid_move_bp=None,depth_first=None,quote_3sec_fraction=None)
+                  mid=(q.bid1_price+q.ask1_price)/2
+                  return dict(quote_n=len(q),mid_first=float(mid.iloc[0]),mid_last=float(mid.iloc[-1]),
+                      mid_move_bp=float(1e4*(mid.iloc[-1]/mid.iloc[0]-1)),depth_first=float(q.bid1_size.iloc[0]+q.ask1_size.iloc[0]),
+                      quote_3sec_fraction=float(q.ts.diff().iloc[1:].eq(3000).mean()) if len(q)>1 else None)
+              quotes_by={}
+              for key,p in paths.items():
+                  if not key.startswith('L1_snapshot/'):continue
+                  day=key.split('/')[1];sym=Path(p).stem
+                  q=pd.read_parquet(p)
+                  q['t']=pd.to_datetime(q.ts,unit='ms',utc=True).dt.tz_convert(TZ)
+                  q['minute']=q.t.dt.hour*60+q.t.dt.minute
+                  quotes_by[(sym,day)]=q
+                  for st in sorted(wins[(wins.code==sym)&(wins.d==day)].start_min.unique()):
+                      a=quote_window(q,int(st),int(st)+5);qrows.append(dict(code=sym,d=day,start_min=int(st),**a))
+              wins=wins.merge(pd.DataFrame(qrows),on=['code','d','start_min'],how='left',validate='one_to_one')
+              wins['lower']=(wins.buy_amount-wins.sell_amount-wins.unknown_amount)/wins.amount
+              wins['upper']=(wins.buy_amount-wins.sell_amount+wins.unknown_amount)/wins.amount
+              wins['known_fraction']=1-wins.unknown_amount/wins.amount
+              wins['mid_signed']=(wins.buy_amount-wins.sell_amount)/wins.amount
+              wins['determined']=(wins.lower>0)|(wins.upper<0)
+              wins['quality_quote']=wins.quote_n.eq(100)&wins.quote_3sec_fraction.ge(.95)
+              for ex,g in wins.groupby(wins.code.str.split('.').str[-1]):
+                  h=g[g.quality_quote & g.known_fraction.ge(.95)]
+                  h=h[h.mid_move_bp.ne(0)]
+                  emit("FDT_FIVE_MINUTE_MEASUREMENT",dict(exchange=ex,windows=len(g),determined=int(g.determined.sum()),
+                    quote_quality_windows=int(g.quality_quote.sum()),known_amount_95pct_windows=int(g.known_fraction.ge(.95).sum()),
+                    median_unknown_amount_fraction=float((1-g.known_fraction).median()),
+                    same_window_comovement_corr=float(h.mid_signed.corr(h.mid_move_bp)) if len(h)>2 else None,
+                    strictly_measured_quote_windows_n=len(h),measure="conditional order-arrival direction; contemporaneous descriptive, no alpha"))
+              # Frozen T-last15, T+1 opening windows; separate opening auction from directional inference.
+              for wname,day,t0,t1,startmin,endmin in [
+                ("T_LAST15",DATES[0],"14:42:00","14:57:00",882,897),
+                ("T1_OPEN5",DATES[1],"09:30:00","09:35:00",570,575),
+                ("T1_NEXT25",DATES[1],"09:35:00","10:00:00",575,600)]:
+                  s=conn.execute("""select code,count(*) n,sum(volume) shares,sum(notional) amount,
+                    sum(case when inferred_side='B' then notional else 0 end) buy_amount,
+                    sum(case when inferred_side='S' then notional else 0 end) sell_amount,
+                    sum(case when inferred_side='U' then notional else 0 end) unknown_amount
+                    from fdir where cast(d as varchar)=? and tod>=cast(? as time) and tod<cast(? as time)
+                    group by 1 order by 1""",[day,t0,t1]).df()
+                  for r in s.to_dict('records'):
+                      n=r['amount'];lo=(r['buy_amount']-r['sell_amount']-r['unknown_amount'])/n;hi=(r['buy_amount']-r['sell_amount']+r['unknown_amount'])/n
+                      q=quote_window(quotes_by[(r["code"],day)],startmin,endmin)
+                      emit("FDT_CROSS_DAY_FLOW",dict(window=wname,date=day,**r,lower=lo,upper=hi,
+                           direction="buy" if lo>0 else "sell" if hi<0 else "unknown",**q))
+              for row in conn.execute("""select code,d,count(*) n,sum(volume) shares,
+                sum(cast(price as double)*cast(volume as double)) amount from fills
+                where tod>=TIME '09:25:00' and tod<TIME '09:30:00'
+                group by 1,2 order by 1,2""").df().to_dict("records"):
+                  emit("FDT_AUCTION_TRADE_TOTAL",row)
               counts={name:int(conn.execute(f"select count(*) from {name}").fetchone()[0]) for name in ("sho","szo","tx","fills","pairs")}
               emit("FDT_L2_COUNTS",counts)
               conn.close()
@@ -172,7 +255,7 @@ jobs:
                   p=fetch(f);paths[f["path"]]=p
                   if f["path"].startswith("L1_snapshot/"):res["quote_days"].append(quotes(f,p))
               res["l2_counts"]=l2_reconcile(paths)
-              res["status"]="PASS_SOURCE_AGGREGATION_ONLY" if len(res["quote_days"])==10 and all(res["l2_counts"].values()) else "BLOCK_DATA_COVERAGE"
+              res["status"]="PASS_CONDITIONAL_FLOW_MEASUREMENT_ONLY" if len(res["quote_days"])==10 and all(res["l2_counts"].values()) else "BLOCK_DATA_COVERAGE"
           except Exception as e:
               res["status"]="BLOCK_SOURCE_RUN";res["error"]=type(e).__name__+":"+str(e)[:500]
           finally:
