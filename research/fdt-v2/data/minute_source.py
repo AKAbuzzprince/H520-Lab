@@ -34,3 +34,18 @@ def quality(d):
  d["grid_ok"]=d.bars.eq(d.unique_m)&d.ncore.eq(MIN["validation"]["minute_core_labels"])&d.bad.eq(0)
  d["qa"]=d.volume_ok&d.amount_ok&d.ohlc_ok&d.grid_ok
  return d
+
+
+def quality_price_research_2026(d):
+ """Explicit conditional daily quality for Jan–Jul 2026 price research only.
+ Original qa/volume_ok remain strict; callers must independently gate >=95%
+ per calendar month before returns. For Apr–Jul, separate bounded lot-resolution
+ equivalence, not a volume correction or proof of upstream vendor convention.
+ Outside 2026-04-01..2026-07-31 the conditional flag equals strict QA.
+ Never use full-day QA as a time-T feature or apply to fine-grained volume factors.
+ """
+ quality(d)
+ d["vol_quantized_equiv"]=d.v.mod(100).eq(0)&d.vol.mod(1).eq(0)&d.v.sub(d.vol).abs().le(50)&d.v.gt(0)&d.vol.gt(0)
+ d["equiv_allowed"]=d.date.between("2026-04-01","2026-07-31")
+ d["qa_equiv"]=(d.volume_ok|(d.equiv_allowed&d.vol_quantized_equiv))&d.amount_ok&d.ohlc_ok&d.grid_ok
+ return d

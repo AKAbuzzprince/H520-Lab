@@ -1,5 +1,5 @@
 {
-  "registry_version": 1,
+  "registry_version": 2,
   "freeze_last_allowed": "2026-09-24",
   "minute_ohlcv": {
     "id": "CN_ASHARE_MINUTE_NEIGEZHU_01",
@@ -69,6 +69,41 @@
       "quality_2026_jan_jul": 0.5535761711168767,
       "2026_status": "QUARANTINE_VOLUME_RECONCILIATION",
       "description": "2026 daily amount and minute grid all pass; strict volume only 27116/48949 and OHLC 48928/48949. No validation relaxation, no price outcomes tested. 2026 diagnosis only."
+    },
+    "validation_12c": {
+      "run_id": 50759668038,
+      "job_new2026": 156635631866,
+      "job_history2020": 156635632456,
+      "new2026": {
+        "snapshot": "2021-12-31",
+        "new_stocks": 360,
+        "retrieved": 360,
+        "overlap_12ab": 0,
+        "period": "2026-01-01 to 2026-07-31",
+        "eligible": 46732,
+        "strict": 25928,
+        "conditional_equiv": 46564,
+        "conditional_ratio": 0.9964050329538646,
+        "apr_jul_volume_mismatches": 20660,
+        "explained_by_rule": 20648,
+        "unexplained": 12,
+        "may_jul_source_multiple100": 20681,
+        "may_jul_days": 20681,
+        "status": "CONDITIONAL_PRICE_RESEARCH_APPROVED",
+        "condition": "Jan-Mar strict monthly >=95%; Apr-Jul only exact or positive integer shares, source multiple of 100 and absolute discrepancy <=50 shares. Unchanged amount, OHLC and grid. Each new cohort/month must independently pass 95%; do not label exact share volume, use for fine-grained volume factors or authorize live feed. Fixed price entry sensitivity mandatory when testing quantized months. Upstream method not established."
+      },
+      "history2020": {
+        "snapshot": "2019-12-31",
+        "stocks": 384,
+        "retrieved": 384,
+        "overlap_12ab": 142,
+        "eligible_2020": 90563,
+        "strict_2020": 71689,
+        "eligible_2021": 89185,
+        "strict_2021": 82502,
+        "status": "QUARANTINE_OHLC_RECONCILIATION",
+        "reason": "2020/2021 strict QA 79.16%/92.51%, OHLC primary discrepancy. No returns tested. No tolerance relaxation."
+      }
     }
   },
   "daily_reference": {
