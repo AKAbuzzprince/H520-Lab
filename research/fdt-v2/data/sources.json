@@ -10,22 +10,88 @@
     "provider_provenance": "Underlying market-data provider not disclosed; no assertion of exchange-certified truth or redistribution rights.",
     "path_template": "data/stock_1m/{exchange}/{ticker}.parquet",
     "declared_coverage": "2010 through 2026-08-07, 5795 securities (publisher claim, not independently exhaustively verified)",
-    "columns": ["symbol","exchange","timestamp","open","high","low","close","volume","turnover"],
-    "units": {"price":"CNY unadjusted","volume":"shares","turnover":"CNY","timestamp":"local exchange clock; bar start/end not established"},
-    "validation": {"run":50754387896,"calibration_stocks":96,"test_stocks":288,"test_strict_days":270076,"test_eligible_days":272467,"years":[2022,2023,2024,2025],"per_year_gate":0.95,"daily_volume_exact":true,"daily_amount_relative_tolerance":0.001,"daily_ohlc_absolute_tolerance":0.010001,"minute_core_labels":238},
-    "authorized_use": ["historical price response","minute price/volume features","sector and market co-movement"],
-    "not_authorized_inference": ["active order direction","order-book depth","identity or intent","real fills","live feed"],
-    "persistence": "Pin revision; fetch on demand to ephemeral runner, record file hashes, no raw redistributions or public cache. Revalidate each cohort/year before research."
+    "columns": [
+      "symbol",
+      "exchange",
+      "timestamp",
+      "open",
+      "high",
+      "low",
+      "close",
+      "volume",
+      "turnover"
+    ],
+    "units": {
+      "price": "CNY unadjusted",
+      "volume": "shares",
+      "turnover": "CNY",
+      "timestamp": "local exchange clock; bar start/end not established"
+    },
+    "validation": {
+      "run": 50754387896,
+      "calibration_stocks": 96,
+      "test_stocks": 288,
+      "test_strict_days": 270076,
+      "test_eligible_days": 272467,
+      "years": [
+        2022,
+        2023,
+        2024,
+        2025
+      ],
+      "per_year_gate": 0.95,
+      "daily_volume_exact": true,
+      "daily_amount_relative_tolerance": 0.001,
+      "daily_ohlc_absolute_tolerance": 0.010001,
+      "minute_core_labels": 238
+    },
+    "authorized_use": [
+      "historical price response",
+      "minute price/volume features",
+      "sector and market co-movement"
+    ],
+    "not_authorized_inference": [
+      "active order direction",
+      "order-book depth",
+      "identity or intent",
+      "real fills",
+      "live feed"
+    ],
+    "persistence": "Pin revision; fetch on demand to ephemeral runner, record file hashes, no raw redistributions or public cache. Revalidate each cohort/year before research.",
+    "validation_12b_initial": {
+      "run_id": 50756839593,
+      "new_stocks": 384,
+      "files_retrieved": 384,
+      "quality_2022": 0.9902379833182111,
+      "quality_2023": 0.9928765489364522,
+      "quality_2024": 0.9935384891038993,
+      "quality_2025": 0.9955135854598862,
+      "quality_2026_jan_jul": 0.5535761711168767,
+      "2026_status": "QUARANTINE_VOLUME_RECONCILIATION",
+      "description": "2026 daily amount and minute grid all pass; strict volume only 27116/48949 and OHLC 48928/48949. No validation relaxation, no price outcomes tested. 2026 diagnosis only."
+    }
   },
   "daily_reference": {
-    "id":"H520_PIT_DEV_DAILY",
-    "run_id":49853793502,
-    "artifact":"gain-repair01-ma-dev",
-    "file":"dev.parquet",
-    "sha256":"46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0",
-    "cutoff":"2026-09-24",
-    "use":"Historical point-in-time universe, corporate actions, daily QA, market calendar. Artifact availability is a dependency; stop on SHA mismatch or expiry."
+    "id": "H520_PIT_DEV_DAILY",
+    "run_id": 49853793502,
+    "artifact": "gain-repair01-ma-dev",
+    "file": "dev.parquet",
+    "sha256": "46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0",
+    "cutoff": "2026-09-24",
+    "use": "Historical point-in-time universe, corporate actions, daily QA, market calendar. Artifact availability is a dependency; stop on SHA mismatch or expiry."
   },
-  "l2_depth": {"id":"CN_ASHARE_L2_SNAPSHOT_PHIELDS_01","repo":"phields/a-share-l2-market-depth","revision":"a4e9d04144f152f49ce77f75b40d099cb89bb7de","status":"CONDITIONAL_VISIBLE_DEPTH_ONLY","limitations":"Limited dates in April/July 2026; no exact queue reconstruction, order sequence or trader intent."},
-  "l2_trades": {"id":"CN_ASHARE_L2_TRADES_PHIELDS_01","repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a","status":"CONDITIONAL_DIRECTION_BOUNDS_ONLY","limitations":"Limited dates; direction and timestamp matching must pass source-specific validation."}
+  "l2_depth": {
+    "id": "CN_ASHARE_L2_SNAPSHOT_PHIELDS_01",
+    "repo": "phields/a-share-l2-market-depth",
+    "revision": "a4e9d04144f152f49ce77f75b40d099cb89bb7de",
+    "status": "CONDITIONAL_VISIBLE_DEPTH_ONLY",
+    "limitations": "Limited dates in April/July 2026; no exact queue reconstruction, order sequence or trader intent."
+  },
+  "l2_trades": {
+    "id": "CN_ASHARE_L2_TRADES_PHIELDS_01",
+    "repo": "phields/a-share-l2-trades",
+    "revision": "f07dd9af4c385dd898ef048e00961d84d253935a",
+    "status": "CONDITIONAL_DIRECTION_BOUNDS_ONLY",
+    "limitations": "Limited dates; direction and timestamp matching must pass source-specific validation."
+  }
 }

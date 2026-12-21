@@ -9,3 +9,5 @@
 - On-demand retrieval only: no persistent cloud copy or scheduled bulk ingest, no additional fees/resources explicitly created.
 
 FDT-12B uses the frozen 12A hash order (ranks 4–7 per prior-sector/liquidity stratum) with zero overlap against all 384 prior names, and 2022 through 2026-07-31 observations. Fixed 2021 cohort excludes later listings; dates 2022–2025 are not new dates. Use the prior trading-day reference, 14:44 signal, 14:46–14:49 VWAP proxy, exact following market session. Sector and market decomposition is observed price co-movement, not identified order flow. No optimization, no production deployment.
+
+**12B initial QA:** 384 additional independent files acquired; 2022–25 each >99% strict daily QA. 2026 Jan–Jul 55.36% strict due primarily to volume discrepancies, quarantined. Historical validation proceeds only on passing 2022–25; 2026 volume diagnostic is quality-only; no price outcomes tested on failed year.
