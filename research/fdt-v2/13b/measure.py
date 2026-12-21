@@ -16,7 +16,7 @@ def fetch(k):
  return k,p
 with ThreadPoolExecutor(max_workers=3) as e: p=dict(e.map(fetch,SHA))
 c=duckdb.connect();c.execute("SET threads=2;SET memory_limit='5GB';SET TimeZone='Asia/Shanghai'")
-for k,v in p.items():c.execute(f'CREATE VIEW {k} AS SELECT *,cast(time as date) d,cast(time as time) tm FROM read_parquet(\'{v}\')')
+for k,v in p.items():c.execute(f'CREATE VIEW {k} AS SELECT *,cast(time as date) d,cast(time AT TIME ZONE \'Asia/Shanghai\' as time) tm FROM read_parquet(\'{v}\')')
 for k in p:
  actual=c.execute(f"SELECT DISTINCT d,code FROM {k}").fetchall()
  assert all(str(d) in DATES and code in CODES for d,code in actual), k
@@ -30,7 +30,7 @@ SELECT a.d,a.code,a.n,a.unique_n, a.v=r.vol, abs(a.amt/nullif(r.amt,0)-1)<=0.000
 gate={(str(d),code):bool(n==u and ve and ae and ts==1 and st==0) for d,code,n,u,ve,ae,vr,ar,ts,st in qa}
 for ex in ('XSHG','XSHE'):
  sel=[r for r in qa if r[1].endswith(ex)]
- emit("FDT13B2_CONSERVATION",dict(exchange=ex,n_stockdays=len(sel),trades=sum(r[2] for r in sel),unique_stockdays=sum(r[2]==r[3] for r in sel),exact_volume=sum(r[4] is True for r in sel),amount_within_1bp=sum(r[5] is True for r in sel),full_pass=sum(gate[(str(r[0]),r[1])] for r in sel),min_volume_ratio=min((float(r[6]) for r in sel if r[6] is not None),default=None),max_volume_ratio=max((float(r[6]) for r in sel if r[6] is not None),default=None)))
+ emit("FDT13B2_CONSERVATION",dict(exchange=ex,n_stockdays=len(sel),trades=sum(r[2] for r in sel),unique_stockdays=sum(r[2]==r[3] for r in sel),exact_volume=sum(r[4] is True for r in sel),amount_within_1bp=sum(r[5] is True for r in sel),full_pass=sum(gate[(str(r[0]),r[1])] for r in sel),ref_missing=sum(r[6] is None for r in sel),min_volume_ratio=min((float(r[6]) for r in sel if r[6] is not None),default=None),max_volume_ratio=max((float(r[6]) for r in sel if r[6] is not None),default=None)))
 # Calibrate submitted direction labels solely from uniquely linked counterparty roles.
 # SH type 0 is a *candidate* submission; SZ order type 2 = limit order per SZSE spec.
 # Verify accepted SH mapped roles with held-out order links; do not classify other labels.

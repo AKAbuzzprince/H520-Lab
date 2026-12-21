@@ -1,4 +1,4 @@
-name: FDT-V2 13B phase 2 direction validation
+name: FDT-V2 13B phase 2 direction validation (clock fix)
 on:
   push:
     branches: ['research/fdt-v2']
