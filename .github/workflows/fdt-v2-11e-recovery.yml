@@ -1,0 +1,246 @@
+name: FDT-V2 11E visible resistance recovery
+on:
+  push:
+    branches: ['research/fdt-v2']
+    paths: ['.github/workflows/fdt-v2-11e-recovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        date: ['2026-04-02', '2026-04-03', '2026-04-07', '2026-04-08', '2026-04-10', '2026-07-02', '2026-07-07', '2026-07-10', '2026-07-16', '2026-07-21', '2026-07-27', '2026-07-30']
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gain-repair01-ma-dev
+          run-id: 49853793502
+          github-token: ${{ github.token }}
+          path: daily_ref
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Write frozen manifest.json
+        run: |
+          cat > "$RUNNER_TEMP/manifest.json" <<'PAYLOAD_END'
+          {"cutoff":"2026-09-24","dates":["2026-04-02","2026-04-03","2026-04-07","2026-04-08","2026-04-10","2026-07-02","2026-07-07","2026-07-10","2026-07-16","2026-07-21","2026-07-27","2026-07-30"],"sources":{"l2_orders":{"repo":"phields/a-share-l2-market-depth","revision":"a4e9d04144f152f49ce77f75b40d099cb89bb7de"},"l2_snapshots":{"repo":"phields/a-share-l2-market-depth","revision":"a4e9d04144f152f49ce77f75b40d099cb89bb7de"},"l2_trades":{"repo":"phields/a-share-l2-trades","revision":"f07dd9af4c385dd898ef048e00961d84d253935a"}},"files":[{"date":"2026-04-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-02/code_prefix=00/part-00000.parquet","size":327795522},{"date":"2026-04-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-02/code_prefix=00/part-00001.parquet","size":329653041},{"date":"2026-04-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-02/code_prefix=00/part-00002.parquet","size":249855751},{"date":"2026-04-02","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-04-02/code_prefix=00/part-00000.parquet","size":260390924},{"date":"2026-04-02","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-02/code_prefix=00/part-00000.parquet","size":399488783},{"date":"2026-04-02","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-02/code_prefix=00/part-00001.parquet","size":2535401},{"date":"2026-04-03","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-03/code_prefix=00/part-00000.parquet","size":328038656},{"date":"2026-04-03","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-03/code_prefix=00/part-00001.parquet","size":327469139},{"date":"2026-04-03","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-03/code_prefix=00/part-00002.parquet","size":175914940},{"date":"2026-04-03","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-04-03/code_prefix=00/part-00000.parquet","size":254959173},{"date":"2026-04-03","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-03/code_prefix=00/part-00000.parquet","size":367694375},{"date":"2026-04-03","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-03/code_prefix=00/part-00001.parquet","size":1575582},{"date":"2026-04-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-07/code_prefix=00/part-00000.parquet","size":326979172},{"date":"2026-04-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-07/code_prefix=00/part-00001.parquet","size":344458557},{"date":"2026-04-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-07/code_prefix=00/part-00002.parquet","size":129287466},{"date":"2026-04-07","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-04-07/code_prefix=00/part-00000.parquet","size":246054432},{"date":"2026-04-07","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-07/code_prefix=00/part-00000.parquet","size":352023713},{"date":"2026-04-07","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-07/code_prefix=00/part-00001.parquet","size":1462936},{"date":"2026-04-08","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-08/code_prefix=00/part-00000.parquet","size":330544796},{"date":"2026-04-08","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-08/code_prefix=00/part-00001.parquet","size":333740932},{"date":"2026-04-08","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-08/code_prefix=00/part-00002.parquet","size":331589687},{"date":"2026-04-08","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-08/code_prefix=00/part-00003.parquet","size":1552375},{"date":"2026-04-08","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-04-08/code_prefix=00/part-00000.parquet","size":251856677},{"date":"2026-04-08","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-08/code_prefix=00/part-00000.parquet","size":303667006},{"date":"2026-04-08","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-08/code_prefix=00/part-00001.parquet","size":141083905},{"date":"2026-04-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-10/code_prefix=00/part-00000.parquet","size":335307418},{"date":"2026-04-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-10/code_prefix=00/part-00001.parquet","size":327912208},{"date":"2026-04-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-04-10/code_prefix=00/part-00002.parquet","size":292156877},{"date":"2026-04-10","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-04-10/code_prefix=00/part-00000.parquet","size":246788420},{"date":"2026-04-10","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-10/code_prefix=00/part-00000.parquet","size":286425120},{"date":"2026-04-10","table":"l2_trades","path":"data/l2_trades/trade_date=2026-04-10/code_prefix=00/part-00001.parquet","size":130974305},{"date":"2026-07-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-02/code_prefix=00/part-00000.parquet","size":307379469},{"date":"2026-07-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-02/code_prefix=00/part-00001.parquet","size":307279746},{"date":"2026-07-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-02/code_prefix=00/part-00002.parquet","size":319621687},{"date":"2026-07-02","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-02/code_prefix=00/part-00003.parquet","size":265140649},{"date":"2026-07-02","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-02/code_prefix=00/part-00000.parquet","size":276924023},{"date":"2026-07-02","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-02/code_prefix=00/part-00000.parquet","size":198833774},{"date":"2026-07-02","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-02/code_prefix=00/part-00001.parquet","size":214102871},{"date":"2026-07-02","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-02/code_prefix=00/part-00002.parquet","size":1340207},{"date":"2026-07-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-07/code_prefix=00/part-00000.parquet","size":313196788},{"date":"2026-07-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-07/code_prefix=00/part-00001.parquet","size":315910143},{"date":"2026-07-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-07/code_prefix=00/part-00002.parquet","size":315162890},{"date":"2026-07-07","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-07/code_prefix=00/part-00003.parquet","size":67395614},{"date":"2026-07-07","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-07/code_prefix=00/part-00000.parquet","size":267313805},{"date":"2026-07-07","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-07/code_prefix=00/part-00000.parquet","size":513692558},{"date":"2026-07-07","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-07/code_prefix=00/part-00001.parquet","size":6188089},{"date":"2026-07-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-10/code_prefix=00/part-00000.parquet","size":304681927},{"date":"2026-07-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-10/code_prefix=00/part-00001.parquet","size":309479255},{"date":"2026-07-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-10/code_prefix=00/part-00002.parquet","size":338831386},{"date":"2026-07-10","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-10/code_prefix=00/part-00003.parquet","size":189650069},{"date":"2026-07-10","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-10/code_prefix=00/part-00000.parquet","size":281705804},{"date":"2026-07-10","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-10/code_prefix=00/part-00000.parquet","size":382293436},{"date":"2026-07-10","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-10/code_prefix=00/part-00001.parquet","size":121557847},{"date":"2026-07-16","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-16/code_prefix=00/part-00000.parquet","size":352592421},{"date":"2026-07-16","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-16/code_prefix=00/part-00001.parquet","size":349096583},{"date":"2026-07-16","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-16/code_prefix=00/part-00002.parquet","size":299469070},{"date":"2026-07-16","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-16/code_prefix=00/part-00000.parquet","size":270646881},{"date":"2026-07-16","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-16/code_prefix=00/part-00000.parquet","size":454026736},{"date":"2026-07-16","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-16/code_prefix=00/part-00001.parquet","size":4374065},{"date":"2026-07-21","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-21/code_prefix=00/part-00000.parquet","size":315981810},{"date":"2026-07-21","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-21/code_prefix=00/part-00001.parquet","size":309931273},{"date":"2026-07-21","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-21/code_prefix=00/part-00002.parquet","size":318688535},{"date":"2026-07-21","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-21/code_prefix=00/part-00003.parquet","size":221430104},{"date":"2026-07-21","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-21/code_prefix=00/part-00000.parquet","size":301436269},{"date":"2026-07-21","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-21/code_prefix=00/part-00000.parquet","size":415032682},{"date":"2026-07-21","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-21/code_prefix=00/part-00001.parquet","size":144349667},{"date":"2026-07-27","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-27/code_prefix=00/part-00000.parquet","size":309524697},{"date":"2026-07-27","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-27/code_prefix=00/part-00001.parquet","size":325340721},{"date":"2026-07-27","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-27/code_prefix=00/part-00002.parquet","size":244160448},{"date":"2026-07-27","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-27/code_prefix=00/part-00000.parquet","size":251298845},{"date":"2026-07-27","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-27/code_prefix=00/part-00000.parquet","size":272284192},{"date":"2026-07-27","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-27/code_prefix=00/part-00001.parquet","size":128917290},{"date":"2026-07-30","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-30/code_prefix=00/part-00000.parquet","size":313617756},{"date":"2026-07-30","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-30/code_prefix=00/part-00001.parquet","size":307907739},{"date":"2026-07-30","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-30/code_prefix=00/part-00002.parquet","size":312543532},{"date":"2026-07-30","table":"l2_orders","path":"data/l2_orders/trade_date=2026-07-30/code_prefix=00/part-00003.parquet","size":54802294},{"date":"2026-07-30","table":"l2_snapshots","path":"data/l2_snapshots/trade_date=2026-07-30/code_prefix=00/part-00000.parquet","size":274692542},{"date":"2026-07-30","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-30/code_prefix=00/part-00000.parquet","size":202613219},{"date":"2026-07-30","table":"l2_trades","path":"data/l2_trades/trade_date=2026-07-30/code_prefix=00/part-00001.parquet","size":135937472}],"sample_per_quartile":24,"window_start_ms":51600000,"window_end_ms":53280000}
+          PAYLOAD_END
+      - name: Write frozen prepare.py
+        run: |
+          cat > "$RUNNER_TEMP/prepare.py" <<'PAYLOAD_END'
+          """FDT-11E: independently frozen date sample; read-only public data, aggregate only."""
+          import json,os,sys,hashlib
+          from pathlib import Path
+          from collections import defaultdict,Counter
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np,pandas as pd,duckdb,pyarrow.parquet as pq
+          from huggingface_hub import hf_hub_download
+          M=json.loads(Path(__file__).with_name("manifest.json").read_text())
+          D=sys.argv[1];REF=sys.argv[2];assert D in M["dates"] and D<=M["cutoff"]
+          ROOT=Path(os.environ["RUNNER_TEMP"])/"rebuild_raw";ROOT.mkdir(exist_ok=True)
+          def emit(k,x):print(k+" "+json.dumps(dict(date=D,**x),allow_nan=False,default=lambda v:v.item()),flush=True)
+          def sha(p):
+           with open(p,"rb") as h:return hashlib.file_digest(h,"sha256").hexdigest()
+          def fetch(f):
+           src=M["sources"][f["table"]]
+           p=Path(hf_hub_download(repo_id=src["repo"],repo_type="dataset",revision=src["revision"],filename=f["path"],local_dir=ROOT/f["table"],token=False))
+           assert p.stat().st_size==f["size"]
+           emit("FDTE_FILE",dict(table=f["table"],path=f["path"],revision=src["revision"],size=f["size"],sha256=sha(p),rows=pq.ParquetFile(p).metadata.num_rows))
+           return f["table"],str(p)
+          assert sha(REF)=="46b2791b61eff3c8cd63183a5ab09c12c723f5c80cdcc5daf1af6839507596d0"
+          c=duckdb.connect();c.execute("set threads=4;set memory_limit='5GB'")
+          dates=c.execute("select distinct cast(d as varchar) from read_parquet(?) where d<=cast(? as date) order by 1",[REF,M["cutoff"]]).fetchall()
+          dates=[x[0] for x in dates];di=dates.index(D);prev=dates[di-1];target=dates[di+1];assert target<=M["cutoff"]
+          hist=c.execute("""select substr(code,4) ticker,cast(d as varchar) date,vol,amt,hi,lo,op,cl,pc,fac,ts,st,sector
+          from read_parquet(?) where regexp_full_match(code,'sz[.]00[0-3][0-9]{3}') and d between cast(? as date) and cast(? as date) order by ticker,d""",[REF,dates[di-21],target]).df()
+          assert not hist.duplicated(["ticker","date"]).any()
+          pre=hist[hist.date.lt(D)].copy()
+          pre["ret"]=np.log(pre.cl/pre.pc).where(pre.ts.eq(1)&pre.cl.gt(0)&pre.pc.gt(0))
+          prior=pre[pre.date.eq(prev)&pre.ts.eq(1)&pre.st.eq(0)&pre.amt.gt(0)].copy()
+          agg=pre.groupby("ticker").agg(adv=("amt","mean"),sigma=("ret","std"),n=("ret","count")).reset_index()
+          prior=prior.merge(agg,on="ticker");prior=prior[prior.n.ge(20)&prior.adv.gt(0)&prior.sigma.gt(0)&prior.sector.notna()&prior.sector.ne("")].copy()
+          prior["quartile"]=pd.qcut(prior.amt.rank(method="first"),4,labels=False)
+          prior["key"]=prior.ticker.map(lambda x:hashlib.sha256(("FDT-V2-REBUILD-"+D+"-"+x).encode()).hexdigest())
+          s=prior.sort_values("key").groupby("quartile").head(M["sample_per_quartile"]).sort_values(["quartile","ticker"])
+          codes=s.ticker.tolist();assert len(codes)==4*M["sample_per_quartile"]
+          emit("FDTE_SELECTION",dict(prior=prev,target=target,universe=len(prior),n=len(codes),quartile_counts=s.groupby("quartile").size().tolist(),selection_sha256=hashlib.sha256(",".join(codes).encode()).hexdigest()))
+          paths=defaultdict(list)
+          with ThreadPoolExecutor(max_workers=3) as e:
+           for tab,p in e.map(fetch,[f for f in M["files"] if f["date"]==D]):paths[tab].append(p)
+          c.register("codes",s[["ticker"]])
+          def read(tab,cols,where="true"):
+           return c.execute(f"select {cols} from read_parquet(?,hive_partitioning=false) where ticker in (select ticker from codes) and ({where})",[paths[tab]]).df()
+          fields=["ticker","time_ms","cumulative_volume","cumulative_value"]+[f"{side}_{kind}_{i}"+("_x10000" if kind=="price" else "") for side in ["ask","bid"] for kind in ["price","volume"] for i in range(1,11)]
+          snap=read("l2_snapshots",",".join(fields))
+          orders=read("l2_orders","ticker,time_ms,event_type,order_type,side,order_id,price_x10000,volume")
+          trades=read("l2_trades","ticker,time_s,tran_id,price_x10000,volume,buy_order_id,sale_order_id,side","price_x10000>0 and volume>0")
+          today=hist[hist.date.eq(D)].set_index("ticker");tom=hist[hist.date.eq(target)].set_index("ticker")
+          prior=s.set_index("ticker")
+          count=Counter();rows=[]
+          def logret(p,q):return 10000*np.log(p/q)
+          def direction_table(o,t):
+           o=o.copy()
+           for k in ["side","event_type","order_type"]:o[k]=o[k].fillna("").str.upper().str.strip()
+           a=o[o.event_type.eq("ADD")&o.side.isin(["B","S"])&o.order_id.gt(0)&o.volume.gt(0)].copy()
+           a=a[~a.duplicated(["side","order_id"],keep=False)]
+           key=a.set_index(["side","order_id"])[["price_x10000","time_ms","order_type"]]
+           t=t.copy();t["time_ms"]=t.time_s.astype("int64")*1000;t["side"]=t.side.fillna("").str.upper().str.strip()
+           for sd,idcol,suffix in [("B","buy_order_id","b"),("S","sale_order_id","s")]:
+            k=key.xs(sd,level="side",drop_level=True) if sd in key.index.get_level_values("side") else key.iloc[:0].droplevel("side")
+            t=t.join(k.add_suffix("_"+suffix),on=idcol)
+           bt,st=t.price_x10000_b,t.price_x10000_s
+           btime,stime=t.time_ms_b,t.time_ms_s
+           valid=btime.notna()&stime.notna()&btime.le(t.time_ms+1000)&stime.le(t.time_ms+1000)&bt.gt(0)&st.gt(0)&t.order_type_b.eq("0")&t.order_type_s.eq("0")&bt.ge(t.price_x10000)&st.le(t.price_x10000)
+           buy=valid&btime.ge(t.time_ms-1000)&stime.lt(t.time_ms-1000)&st.eq(t.price_x10000)
+           sell=valid&stime.ge(t.time_ms-1000)&btime.lt(t.time_ms-1000)&bt.eq(t.price_x10000)
+           count["strict_dir"]+=int((buy|sell).sum());count["strict_dir_disagree"]+=int(((buy&~t.side.eq("B"))|(sell&~t.side.eq("S"))).sum())
+           # Require agreement on this cohort; unresolved trades are never set to zero.
+           t["signed"]=np.select([buy&t.side.eq("B"),sell&t.side.eq("S")],[1,-1],0)
+           return t.sort_values("time_ms")
+          def arrays(x):
+           ap=x[[f"ask_price_{i}_x10000" for i in range(1,11)]].to_numpy(float);bp=x[[f"bid_price_{i}_x10000" for i in range(1,11)]].to_numpy(float)
+           av=x[[f"ask_volume_{i}" for i in range(1,11)]].to_numpy(float);bv=x[[f"bid_volume_{i}" for i in range(1,11)]].to_numpy(float)
+           mid=(ap[:,0]+bp[:,0])/2
+           good=np.isfinite(np.c_[ap,bp,av,bv]).all(1)&(np.c_[ap,bp,av,bv]>0).all(1)&(ap[:,0]>bp[:,0])&(np.diff(ap,axis=1)>0).all(1)&(np.diff(bp,axis=1)<0).all(1)
+           good&=(ap[:,-1]>ap[:,0]*1.001)&(bp[:,-1]<bp[:,0]*.999)
+           da=(np.where(ap<=ap[:,[0]]*1.001,ap*av,0)).sum(1)/10000
+           db=(np.where(bp>=bp[:,[0]]*.999,bp*bv,0)).sum(1)/10000
+           return good,mid,da,db,ap,bp,av,bv
+          # Every 2-minute block: prior baseline anchor-1, strict flow anchor+1..+19s;
+          # shock snapshot by +25; recovery snapshot by +85; out-of-signal +115.
+          # Last recovery before 14:48; actual VWAP proxy 14:50:02..14:54:58.
+          # Fixed price band measured as bounded visibility only, not gross order adds.
+          def fixed_depth(prices,vol,anchor,sign):
+           lower,upper=(anchor,anchor*1.001) if sign==1 else (anchor*.999,anchor)
+           if (sign==1 and prices[-1]<=upper) or (sign==-1 and prices[-1]>=lower):return np.nan
+           return float((prices[(prices>=lower)&(prices<=upper)]*vol[(prices>=lower)&(prices<=upper)]).sum()/10000)
+          assert fixed_depth(np.array([100,101]),np.array([10,10]),100,1)==.1
+          assert fixed_depth(np.array([101,102]),np.array([10,10]),100,1)==0
+          for ticker in codes:
+           count["selected"]+=1
+           x=snap[snap.ticker.eq(ticker)].sort_values("time_ms")
+           o=orders[orders.ticker.eq(ticker)];t=trades[trades.ticker.eq(ticker)].copy()
+           if x.empty or o.empty or t.empty or ticker not in today.index:continue
+           r=today.loc[ticker];p=prior.loc[ticker]
+           if r.ts!=1 or r.st!=0 or min(r.vol,r.amt,r.pc,r.fac)<=0:continue
+           vol=int(t.volume.sum());amt=float((t.price_x10000.astype(float)*t.volume/10000).sum())
+           if not (t.tran_id.is_unique and x.cumulative_volume.max()==vol==r.vol and abs(amt/r.amt-1)<=.0001 and (x.cumulative_volume.diff().dropna()>=0).all() and (x.cumulative_value.diff().dropna()>=0).all()):continue
+           count["qa_stock_days"]+=1
+           t=direction_table(o,t);tt=t.time_ms.to_numpy();v=(t.price_x10000.astype(float)*t.volume/10000).to_numpy();q=v*t.signed.to_numpy()
+           # Exact snapshots used only if latest available quote valid (no skipping bad newest quote).
+           x=x[x.time_ms.between(51560000,53700000)].copy();du=x.time_ms.duplicated(keep=False).to_numpy();xt=x.time_ms.to_numpy();good,mid,da,db,ap,bp,av,bv=arrays(x);good&=~du
+           def at(stamp):
+            j=np.searchsorted(xt,stamp,side="right")-1
+            return j if j>=0 and stamp-xt[j]<=5000 and good[j] else None
+           def sums(lo,hi):
+            a,b=np.searchsorted(tt,[lo,hi],side="left");return float(q[a:b].sum()),float(v[a:b].sum()),float(v[a:b][q[a:b]==0].sum())
+           # Note daily exact fill not validated; proxy only and no same close assumption.
+           a,b=np.searchsorted(tt,[53402000,53699000]);entry=float(v[a:b].sum()/t.volume.iloc[a:b].sum()) if b>a else np.nan
+           entry_ok=bool(np.isfinite(entry) and r.lo<=entry<=r.hi and entry<r.pc*1.1-.005 and r.hi>r.lo)
+           oo,cc=np.nan,np.nan
+           if entry_ok and ticker in tom.index:
+            z=tom.loc[ticker]
+            if z.ts==1 and z.st==0 and min(z.pc,z.fac)>0 and z.hi>z.lo:
+             if z.op>z.pc*.9+.005:oo=10000*(z.op*z.fac/(entry*r.fac)-1)
+             if z.cl>z.pc*.9+.005:cc=10000*(z.cl*z.fac/(entry*r.fac)-1)
+           for anchor in range(51600000,53280000,120000):
+            count["planned"]+=1
+            ids=[at(anchor-16000),at(anchor-1000),at(anchor+25000),at(anchor+85000),at(anchor+115000)]
+            if any(j is None for j in ids[:4]):continue
+            past,j0,j1,j2,j3=ids
+            count["valid_quotes"]+=1
+            net,gross,unknown=sums(anchor+2000,anchor+19000)
+            _,edge1,_=sums(anchor-1000,anchor+2000);_,edge2,_=sums(anchor+19000,anchor+21000)
+            ambiguity=unknown+edge1+edge2
+            # Certify direction of entire 20s shock under 1s trade-time and unresolved-sign bound.
+            if abs(net)<=ambiguity or gross<=0:continue
+            count["bounded_sign"]+=1
+            sign=1 if net>0 else -1
+            dep=da if sign==1 else db
+            prices,vols=(ap,av) if sign==1 else (bp,bv)
+            fixed=fixed_depth(prices[j2],vols[j2],prices[j1,0],sign)
+            # Subsequent price changes are not included in predictor.
+            reb=np.log(dep[j2]/dep[j1]);fx=np.arcsinh((fixed-dep[j1])/dep[j0]) if np.isfinite(fixed) else np.nan
+            _,recovery_gross,_=sums(anchor+26000,anchor+79000)
+            h50=at(53400000)
+            rows.append(dict(ticker=ticker,sector=p.sector,slot=anchor,sign=sign,reb=reb,fixed=fx,logq=np.log(abs(net)/p.adv),gross=np.log((gross+edge1+edge2)/p.adv),amb=ambiguity/(gross+edge1+edge2),predepth=np.log(dep[j0]/p.adv),shockdepth=np.log(dep[j1]/p.adv),spread=logret(ap[j0,0],bp[j0,0]),impulse=sign*logret(mid[j1],mid[j0]),recovery=sign*logret(mid[j2],mid[j1]),recent=sign*logret(mid[j0],mid[past]),adr=np.log(p.adv),sigma=p.sigma,dayret=logret(mid[j0]/10000,r.pc),recover_amt=np.log1p(recovery_gross/p.adv*1e6),replacement=sign*logret(mid[j3],mid[j2]) if j3 is not None else np.nan,to1450=sign*logret(mid[h50],mid[j2]) if h50 is not None else np.nan,t1open=oo,t1close=cc))
+          emit("FDTE_QA",dict(count))
+          frame=pd.DataFrame(rows)
+          assert len(frame)==count["bounded_sign"]
+          frame.to_parquet(Path(os.environ["RUNNER_TEMP"])/"features.parquet",index=False)
+          PAYLOAD_END
+      - name: Write frozen analyze.py
+        run: |
+          cat > "$RUNNER_TEMP/analyze.py" <<'PAYLOAD_END'
+          """Day-level sufficient-statistic output; no raw snapshots/trades/stock identifiers.
+          Primary: quote-relative depth recovery, controlling for initial impulse and price
+          change during measurement. Alternative fixed absolute price band, not exact refill.
+          No parameters optimized against return; all days processed independently."""
+          import json,os,sys
+          from pathlib import Path
+          import numpy as np,pandas as pd
+          D=sys.argv[1]
+          def emit(k,v):print(k+" "+json.dumps(dict(date=D,**v),default=lambda x:x.item(),allow_nan=False),flush=True)
+          df=pd.read_parquet(Path(os.environ["RUNNER_TEMP"])/"features.parquet")
+          def stat(s):
+           a=np.asarray(s,float);a=a[np.isfinite(a)]
+           return dict(n=len(a),mean=float(a.mean()) if len(a) else None,median=float(np.median(a)) if len(a) else None,p10=float(np.quantile(a,.1)) if len(a) else None,p90=float(np.quantile(a,.9)) if len(a) else None)
+          def rank(x):return x.rank(pct=True,method="average").to_numpy(float)
+          control=["logq","gross","amb","predepth","shockdepth","spread","impulse","recovery","recent","adr","sigma","dayret","recover_amt"]
+          # Fractional rank slope: bp from hypothetical lowest to highest rank,
+          # conditional on rank controls. No fitted forecast across dates.
+          def fit(g,exposure,response,kind):
+           cols=[exposure,response]+control+(["ticker","slot"] if kind=="event" else ["sector"])
+           g=g.dropna(subset=cols).copy()
+           if len(g)<(80 if kind=="event" else 35):return dict(n=len(g),status="SMALL_SAMPLE")
+           if kind=="event":
+            cat=g.ticker.value_counts();g=g[g.ticker.isin(cat[cat.ge(2)].index)].copy()
+            if len(g)<80:return dict(n=len(g),status="SMALL_SAMPLE")
+            f=[pd.get_dummies(g[k],drop_first=True).to_numpy(float) for k in ["ticker","slot"]]
+           else:
+            cat=g.sector.value_counts();se=g.sector.where(g.sector.isin(cat[cat.ge(3)].index),"OTHER")
+            f=[pd.get_dummies(se,drop_first=True).to_numpy(float)]
+           X=np.column_stack([np.ones(len(g))]+[rank(g[k]) for k in control]+f)
+           y=g[response].to_numpy(float);x=rank(g[exposure])
+           xs=x-X@np.linalg.lstsq(X,x,rcond=1e-10)[0];ys=y-X@np.linalg.lstsq(X,y,rcond=1e-10)[0]
+           ss=xs@xs;dof=len(g)-np.linalg.matrix_rank(X)-1
+           if dof<15 or ss<1e-8:return dict(n=len(g),dof=int(dof),status="NO_SUPPORT")
+           b=float(xs@ys/ss)
+           # Raw out-of-signal outcome of conditional high/low exposure halves.
+           hi=xs>np.median(xs);lo=xs<np.median(xs)
+           if not hi.any() or not lo.any():return dict(n=len(g),status="NO_SPLIT")
+           return dict(n=len(g),dof=int(dof),status="OK",slope=b,raw_high=stat(y[hi]),raw_low=stat(y[lo]),raw_hl=float(y[hi].mean()-y[lo].mean()),adjusted_hl=float(ys[hi].mean()-ys[lo].mean()),rank_residual_sd=float(xs.std()))
+          if df.empty:
+           emit("FDTE_FINAL",dict(status="NO_EVENTS",alpha_validated=False,raw_exported=False));sys.exit(0)
+          for sign,g in df.groupby("sign"):
+           # The day event means weight stocks by event counts; regressions use stock/time FE.
+           emit("FDTE_DESCR",dict(sign=sign,stocks=g.ticker.nunique(),events=len(g),metrics={k:stat(g[k]) for k in ["reb","fixed","impulse","recovery","replacement","to1450"]}))
+           for k in ["reb","fixed"]:
+            for h in ["replacement","to1450"]:
+             emit("FDTE_EVENT",dict(sign=sign,feature=k,horizon=h,**fit(g,k,h,"event")))
+           # Simple day-level forecast candidate: average observed recovery over all
+           # qualifying shocks by sign, no choice of events based on future outcomes.
+           for k in ["reb","fixed"]:
+            gg=g[g[k].notna()].groupby("ticker",as_index=False).agg({**{v:"mean" for v in control+[k]},"sector":"first","t1open":"first","t1close":"first"})
+            for h in ["t1open","t1close"]:
+             result=fit(gg,k,h,"stock")
+             emit("FDTE_STOCK",dict(sign=sign,feature=k,horizon=h,selected=len(gg),valid=int(gg[h].notna().sum()),all=stat(gg[h]),**result))
+          emit("FDTE_FINAL",dict(status="EXPLORATORY_MECHANISM",alpha_validated=False,execution_validated=False,raw_exported=False,cutoff="2026-09-24",window="14:20-14:48",entry="14:50:02-14:54:58 trade VWAP proxy",note="Outcomes not used to select dates or predictor; day matched estimates exploratory; no untouched holdout or formal causality claim"))
+          PAYLOAD_END
+      - name: Execute aggregate-only research
+        run: |
+          python "$RUNNER_TEMP/prepare.py" "${{ matrix.date }}" daily_ref/dev.parquet
+          python "$RUNNER_TEMP/analyze.py" "${{ matrix.date }}"
