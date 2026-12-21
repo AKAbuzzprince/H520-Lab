@@ -1,5 +1,5 @@
 {
-  "registry_version": 2,
+  "registry_version": 3,
   "freeze_last_allowed": "2026-09-24",
   "minute_ohlcv": {
     "id": "CN_ASHARE_MINUTE_NEIGEZHU_01",
@@ -128,5 +128,102 @@
     "revision": "f07dd9af4c385dd898ef048e00961d84d253935a",
     "status": "CONDITIONAL_DIRECTION_BOUNDS_ONLY",
     "limitations": "Limited dates; direction and timestamp matching must pass source-specific validation."
+  },
+  "l2_independent_may2026": {
+    "id": "CN_ASHARE_L2_COORONXON_MAY26",
+    "repo": "cooronxon/AShareTickData",
+    "revision": "cf50faff46a1118524c83b386f32e47d710441f4",
+    "license_declared": "MIT",
+    "provenance": "Publisher declares L1/L2 different market data representations, not exchange-certified truth; no raw redistribution.",
+    "status": "CONDITIONAL_DIRECTION_BOUNDS_RESEARCH_ONLY",
+    "coverage": {
+      "start": "2026-05-06",
+      "end": "2026-05-29",
+      "dates": 18,
+      "stocks": 6,
+      "mainboard_stocks": 5
+    },
+    "files": {
+      "TickData/SHOrder.parquet": {
+        "bytes": 227114782,
+        "sha256": "c4eb238c2a0b072f716b1723a1efa1b77d820b708955619a73136895c005ff34",
+        "rows": 18954863
+      },
+      "TickData/SZOrder.parquet": {
+        "bytes": 130708901,
+        "sha256": "2162079530e7026feb766a88af8dcd67b87d5c87c7e0312068d710891f335e17",
+        "rows": 16457850
+      },
+      "TickData/Transaction.parquet": {
+        "bytes": 332057898,
+        "sha256": "e4ad4ad45b4dd2b23d19f1158cd859ba91400aefdc724eb1d3f96f46d3f3e43b",
+        "rows": 28496112
+      }
+    },
+    "validation": {
+      "schema_run_id": 50795581481,
+      "daily_conservation_run_id": 50796038066,
+      "clock_fix_run_id": 50796332024,
+      "sh_stockdays_exact_volume_and_amount_1bp": 54,
+      "sz_stockdays_exact_volume_and_amount_1bp": 36,
+      "other_stockdays_no_match": 18,
+      "direction_status": "XSHE_MEASURABLE_STRICT_BOUNDS_XSHG_SPARSE",
+      "l1_status": "CATALOG_ONLY_NOT_READ",
+      "holdout_run_id": 50796332024,
+      "holdout_job_id": 156759040396,
+      "calibration_dates": 6,
+      "holdout_dates": 12,
+      "sh_holdout_strict_count": 574071,
+      "sh_holdout_amount_coverage": 0.05919835144754345,
+      "sh_holdout_vendor_label_agreement": 1,
+      "sz_holdout_strict_count": 7274942,
+      "sz_holdout_amount_coverage": 0.9677308527659079,
+      "sz_holdout_unique_compatible_pairs": 7411817,
+      "sh_holdout_unique_compatible_pairs": 584240,
+      "sh_roles": [
+        2,
+        3
+      ],
+      "sz_roles": [
+        1,
+        2
+      ],
+      "holdout_mainboard_windows": {
+        "sz": 24,
+        "sh": 36,
+        "sz_robust": 18,
+        "sh_robust": 0,
+        "sz_sell_weakens": 8
+      },
+      "scope_note": "Direction aggregate includes one ChiNext security; five study mainboard securities have complete PIT reconciliation. Source is not exchange-certified, true aggressor identity/parent orders not observed. No cross-source or alpha test. SH label agreement is only for selected strict subset; never extrapolate to all trades."
+    },
+    "persistence": "Fetch on demand pinned SHA; ephemeral runner; no raw export. Separate direction, time, order sequence and scope gates before use."
+  },
+  "l2_trades_new_release_candidate": {
+    "repo": "phields/a-share-l2-trades",
+    "revision": "703969915ee7449a859776b10a415cd973c32ebd",
+    "status": "CATALOG_ONLY_NOT_VALIDATED",
+    "declared_backfill_dates_2025": [
+      "2025-02-05",
+      "2025-03-07",
+      "2025-04-28",
+      "2025-04-29",
+      "2025-05-29",
+      "2025-06-13",
+      "2025-07-31",
+      "2025-08-04",
+      "2025-08-18",
+      "2025-08-22",
+      "2025-08-28",
+      "2025-08-29",
+      "2025-09-09",
+      "2025-09-19",
+      "2025-09-22",
+      "2025-09-23",
+      "2025-09-24",
+      "2025-09-26",
+      "2025-10-09"
+    ],
+    "warning": "Publisher states 16 corrected 2026 dates and old depth may no longer link. No access to sealed dates; never replace old pin or join without fresh QA."
   }
 }
