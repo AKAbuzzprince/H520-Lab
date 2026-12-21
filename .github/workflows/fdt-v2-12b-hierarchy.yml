@@ -1,0 +1,37 @@
+name: FDT-V2 12B independent hierarchy
+on:
+  push:
+    branches: ['research/fdt-v2']
+    paths: ['.github/workflows/fdt-v2-12b-hierarchy.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      HF_HUB_DOWNLOAD_TIMEOUT: '120'
+      OPENBLAS_NUM_THREADS: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gain-repair01-ma-dev
+          run-id: 49853793502
+          github-token: ${{ github.token }}
+          path: daily_ref
+      - name: Install dependencies
+        run: python -m pip install --disable-pip-version-check huggingface_hub pyarrow duckdb pandas numpy
+      - name: Validate independent cohort with registered source
+        run: PYTHONPATH=research/fdt-v2/data python research/fdt-v2/12b/ingest.py daily_ref/dev.parquet
+      - name: Frozen hierarchy, replication and within-sector contrast
+        run: python research/fdt-v2/12b/research.py daily_ref/dev.parquet
