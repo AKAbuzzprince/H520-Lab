@@ -1,0 +1,62 @@
+name: FDT-YD-01 proxy mechanism
+on:
+  push:
+    paths: ['.github/workflows/fdt-yd-01.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - run: |
+          curl -fL --retry 2 --max-time 600 -o ashare.duckdb https://github.com/noblechang/a-share-data/releases/download/FREE_DATA_v0/ashare_pit.duckdb
+          echo '95601e2f1f5b62595a80e735a52da3a64c7446ebe7f8c984e3394b96f90e4778  ashare.duckdb' | sha256sum -c -
+          pip install duckdb pandas numpy
+      - run: |
+          python - <<'PY'
+          import duckdb, pandas as pd, json
+          c=duckdb.connect('ashare.duckdb',read_only=True)
+          print(c.execute('show tables').fetchall())
+          print(c.execute('describe bars').fetchall())
+          print(c.execute('describe security_master').fetchall())
+          q="""
+          WITH cal AS (SELECT calendar_date,row_number() over(order by calendar_date) k FROM trade_calendar WHERE is_trading_day=1),
+          x AS (SELECT b.security_id,b.trade_date,k,close,open,preclose,tradestatus,isST,
+          left(s.baostock_code,2) ex,100*(close/nullif(preclose,0)-1) r
+          FROM bars b JOIN security_master s USING(security_id) JOIN cal ON calendar_date=trade_date
+          WHERE trade_date BETWEEN '2023-01-01' AND '2026-09-24'
+          AND regexp_full_match(s.baostock_code,'(sz[.]00[0-3]|sh[.]60[0135])[0-9]{3}')
+          AND b.trade_date>=s.list_date AND (s.delist_date IS NULL OR b.trade_date<=s.delist_date)),
+          y AS (SELECT *,r-avg(r) FILTER(WHERE tradestatus=1 AND isST=0) OVER(PARTITION BY ex,k) d FROM x),
+          z AS (SELECT *,sum(d) OVER w10 a10,sum(d) OVER w30 a30,count(d) OVER w30 n30,
+          min(CASE WHEN tradestatus=1 AND isST=0 THEN 1 ELSE 0 END) OVER w30 valid,
+          lag(d,9) OVER w release,lead(r) OVER w next_r,lead(k) OVER w next_k,
+          lead(open) OVER w entry,lead(close,5) OVER w exit5,lead(k,5) OVER w k5,
+          lead(tradestatus) OVER w next_trade
+          FROM y WINDOW w AS(PARTITION BY security_id ORDER BY k),
+          w10 AS(PARTITION BY security_id ORDER BY k RANGE BETWEEN 9 PRECEDING AND CURRENT ROW),
+          w30 AS(PARTITION BY security_id ORDER BY k RANGE BETWEEN 29 PRECEDING AND CURRENT ROW))
+          SELECT trade_date,security_id,a10,a30,release,next_r,entry,exit5,
+          CASE WHEN next_k=k+1 AND k5=k+5 AND next_trade=1 AND entry>0 AND entry<close*1.095 THEN 100*(exit5/entry-1)-0.3 END net5
+          FROM z WHERE trade_date>='2023-04-10' AND n30=30 AND valid=1 AND next_k=k+1 AND a10>=40
+          """
+          d=c.execute(q).df()
+          print('PROXY_ROWS',len(d))
+          out=[]
+          for threshold in [80,90,100,110,120]:
+            for yr,g in d.groupby(d.trade_date.dt.year):
+              for near in [False,True]:
+                h=g[(g.a10>=threshold-20)&(g.a10<threshold-10)] if not near else g[(g.a10>=threshold-10)&(g.a10<threshold)]
+                for released in [False,True]:
+                  j=h[h.release>=5] if released else h[h.release<5]
+                  out.append(dict(threshold=threshold,year=int(yr),near=near,released=released,n=len(j),next_up9=float((j.next_r>=9).mean()),net5_n=int(j.net5.count()),net5_mean=float(j.net5.mean())))
+          print('FDT_YD_PROXY',json.dumps(out))
+          pd.DataFrame(out).to_csv('yd_proxy.csv',index=False)
+          print('RESEARCH_ONLY: equal-weight exchange proxy, not official deviation; no reset announcements; raw return diagnostic, no corporate action or exit fill validation; no alpha certification')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yd-proxy
+          path: yd_proxy.csv
