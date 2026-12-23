@@ -1,0 +1,59 @@
+name: FDT-YD-02 recent data admission
+on:
+  push:
+    paths: ['.github/workflows/fdt-yd-02-recent.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - run: pip install baostock pandas pyarrow
+      - run: |
+          python -u - <<'PY'
+          import baostock as bs,pandas as pd,re,json,time
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          def rows(q):
+              if q.error_code!='0': raise RuntimeError(q.error_msg)
+              a=[]
+              while q.next(): a.append(q.get_row_data())
+              if q.error_code!='0': raise RuntimeError(q.error_msg)
+              return pd.DataFrame(a,columns=q.fields)
+          dates=rows(bs.query_trade_dates(start_date='2026-08-01',end_date='2026-12-22'))
+          days=dates.loc[dates.is_trading_day=='1','calendar_date'].tolist()
+          assert days and days[-1]=='2026-12-22',days[-5:]
+          codes=set()
+          for day in days:
+              m=rows(bs.query_all_stock(day=day))
+              codes.update(x for x in m.code if re.fullmatch(r'(sz\.00[0-3]|sh\.60[0135])[0-9]{3}',x))
+          print('UNIVERSE',len(codes), 'DAYS',len(days),flush=True)
+          assert len(codes)>2500
+          fields='date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST'
+          frames=[]; errors=[]
+          for i,code in enumerate(sorted(codes)):
+              try:
+                  d=rows(bs.query_history_k_data_plus(code,fields,start_date='2026-08-01',end_date='2026-12-22',frequency='d',adjustflag='3'))
+                  if len(d): frames.append(d)
+                  else: errors.append((code,'empty'))
+              except Exception as e: errors.append((code,str(e)[:100]))
+              if (i+1)%200==0: print('PROGRESS',i+1,len(frames),len(errors),flush=True)
+          bs.logout()
+          assert frames
+          d=pd.concat(frames,ignore_index=True)
+          assert not d.duplicated(['code','date']).any()
+          d.to_parquet('recent.parquet',index=False)
+          pd.DataFrame(errors,columns=['code','error']).to_csv('errors.csv',index=False)
+          summary=dict(expected_codes=len(codes),actual_codes=int(d.code.nunique()),rows=len(d),errors=len(errors),last_date=str(d.date.max()),daily_counts=d.groupby('date').code.nunique().to_dict())
+          print('FDT_YD_RECENT_GATE',json.dumps(summary),flush=True)
+          open('summary.json','w').write(json.dumps(summary))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yd-recent-data
+          path: |
+            recent.parquet
+            errors.csv
+            summary.json
