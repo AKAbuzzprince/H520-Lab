@@ -1,0 +1,80 @@
+name: FDT-SEG-S02 core minute and daily repair
+on:
+  push:
+    paths: ['.github/workflows/fdt-seg-s02-minute.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        shard: [0,1,2,3,4,5]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install baostock
+      - name: Collect bounded requests
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p out
+          cat > collect.py <<'PY'
+          import baostock as bs,sys,csv,os,time
+          codes=sys.argv[1:]
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          repair=set('605488 002889 605255 601086 002579 600261 000823 603366 002623 603232'.split())
+          for code in codes:
+              sym=('sh.' if code.startswith('6') else 'sz.')+code
+              tasks=[('5','3','2026-09-01','date,time,code,open,high,low,close,volume,amount,adjustflag')]
+              for mode in ('3','2'):
+                  if code in repair or (code,mode) in [('002058','3'),('000700','2')]:
+                      tasks.append(('d',mode,'2026-06-01','date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST'))
+              for freq,mode,start,fields in tasks:
+                  try:
+                      q=bs.query_history_k_data_plus(sym,fields,start_date=start,end_date='2026-12-25',frequency=freq,adjustflag=mode)
+                      assert q.error_code=='0',q.error_msg
+                      rows=[]
+                      while q.next(): rows.append(q.get_row_data())
+                      assert q.error_code=='0' and rows
+                      assert rows[-1][0]=='2026-12-25',rows[-1][0]
+                      keys=[(r[0],r[1]) if freq=='5' else r[0] for r in rows]
+                      assert len(set(keys))==len(keys)
+                      path=f'out/{code}_{freq}_{mode}.csv'
+                      with open(path+'.tmp','w') as f:
+                          w=csv.writer(f);w.writerow(q.fields);w.writerows(rows)
+                      os.replace(path+'.tmp',path)
+                      print('SAVED',code,freq,mode,len(rows),flush=True)
+                  except Exception as e:
+                      print('FAILED',code,freq,mode,repr(e),flush=True)
+                      if '黑名单' in str(e): raise
+                  time.sleep(1)
+          bs.logout()
+          PY
+          codes=(002242 002086 000530 002685 002724 002172 002696 002268 000158 600410 000678 605577 600715 605058 002708 002164 603278 002343 001318 603626 605488 002889 605255 601086 002579 600261 000823 603366 002623 603232 000995 002425 002642 600156 600467 603955 605287 002058 601579 002565 000525 002076 600371 601595 603103 000700 003021 003033 603598 001317 603009 002212 603466 603580 002017 600797 600408 002104 000721 600376)
+          for code in "${codes[@]:$((SHARD*10)):10}"; do
+            timeout -k 3s 65s python -u collect.py "$code" >> out/log.txt 2>&1 || echo "PROCESS_FAILED $code" >> out/log.txt
+            tail -n 4 out/log.txt
+            if grep -q '黑名单' out/log.txt; then break; fi
+            sleep 2
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seg-minute-${{ matrix.shard }}
+          path: out/
+      - name: Enforce completeness
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob
+          n=len(glob.glob('out/*_5_3.csv'))
+          print('MINUTE_FILES',n)
+          assert n==10
+          PY
