@@ -1,0 +1,37 @@
+name: FDT-SEG-S02R final missing minute
+on:
+  push:
+    paths: ['.github/workflows/fdt-seg-s02r-final.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install baostock
+      - run: |
+          timeout -k 5s 120s python -u - <<'PY'
+          import baostock as bs,csv
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          q=bs.query_history_k_data_plus('sh.605058','date,time,code,open,high,low,close,volume,amount,adjustflag',start_date='2026-09-01',end_date='2026-12-25',frequency='5',adjustflag='3')
+          assert q.error_code=='0',q.error_msg
+          rows=[]
+          while q.next(): rows.append(q.get_row_data())
+          assert q.error_code=='0' and rows and rows[-1][0]=='2026-12-25'
+          assert len({(r[0],r[1]) for r in rows})==len(rows)
+          with open('605058_5_3.csv','w') as f:
+              w=csv.writer(f);w.writerow(q.fields);w.writerows(rows)
+          print('SAVED 605058',len(rows),flush=True)
+          bs.logout()
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seg-minute-final-605058
+          path: 605058_5_3.csv
+          if-no-files-found: error
