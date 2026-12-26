@@ -1,0 +1,63 @@
+name: FDT-SEG-S01R core 60 daily
+on:
+  push:
+    paths: ['.github/workflows/fdt-seg-s01r-core.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0,1,2,3,4,5]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install baostock pandas
+      - name: Collect ten frozen symbols
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          mkdir -p out
+          cat > collect.py <<'PY'
+          import baostock as bs,sys,csv,os
+          code=sys.argv[1]
+          mode=sys.argv[2]
+          sym=('sh.' if code.startswith('6') else 'sz.')+code
+          lg=bs.login()
+          assert lg.error_code=='0',lg.error_msg
+          q=bs.query_history_k_data_plus(sym,'date,code,open,high,low,close,preclose,volume,amount,adjustflag,turn,tradestatus,isST',start_date='2026-06-01',end_date='2026-12-25',frequency='d',adjustflag=mode)
+          assert q.error_code=='0',q.error_msg
+          rows=[]
+          while q.next(): rows.append(q.get_row_data())
+          assert q.error_code=='0' and rows
+          assert rows[-1][0]=='2026-12-25',rows[-1][0]
+          assert len({r[0] for r in rows})==len(rows)
+          path=f'out/{code}_{mode}.csv'
+          with open(path+'.tmp','w') as f:
+              w=csv.writer(f);w.writerow(q.fields);w.writerows(rows)
+          os.replace(path+'.tmp',path)
+          print('SAVED',code,mode,len(rows),flush=True)
+          bs.logout()
+          PY
+          codes=(002242 002086 000530 002685 002724 002172 002696 002268 000158 600410 000678 605577 600715 605058 002708 002164 603278 002343 001318 603626 605488 002889 605255 601086 002579 600261 000823 603366 002623 603232 000995 002425 002642 600156 600467 603955 605287 002058 601579 002565 000525 002076 600371 601595 603103 000700 003021 003033 603598 001317 603009 002212 603466 603580 002017 600797 600408 002104 000721 600376)
+          echo 'code,mode,status' > out/status.csv
+          for code in "${codes[@]:$((SHARD*10)):10}"; do
+            for mode in 3 2; do
+              if timeout -k 3s 25s python -u collect.py "$code" "$mode"; then
+                echo "$code,$mode,ok" >> out/status.csv
+              else
+                echo "$code,$mode,failed" >> out/status.csv
+              fi
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: seg-core-${{ matrix.shard }}
+          path: out/*.csv
+          if-no-files-found: warn
